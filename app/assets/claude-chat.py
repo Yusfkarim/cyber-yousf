@@ -2368,6 +2368,19 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#f3ede4;
 #inp::placeholder{color:#666}
 #send{flex:none;width:40px;height:40px;border-radius:50%;border:1px solid #444;
  background:#1c1c1c;color:#f3ede4;font-size:20px;cursor:pointer}
+/* 3.28 scroll buttons: small, right side, translucent, auto-hide */
+#scrollbtns{position:fixed;right:10px;z-index:32;display:flex;
+ flex-direction:column;gap:8px;
+ bottom:calc(108px + env(safe-area-inset-bottom))}
+#scrollbtns button{width:38px;height:38px;border-radius:50%;padding:9px;
+ background:rgba(38,34,31,.62);color:#e8a184;cursor:pointer;
+ border:1px solid rgba(217,119,87,.55);
+ box-shadow:0 4px 14px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.08);
+ -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);
+ transition:opacity .25s,transform .25s}
+#scrollbtns button svg{width:100%;height:100%;display:block}
+#scrollbtns button:active{transform:scale(.92)}
+#scrollbtns button.hide{opacity:0;pointer-events:none;transform:scale(.8)}
 #statusline{display:flex;justify-content:space-between;gap:10px;padding:5px 16px
  calc(8px + env(safe-area-inset-bottom));font-size:14.5px;color:#a89c8d}
 #automode{color:#7fb069;white-space:nowrap}
@@ -2848,6 +2861,7 @@ body{background:
  <div id="chat"></div>
  <div id="spin"></div>
 </div>
+<div id="scrollbtns"><button id="scrollup" class="hide" aria-label="بۆ سەرەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 15l7-7 7 7"/></svg></button><button id="scrolldown" class="hide" aria-label="بۆ خوارەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9l7 7 7-7"/></svg></button></div>
 <div id="modelpanel">
  <div class="provcard"><div class="phead"><h2><svg viewBox="0 0 100 100" width="20" height="20" style="vertical-align:-4px;margin-inline-end:6px" aria-hidden="true"><path fill="#d97757" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></svg>مۆدێلەکان</h2>
  <button class="pbtn2" id="modelclose">داخستن ✕</button></div>
@@ -2971,6 +2985,53 @@ function fmt(s){let h=esc(s);
  h=h.replace(/`([^`\n]+)`/g,'<code>$1</code>');
  h=h.replace(/\*\*([^\n*]+)\*\*/g,'<b>$1</b>');return h}
 function scrollEnd(){term.scrollTop=term.scrollHeight}
+/* 3.28 scroll buttons: up = top in 1s, down = bottom in 0.25s */
+(function(){
+ const wrap=document.getElementById('scrollbtns'),
+  up=document.getElementById('scrollup'),
+  down=document.getElementById('scrolldown');
+ const labels={ku:['بۆ سەرەوە','بۆ خوارەوە'],
+  ar:['إلى الأعلى','إلى الأسفل'],
+  en:['Scroll to top','Scroll to bottom']};
+ const lb=labels[LANG]||labels.ku;
+ up.title=lb[0];up.setAttribute('aria-label',lb[0]);
+ down.title=lb[1];down.setAttribute('aria-label',lb[1]);
+ function target(){
+  const sp=document.getElementById('sesspanel');
+  return (sp&&sp.classList.contains('open'))?sp:term;
+ }
+ let lastScroll=0;
+ function update(){
+  const el=target(),max=el.scrollHeight-el.clientHeight;
+  const idle=performance.now()-lastScroll>1400;
+  wrap.style.bottom=(el===term)?'':'calc(18px + env(safe-area-inset-bottom))';
+  up.classList.toggle('hide',idle||el.scrollTop<80);
+  down.classList.toggle('hide',idle||max-el.scrollTop<80);
+ }
+ let raf=0;
+ function animate(el,to,dur){
+  cancelAnimationFrame(raf);
+  const from=el.scrollTop,dist=to-from,t0=performance.now();
+  if(!dist)return;
+  const step=now=>{
+   const p=Math.min(1,(now-t0)/dur),e=1-Math.pow(1-p,3);
+   el.scrollTop=from+dist*e;
+   if(p<1)raf=requestAnimationFrame(step);else update();
+  };
+  raf=requestAnimationFrame(step);
+ }
+ up.onclick=()=>animate(target(),0,1000);
+ down.onclick=()=>{const el=target();animate(el,el.scrollHeight,250)};
+ ['touchstart','wheel'].forEach(ev=>
+  document.addEventListener(ev,()=>cancelAnimationFrame(raf),
+   {passive:true,capture:true}));
+ document.addEventListener('scroll',()=>{lastScroll=performance.now();update()},{passive:true,capture:true});
+ window.addEventListener('resize',update);
+ new MutationObserver(update).observe(document.body,
+  {attributes:true,subtree:true,attributeFilter:['class']});
+ update();setInterval(update,400);
+})();
+
 /* 3.22 keyboard rule: the soft keyboard opens ONLY when yusf himself
    taps the input box. No programmatic focus anywhere; blur on send;
    at turn end blur only if he did not tap the box during the turn;

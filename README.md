@@ -18,6 +18,13 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.28 (2026-12-22) - scroll buttons
+- Two small translucent round buttons on the right side near the
+  bottom of the Claude chat (and sessions list): chevron up
+  smooth-scrolls to the very top in 1 second, chevron down to
+  the very bottom in 0.25 second. Auto-hide at the ends, never
+  cover the input box, text stays readable underneath.
+
 ## v3.25 (2026-12-21) - beautiful Claude icon
 - The ugly block-character Claude logo in the chat card is replaced
   by a crisp vector Claude spark (12 tapered rays, terracotta
