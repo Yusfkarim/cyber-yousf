@@ -359,16 +359,16 @@ public class MainActivity extends Activity {
         et.setOnTouchListener((v, ev) -> {
             if (ev.getAction() == MotionEvent.ACTION_DOWN) {
                 lastY[0] = ev.getY();
-                v.getParent().requestDisallowInterceptTouchEvent(true);
+                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
             } else if (ev.getAction() == MotionEvent.ACTION_MOVE) {
                 float dy = ev.getY() - lastY[0];
                 lastY[0] = ev.getY();
                 boolean can = dy < 0 ? et.canScrollVertically(1)
                         : et.canScrollVertically(-1);
-                v.getParent().requestDisallowInterceptTouchEvent(can);
+                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(can);
             } else if (ev.getAction() == MotionEvent.ACTION_UP
                     || ev.getAction() == MotionEvent.ACTION_CANCEL) {
-                v.getParent().requestDisallowInterceptTouchEvent(false);
+                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
             }
             return false;
         });
@@ -535,7 +535,13 @@ public class MainActivity extends Activity {
         bar.addView(claudeTabBtn);
         bar.addView(barButton("\u0644\u06c6\u06af", "ic_log", 0.8f, v -> show(logPanel)));
         bar.addView(barButton("\u062f\u06d5\u0633\u062a\u06af\u06d5\u06cc\u0634\u062a\u0646", "ic_key", 1.35f, v -> { show(accessScroll); refreshAccess(); }));
-        bar.addView(barButton("پرۆمپت", "ic_chat", 1.0f, v -> show(promptScroll)));
+        bar.addView(barButton("پرۆمپت", "ic_chat", 1.0f, v -> {
+            // 3.24: Prompt must never crash the app
+            try { show(promptScroll); }
+            catch (Throwable t) {
+                try { show(promptScroll); } catch (Throwable ignored) { }
+            }
+        }));
         bar.addView(barButton("\u0695\u06cc\u0633\u062a\u0627\u0631\u062a", "ic_restart", 1.05f, v -> restart()));
         root.addView(bar);
 
@@ -717,7 +723,7 @@ public class MainActivity extends Activity {
         btnIcon(copyLog, "ic_copy", 18, C_ON_GREEN);
         LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        copyLp.setMargins(dp(12), dp(8), dp(12), dp(8));
+        copyLp.setMargins(dp(14), dp(10), dp(14), dp(10));
         copyLog.setLayoutParams(copyLp);
         logPanel.addView(copyLog);
         logScroll.setLayoutParams(new LinearLayout.LayoutParams(
@@ -766,7 +772,7 @@ public class MainActivity extends Activity {
         LinearLayout promptCol = new LinearLayout(this);
         promptCol.setOrientation(LinearLayout.VERTICAL);
         promptCol.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-        promptCol.setPadding(dp(16), dp(18), dp(16), dp(28));
+        promptCol.setPadding(dp(14), dp(14), dp(14), dp(24));
         LinearLayout promptCard = accessCard(promptCol, "ic_code", "پرۆمپتی OpenCode");
         cardSubtitle(promptCard, "پرۆمپتەکەت لێرە بنووسە؛ پاشەکەوت دەکرێت و لە هەموو دانیشتنێکی OpenCode بار دەبێت.");
         promptInput = new EditText(this);
@@ -959,7 +965,7 @@ public class MainActivity extends Activity {
         LinearLayout accessCol = new LinearLayout(this);
         accessCol.setOrientation(LinearLayout.VERTICAL);
         accessCol.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-        accessCol.setPadding(dp(16), dp(18), dp(16), dp(28));
+        accessCol.setPadding(dp(14), dp(14), dp(14), dp(24));
 
         LinearLayout accessTitleRow = new LinearLayout(this);
         accessTitleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1046,6 +1052,20 @@ public class MainActivity extends Activity {
                             FCC_PORT, "/v1/models", "FCC Admin دەست پێ دەکات… چاوەڕێ بکە.");
                 });
         btnIcon(fccAdminBtn, "ic_key", 18, C_ACCENT);
+        // v3.24 (owner order): Providers management lives in Access,
+        // not as a big bar on the Claude screen. Saved providers/keys
+        // are untouched; this opens the same providers panel.
+        Button provAccessBtn = styledButton(modeCard,
+                "پڕۆڤایدەرەکانی Claude", false, v -> {
+                    if (!modeIncludesClaude()) setAgentMode("both");
+                    show(claudePanel);
+                    loadClaudeWhenReady("http://127.0.0.1:" + CLAUDE_CHAT_PORT
+                            + "/?providers=1&lang=" + appLang,
+                            CLAUDE_CHAT_PORT, "/",
+                            "Claude دەست پێ دەکات… چاوەڕێ بکە.");
+                });
+        btnIcon(provAccessBtn, "ic_sliders", 18, C_ACCENT);
+        cardSubtitle(modeCard, "پڕۆڤایدەری خۆت زیاد بکە، مۆدێلەکانی بهێنە و بەڕاستی تێستیان بکە — کلیەکان لە مۆبایلەکەتدا دەمێننەوە.");
         Button claudeTermBtn2 = styledButton(modeCard, "Claude Terminal (ttyd)",
                 false, v -> {
                     if (!modeIncludesClaude()) setAgentMode("both");
@@ -3625,11 +3645,11 @@ public class MainActivity extends Activity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         card.setBackground(roundedBg(C_CARD, C_BORDER, 20));
-        card.setPadding(dp(18), dp(16), dp(18), dp(18)); card.setElevation(dp(6));
+        card.setPadding(dp(16), dp(15), dp(16), dp(16)); card.setElevation(dp(6));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(14);
+        lp.bottomMargin = dp(12);
         card.setLayoutParams(lp);
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -3644,6 +3664,8 @@ public class MainActivity extends Activity {
         t.setText(title);
         t.setTextColor(C_TEXT);
         t.setTextSize(17);
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         titleRow.addView(t);
         card.addView(titleRow);
@@ -4955,8 +4977,7 @@ public class MainActivity extends Activity {
                                                     + "gpt-6.1-sol — بپرسە."
                                             : "FCC ئامادەیە ✓ بەڵام Jarvis کلیلی "
                                                     + "نییە — لە FCC Admin دایبنێ.");
-                                    status("Claude Code کار دەکات — http://127.0.0.1:"
-                                            + CLAUDE_TERM_PORT);
+                                    status("● Claude Code ئامادەیە");
                                 }
                             } else if (ready) {
                                 healthFails++;

@@ -18,6 +18,21 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.24 (2026-12-21) - custom providers really fixed + decluttered top
+- Root cause of the NVIDIA 401 JWS/JWE error: the /v1/models list is
+  public (no key needed), so pulling models never proved the key works;
+  and keys pasted with quotes/Bearer prefix/newlines, or a root Base URL
+  without /v1, were sent as-is. Now keys are cleaned on save and on use,
+  root bases try /v1 first, full-endpoint Base URLs are normalised.
+- Test-all is a REAL chat call per model and ticks only on real reply
+  text (empty reply = cross). Errors are clean Kurdish, no raw JSON:
+  401/403 says the key is wrong and that fetching the model list does
+  not prove the key works.
+- Top decluttered: compact Claude card (small logo, one-line title,
+  truncated model name, status dot), one neat action row (model picker,
+  refresh, new, sessions), providers bar with SVG icon; native status
+  line shortened. Header not bigger.
+
 Native Android app: Alpine Linux arm64 inside the app via proot fake-root (`proot -0`),
 opening directly into real OpenCode (`opencode serve` on 127.0.0.1:4096, shown in WebView).
 

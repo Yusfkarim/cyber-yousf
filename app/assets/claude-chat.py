@@ -218,6 +218,87 @@ def save_state(s):
             sess["updated"] = _now()
         save_store(store)
 
+def cli_sessions(limit=30):
+    """Original Claude CLI sessions (terminal + chat share these).
+    Reads ~/.claude/projects/*/<uuid>.jsonl headers only."""
+    base = os.path.join(os.environ.get("HOME", "/root"),
+                        ".claude", "projects")
+    rows = []
+    try:
+        for proj in os.listdir(base):
+            d = os.path.join(base, proj)
+            if not os.path.isdir(d):
+                continue
+            for fn in os.listdir(d):
+                if not fn.endswith(".jsonl"):
+                    continue
+                p = os.path.join(d, fn)
+                try:
+                    mt = os.path.getmtime(p)
+                except Exception:
+                    continue
+                rows.append({"uuid": fn[:-6], "path": p, "mtime": mt})
+    except Exception:
+        return []
+    rows.sort(key=lambda r: -r["mtime"])
+    out = []
+    for r in rows[:limit]:
+        title = ""
+        try:
+            with open(r["path"], encoding="utf-8", errors="replace") as f:
+                for i, line in enumerate(f):
+                    if i > 60:
+                        break
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    if ev.get("type") == "summary" and ev.get("summary"):
+                        title = str(ev["summary"])[:80]
+                        break
+                    msg = ev.get("message") or {}
+                    if ev.get("type") == "user" and msg.get("role") == "user":
+                        c = msg.get("content")
+                        if isinstance(c, str) and c.strip() and \
+                                not c.startswith("<"):
+                            title = c.strip()[:80]
+                            break
+        except Exception:
+            pass
+        out.append({"uuid": r["uuid"], "path": r["path"],
+                    "updated": int(r["mtime"]),
+                    "title": title or "Claude session"})
+    return out
+
+def cli_history(path, limit=80):
+    hist = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                msg = ev.get("message") or {}
+                role = msg.get("role")
+                if role not in ("user", "assistant"):
+                    continue
+                c = msg.get("content")
+                text = ""
+                if isinstance(c, str):
+                    text = c
+                elif isinstance(c, list):
+                    text = "\n".join(
+                        b.get("text", "") for b in c
+                        if isinstance(b, dict) and b.get("type") == "text")
+                text = text.strip()
+                if text and not text.startswith("<system"):
+                    hist.append({"id": new_msg_id(), "role": role,
+                                 "text": text[:8000]})
+    except Exception:
+        pass
+    return hist[-limit:]
+
 def sessions_public(store):
     rows = []
     for x in store["sessions"]:
@@ -227,6 +308,19 @@ def sessions_public(store):
                      "updated": x.get("updated") or 0,
                      "active": x["id"] == store.get("active_id"),
                      "count": len(x.get("history") or [])})
+    # 3.24 parity: terminal CLI sessions appear in the same list;
+    # chat sessions already linked to a CLI uuid are not duplicated.
+    linked = {x.get("session_id") for x in store["sessions"]}
+    meta = store.get("cli_meta") or {}
+    for cs in cli_sessions():
+        if cs["uuid"] in linked:
+            continue
+        m = meta.get(cs["uuid"]) or {}
+        rows.append({"id": "cli:" + cs["uuid"],
+                     "title": m.get("title") or cs["title"],
+                     "pinned": bool(m.get("pinned")),
+                     "created": cs["updated"], "updated": cs["updated"],
+                     "active": False, "count": 0, "source": "terminal"})
     rows.sort(key=lambda r: (not r["pinned"], -r["updated"]))
     return {"sessions": rows, "active_id": store.get("active_id")}
 
@@ -240,6 +334,44 @@ def session_action(action, payload):
             if x.get("id") == sid:
                 sess = x
                 break
+        if sid.startswith("cli:") and action in ("open", "pin",
+                                                  "rename", "delete"):
+            uuid_ = sid[4:]
+            meta = store.setdefault("cli_meta", {})
+            if action == "pin":
+                meta.setdefault(uuid_, {})["pinned"] = \
+                    bool(payload.get("pinned"))
+            elif action == "rename":
+                title = (payload.get("title") or "").strip()
+                if not title:
+                    return 400, {"error": "ناوەکە بەتاڵە — ناوێک بنووسە"}
+                meta.setdefault(uuid_, {})["title"] = title[:80]
+            elif action == "delete":
+                meta.pop(uuid_, None)
+                for cs in cli_sessions(200):
+                    if cs["uuid"] == uuid_:
+                        try:
+                            os.remove(cs["path"])
+                        except Exception:
+                            pass
+            elif action == "open":
+                path = next((cs["path"] for cs in cli_sessions(200)
+                             if cs["uuid"] == uuid_), None)
+                if not path:
+                    return 404, {"error": "session not found"}
+                m = meta.get(uuid_) or {}
+                sess = _new_session_obj({
+                    "title": m.get("title") or "",
+                    "pinned": bool(m.get("pinned")),
+                    "session_id": uuid_,
+                    "history": cli_history(path)})
+                store["sessions"].append(sess)
+                store["active_id"] = sess["id"]
+            save_store(store)
+            out = sessions_public(store)
+            out["ok"] = True
+            out["history"] = _active(store).get("history", [])
+            return 200, out
         if action == "new":
             store["sessions"] = [
                 x for x in store["sessions"]
@@ -491,7 +623,7 @@ OPENCODE_FREE_FALLBACK = ["big-pickle", "mimo-v2.6-flash-free",
 def zen_free_models():
     try:
         req = urllib.request.Request("https://opencode.ai/zen/v1/models",
-            headers={"User-Agent": "CyberYousf/3.17"})
+            headers={"User-Agent": "CyberYousf/3.24"})
         with urllib.request.urlopen(req, timeout=6) as r:
             d = json.load(r)
         out = []
@@ -545,9 +677,63 @@ def fcc_models():
     except Exception:
         return []
 
-CLAUDE_MODELS = [("claude-opus-4-5", "Claude Opus 4.5"),
+# 3.24 parity: same models the original Claude terminal /model menu
+# shows (aliases default/opus/sonnet/haiku/fable) + pinned 4.5 ids.
+# Aliases route through the same FCC/CLI --model path; without a
+# provider/key in FCC Admin they error honestly, never faked.
+CLAUDE_MODELS = [("default", "Default (Opus)"),
+                 ("opus", "Opus"),
+                 ("sonnet", "Sonnet"),
+                 ("haiku", "Haiku"),
+                 ("fable", "Fable"),
+                 ("claude-opus-4-5", "Claude Opus 4.5"),
                  ("claude-sonnet-4-5", "Claude Sonnet 4.5"),
                  ("claude-haiku-4-5", "Claude Haiku 4.5")]
+
+def pretty_model_label(mid):
+    """Hide raw routing ids (custom_..., *-freecc-no-thinking)
+    behind a clean display name; exact id still sent upstream."""
+    s = str(mid or "")
+    s = re.sub(r"^custom[_:-]", "", s)
+    s = re.sub(r"[-_]freecc.*$", "", s)
+    s = re.sub(r"[-_]no[-_]thinking$", "", s)
+    return s or str(mid)
+
+def claude_settings_path():
+    return os.path.join(os.environ.get("HOME", "/root"),
+                        ".claude", "settings.json")
+
+def terminal_model():
+    """Model the original terminal Claude will use (settings.json)."""
+    try:
+        with open(claude_settings_path(), encoding="utf-8") as f:
+            return (json.load(f).get("model") or "").strip() or None
+    except Exception:
+        return None
+
+def sync_terminal_model(mid):
+    """Chat -> terminal: same selected Claude model both sides."""
+    if not mid or mid.startswith(("custom:", "opencode/", "ayai/")):
+        return False
+    if mid in JARVIS_MODELS:
+        return False
+    try:
+        p = claude_settings_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        data = {}
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f) or {}
+        except Exception:
+            data = {}
+        data["model"] = mid
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
 
 def model_list(current, refresh=True):
     out = []; seen = set()
@@ -567,7 +753,8 @@ def model_list(current, refresh=True):
         if mid in seen or "claude" not in mid.lower():
             continue
         seen.add(mid)
-        out.append({"id": mid, "label": mid + " (Claude \u00b7 FCC)",
+        out.append({"id": mid,
+                    "label": pretty_model_label(mid) + " (Claude \u00b7 FCC)",
                     "group": "claude", "available": True,
                     "note": "\u0644\u06d5 FCC\u200c\u06d5\u0648\u06d5 \u0632\u06cc\u0646\u062f\u0648\u0648\u06d5 \u2713"})
     for mid in JARVIS_MODELS:
@@ -580,7 +767,8 @@ def model_list(current, refresh=True):
         if mid in seen or "/" in mid:
             continue
         seen.add(mid)
-        out.append({"id": mid, "label": mid + " (FCC)",
+        out.append({"id": mid,
+                    "label": pretty_model_label(mid) + " (FCC)",
                     "group": "fcc", "available": True, "note": ""})
     oc, source, stale = oc_models(refresh)
     for m in oc:
@@ -599,12 +787,22 @@ def model_list(current, refresh=True):
             if cid in seen:
                 continue
             seen.add(cid)
+            _t = (p.get("tests") or {}).get(mid) or {}
             out.append({"id": cid,
                         "label": mid + " (" + p.get("name", "custom") + ")",
                         "group": "custom", "available": True,
+                        "test_ok": _t.get("ok"),
+                        "test_ms": _t.get("latency_ms"),
                         "note": PROVIDER_TYPE_LABELS.get(p.get("type"), "")})
     if (current or "").startswith("ayai/"):
         current = "gpt-6.1-sol"  # 3.22: ayai gone, fall back safely
+    # 3.24 parity: if the terminal model changed (settings.json) and
+    # chat is on a Claude/FCC model, chat follows the terminal.
+    tm = terminal_model()
+    claude_ids = [m[0] for m in CLAUDE_MODELS]
+    if tm and tm in seen and (not current or current in claude_ids
+                              or "claude" in str(current).lower()):
+        current = tm
     return {"current": current or "gpt-6.1-sol", "models": out,
             "source": source, "stale": stale, "opencode": oc_health(1.5)}
 
@@ -1075,8 +1273,61 @@ def providers_save(lst):
     try: os.chmod(PROVIDERS_FILE, 0o600)
     except Exception: pass
 
+def prov_clean_key(k):
+    """3.24: keys pasted with quotes / "Bearer " prefix / newlines /
+    surrounding text caused upstream 401 JWS/JWE errors. Normalise."""
+    k = str(k or "").strip()
+    k = k.strip("\"'`")
+    if k.lower().startswith("bearer "):
+        k = k[7:].strip().strip("\"'`")
+    # first whitespace-free token only (drops pasted labels/newlines)
+    parts = k.split()
+    k = parts[0] if parts else ""
+    return k.strip("\"'`,;")
+
+def prov_clean_base(u):
+    u = str(u or "").strip().strip("\"'`").rstrip("/")
+    for suf in ("/chat/completions", "/messages", "/responses", "/models"):
+        if u.lower().endswith(suf):
+            u = u[: -len(suf)].rstrip("/")
+            break
+    return u
+
+def prov_friendly(p, status, body):
+    """Clean Kurdish error, no raw JSON dump (3.24)."""
+    detail = ""
+    try:
+        d = json.loads(body or "{}")
+        if isinstance(d, dict):
+            e = d.get("error")
+            detail = str((e.get("message") if isinstance(e, dict) else e)
+                         or d.get("detail") or d.get("message")
+                         or d.get("title") or "")
+    except Exception:
+        detail = str(body or "")[:160]
+    detail = prov_clean_error(p, detail)[:180]
+    if status in (401, 403):
+        msg = ("کلیلەکە هەڵەیە یان کار ناکات (HTTP %d) — کلیلی ڕاست لە "
+               "پڕۆڤایدەرەکان دابنێ. هێنانی لیستی مۆدێلەکان بەڵگەی "
+               "کارکردنی کلیل نییە." % status)
+    elif status == 404:
+        msg = "نەدۆزرایەوە (HTTP 404) — Base URL یان ناوی مۆدێلەکە بپشکنە."
+    elif status == 410:
+        msg = "ئەم مۆدێلە کۆتایی هاتووە (HTTP 410) — مۆدێلێکی تر هەڵبژێرە."
+    elif status == 429:
+        msg = "سنووری داواکاری تێپەڕی (HTTP 429) — کەمێک چاوەڕێ بکە."
+    elif status >= 500:
+        msg = "هەڵەی سێرڤەری پڕۆڤایدەر (HTTP %d) — دواتر هەوڵ بدەرەوە." % status
+    elif status:
+        msg = "پڕۆڤایدەر هەڵەی دا (HTTP %d)." % status
+    else:
+        msg = "پەیوەندی بە پڕۆڤایدەر نەکرا — ئینتەرنێت/Base URL بپشکنە."
+    if detail and "[key]" not in detail and detail.lower() not in msg.lower():
+        msg += " (" + detail + ")"
+    return msg
+
 def provider_public(p):
-    key = p.get("api_key") or ""
+    key = prov_clean_key(p.get("api_key"))
     masked = ("••••" + key[-4:]) if len(key) >= 8 else ("••••" if key else "")
     return {"id": p["id"], "name": p.get("name", ""),
             "base_url": p.get("base_url", ""), "type": p.get("type", "openai"),
@@ -1107,7 +1358,7 @@ def prov_headers(p):
     h = {"Content-Type": "application/json",
          "Accept": "application/json, text/event-stream",
          "User-Agent": "CyberYousf/3.17"}
-    key = p.get("api_key") or ""
+    key = prov_clean_key(p.get("api_key"))
     if p.get("type") == "anthropic":
         if key:
             h["x-api-key"] = key
@@ -1117,10 +1368,13 @@ def prov_headers(p):
     return h
 
 def prov_candidates(p, path):
-    base = (p.get("base_url") or "").rstrip("/")
+    base = prov_clean_base(p.get("base_url"))
     if base.endswith("/v1"):
         return [base + path]
-    if p.get("type") == "anthropic":
+    # root base (no path): standard APIs live under /v1 -> try it FIRST
+    # (3.24; before, base+path first could 401 and never reach /v1)
+    m = re.match(r"^https?://[^/]+$", base)
+    if m or p.get("type") == "anthropic":
         return [base + "/v1" + path, base + path]
     return [base + path, base + "/v1" + path]
 
@@ -1141,13 +1395,12 @@ def prov_open(p, path, data=None, timeout=60):
                 body = e.read().decode("utf-8", "replace")
             except Exception:
                 body = ""
-            last = ProvError(e.code, prov_clean_error(
-                p, "HTTP %s: %s" % (e.code, body[:500])))
-            if e.code == 404 and i + 1 < len(urls):
+            last = ProvError(e.code, prov_friendly(p, e.code, body[:800]))
+            if e.code in (404, 405) and i + 1 < len(urls):
                 continue
             raise last
         except Exception as e:
-            raise ProvError(0, prov_clean_error(p, str(e)))
+            raise ProvError(0, prov_friendly(p, 0, str(e)))
     raise last or ProvError(0, "provider error")
 
 def prov_json(p, path, data=None, timeout=60):
@@ -1176,34 +1429,63 @@ def provider_fetch_models(p):
             ids.append(str(mid))
     return ids, int((time.time() - t0) * 1000)
 
-def provider_test_one(p, model):
-    t0 = time.time()
-    typ = p.get("type")
+def _prov_reply_text(typ, d):
+    """Extract real reply text; empty string = no real reply (3.24)."""
     try:
         if typ == "anthropic":
-            prov_json(p, "/messages",
-                      {"model": model, "max_tokens": 1,
-                       "messages": [{"role": "user", "content": "ping"}]},
-                      timeout=25)
-        elif typ == "responses":
-            prov_json(p, "/responses",
-                      {"model": model, "input": "ping",
-                       "max_output_tokens": 16}, timeout=25)
-        else:
-            try:
-                prov_json(p, "/chat/completions",
-                          {"model": model, "max_tokens": 1,
+            return "".join(b.get("text") or "" for b in (d.get("content") or [])
+                           if isinstance(b, dict))
+        if typ == "responses":
+            if d.get("output_text"):
+                return str(d["output_text"])
+            out = []
+            for item in d.get("output") or []:
+                for c in (item.get("content") or []) if isinstance(item, dict) else []:
+                    if isinstance(c, dict) and c.get("text"):
+                        out.append(c["text"])
+            return "".join(out)
+        ch = (d.get("choices") or [{}])[0]
+        m = ch.get("message") or {}
+        return str(m.get("content") or m.get("reasoning_content")
+                   or m.get("reasoning") or "")
+    except Exception:
+        return ""
+
+def provider_test_one(p, model):
+    """REAL test (3.24): minimal chat call; tick ONLY on real reply text."""
+    t0 = time.time()
+    typ = p.get("type")
+    if not prov_clean_key(p.get("api_key")):
+        return {"model": model, "ok": False, "latency_ms": 0,
+                "error": "کلیل نییە — سەرەتا کلیل دابنێ."}
+    try:
+        if typ == "anthropic":
+            d = prov_json(p, "/messages",
+                          {"model": model, "max_tokens": 16,
                            "messages": [{"role": "user", "content": "ping"}]},
-                          timeout=25)
+                          timeout=30)
+        elif typ == "responses":
+            d = prov_json(p, "/responses",
+                          {"model": model, "input": "ping",
+                           "max_output_tokens": 32}, timeout=30)
+        else:
+            body = {"model": model, "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "ping"}]}
+            try:
+                d = prov_json(p, "/chat/completions", body, timeout=30)
             except ProvError as e:
-                if e.status == 400 and "max_tokens" in e.msg:
-                    prov_json(p, "/chat/completions",
-                              {"model": model, "max_completion_tokens": 16,
-                               "messages": [{"role": "user",
-                                             "content": "ping"}]},
-                              timeout=25)
+                if e.status == 400 and ("max_tokens" in e.msg
+                                        or "max_completion" in e.msg):
+                    body.pop("max_tokens")
+                    body["max_completion_tokens"] = 32
+                    d = prov_json(p, "/chat/completions", body, timeout=30)
                 else:
                     raise
+        text = _prov_reply_text(typ, d if isinstance(d, dict) else {})
+        if not text.strip():
+            return {"model": model, "ok": False,
+                    "latency_ms": int((time.time() - t0) * 1000),
+                    "error": "وەڵامی بەتاڵ هات — مۆدێلەکە بەڕاستی کار ناکات."}
         return {"model": model, "ok": True,
                 "latency_ms": int((time.time() - t0) * 1000), "error": ""}
     except ProvError as e:
@@ -1213,13 +1495,13 @@ def provider_test_one(p, model):
     except Exception as e:
         return {"model": model, "ok": False,
                 "latency_ms": int((time.time() - t0) * 1000),
-                "error": prov_clean_error(p, str(e))}
+                "error": prov_friendly(p, 0, str(e))}
 
 def provider_test_all(p):
     models = list(p.get("models") or [])
     results = [None] * len(models)
     with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(8, max(1, len(models)))) as ex:
+            max_workers=min(4, max(1, len(models)))) as ex:
         futs = {ex.submit(provider_test_one, p, m): i
                 for i, m in enumerate(models)}
         for fut in concurrent.futures.as_completed(futs):
@@ -2181,21 +2463,82 @@ body{background:
 .tool .body{font-size:15px}
 #statusline{font-size:14px}
 #spin{font-size:15.5px}
+
+/* ===== 3.24 declutter top: compact card, one neat action row ===== */
+.hdr{align-items:center;gap:11px;padding:10px 13px;border-radius:16px}
+.hdr .logo{font-size:11.5px;line-height:1.3;flex:none}
+.hdr .meta{flex:1;min-width:0;padding-top:0}
+.htitle{display:flex;align-items:center;gap:7px;font-size:15.5px;white-space:nowrap}
+#hdot{width:8px;height:8px;border-radius:50%;background:#7fb069;flex:none;
+ box-shadow:0 0 0 3px rgba(127,176,105,.18)}
+#hdr-model{direction:ltr;text-align:left;font-size:13px;color:#a89c8d;
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+#hdr-model.open{white-space:normal;word-break:break-all}
+#modelrow{gap:6px;margin-top:9px}
+#modelsel{min-height:42px;border-radius:12px;padding:7px 9px}
+.mbtn{min-height:42px;border-radius:12px;display:inline-flex;align-items:center;
+ justify-content:center;gap:6px;white-space:nowrap;flex:none;padding:7px 10px;
+ background:linear-gradient(180deg,#211b16,#141110);
+ box-shadow:0 5px 16px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.05)}
+.mbtn svg{width:17px;height:17px;flex:none}
+.mbtn.iconbtn{padding:7px 9px}
+#provrow{margin-top:7px}
+#provb{min-height:42px;display:flex;align-items:center;justify-content:center;gap:8px;
+ background:linear-gradient(180deg,#211b16,#141110);
+ box-shadow:0 5px 16px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.05)}
+#provb svg{width:18px;height:18px;color:#d97757;flex:none}
+@media (max-width:380px){.mbtn span{display:none}.mbtn{padding:7px 9px}
+ #provb span{display:inline}}
+
+/* ===== 3.24c neat Claude toolbar + model picker sheet ===== */
+#modelrow{align-items:stretch}
+#modelbtn{flex:1;min-width:0;min-height:42px;display:flex;align-items:center;gap:6px;
+ direction:ltr;text-align:left;background:linear-gradient(180deg,#211b16,#141110);
+ color:#f3ede4;border:1px solid #38302a;border-radius:12px;padding:7px 11px;
+ font-size:14.5px;font-family:inherit;cursor:pointer;
+ box-shadow:0 4px 14px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.05)}
+#modelbtn-label{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#modelbtn svg{width:16px;height:16px;flex:none;color:#e8a184}
+#modelpanel{position:fixed;inset:0;z-index:32;background:rgba(0,0,0,.72);
+ display:none;overflow-y:auto;padding:14px 12px calc(18px + env(safe-area-inset-bottom))}
+#modelpanel.open{display:block}
+#modelsearch{width:100%;box-sizing:border-box;background:#171412;color:#fff;
+ border:1px solid #453e38;border-radius:11px;padding:10px 12px;font-size:16px;
+ font-family:inherit;outline:none;margin:4px 0 10px}
+#modelsearch:focus{border-color:#d97757}
+.mgroup{color:#e8a184;font-size:14px;font-weight:700;margin:12px 2px 6px}
+.mrow{display:flex;align-items:center;gap:8px;width:100%;text-align:start;
+ background:linear-gradient(180deg,#1e1a17,#161312);border:1px solid #332e2a;
+ border-radius:12px;padding:9px 11px;margin-bottom:6px;color:#f3ede4;
+ font-family:inherit;cursor:pointer;min-height:46px}
+.mrow.sel{border-color:#d97757;background:#241811}
+.mrow:disabled{opacity:.45}
+.mmain{flex:1;min-width:0}
+.mlabel{display:block;direction:ltr;text-align:left;font-size:14.5px;
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mnote{display:block;font-size:12.5px;color:#a89c8d;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis}
+.msel{color:#a3c585;font-weight:700;flex:none}
+#modelrefresh{margin-top:10px}
 </style></head><body>
 <div id="term">
- <div class="hdr"><div class="logo"> ▐▛███▜▌
-▝▜█████▛▘
-  ▘▘ ▝▝</div>
- <div class="meta"><b>Claude Code</b> <span class="dim">v3.23 · Cyber Yousf</span><br>
- <span id="hdr-model" class="dim">…</span><br>
- <span class="dim">/root/work</span></div></div>
- <div id="modelrow"><span>model:</span><select id="modelsel"></select>
- <button class="mbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان">⟳</button>
- <button class="mbtn" id="newb">دانیشتنی نوێ</button><button class="mbtn" id="sessb" title="دانیشتنەکان" aria-label="دانیشتنەکان"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg> دانیشتنەکان</button></div>
- <div id="provrow"><button id="provb"><b>⚙</b> پڕۆڤایدەرەکان · Providers</button>
- <span id="provcount"></span></div>
+ <div class="hdr"><div class="logo">▐▛███▜▌
+▝▜█████▛▘</div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.24</span><span id="hdot" title="دۆخ"></span></div>
+ <div id="hdr-model" class="dim" title="">…</div></div></div>
+ <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
+ <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
+ <button class="mbtn iconbtn" id="newb" title="دانیشتنی نوێ" aria-label="دانیشتنی نوێ"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><span>نوێ</span></button><button class="mbtn" id="sessb" title="دانیشتنەکان" aria-label="دانیشتنەکان"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg><span>دانیشتنەکان</span></button></div>
  <div id="chat"></div>
  <div id="spin"></div>
+</div>
+<div id="modelpanel">
+ <div class="provcard"><div class="phead"><h2>مۆدێلەکان</h2>
+ <button class="pbtn2" id="modelclose">داخستن ✕</button></div>
+ <input id="modelsearch" dir="auto" placeholder="گەڕان بە ناوی مۆدێل…">
+ <div id="modellist"></div>
+ <button class="pbtn" id="modelrefresh">نوێکردنەوەی لیستەکە</button>
+ </div>
 </div>
 <div id="provpanel">
  <div class="provcard"><div class="phead"><h2>⚙ پڕۆڤایدەرەکان</h2>
@@ -2212,7 +2555,7 @@ body{background:
  <div class="pfield"><label>API key</label>
  <input id="pkey" class="ltr" type="password" autocomplete="off"
  placeholder="sk-…"></div>
- <div class="pfield"><label>جۆر · Type</label>
+ <div class="pfield"><label>جۆر</label>
  <select id="ptype"><option value="openai">OpenAI-compatible</option>
  <option value="anthropic">Anthropic</option>
  <option value="responses">Responses</option></select></div>
@@ -2229,7 +2572,7 @@ body{background:
 <div id="promptwrap"><div id="promptbox"><span id="gt">&gt;</span>
 <textarea id="inp" rows="1" dir="auto" placeholder="لێرە بنووسە…"></textarea>
 <button id="send" title="بنێرە">↑</button></div></div>
-<div id="statusline"><span id="automode">▶▶ auto mode on</span>
+<div id="statusline"><span id="automode">▶▶ دۆخی خۆکار چالاکە</span>
 <span id="status">…</span></div>
 <script>
 const term=document.getElementById('term'),chat=document.getElementById('chat'),
@@ -2238,14 +2581,14 @@ const term=document.getElementById('term'),chat=document.getElementById('chat'),
 let busy=false,spinTimer=null,curModel='';
 const LANG=(new URLSearchParams(location.search).get('lang')||'ku');
 const L={
- ku:{stop:'■ وەستاندن · Stop',stopping:'دەوەستێت…',stopped:'وەستێنرا ■',
+ ku:{stop:'■ وەستاندن',stopping:'دەوەستێت…',stopped:'وەستێنرا ■',
   think:'بیرکردنەوە',revert:'گەڕانەوە بۆ پێش ئەم پەیامە',
   revTitle:'➥ گەڕانەوە بۆ ئەم پەیامە؟',
   revText:'ئەم پەیامە و هەموو ئەوەی دوای دێت لە دانیشتنەکە دەسڕدرێتەوە و دەگەڕێیتەوە بۆ پێش ئەم پەیامە، وەک OpenCode. دەقی پەیامەکە دەگەڕێتەوە ناو بۆکسی نووسین بۆ دەستکاری و ناردنەوە.',
   cancel:'هەڵوەشاندنەوە',revOk:'بەڵێ، بگەڕێوە ➥',
   revDone:'گەڕایتەوە بۆ پێش پەیامەکە ➥ دەقەکە لە بۆکسی نووسینە',
   running:'کاردەکات…'},
- ar:{stop:'■ إيقاف · Stop',stopping:'جارٍ الإيقاف…',stopped:'تم الإيقاف ■',
+ ar:{stop:'■ إيقاف',stopping:'جارٍ الإيقاف…',stopped:'تم الإيقاف ■',
   think:'التفكير',revert:'الرجوع إلى ما قبل هذه الرسالة',
   revTitle:'➥ الرجوع إلى هذه الرسالة؟',
   revText:'ستُحذف هذه الرسالة وكل ما بعدها من الجلسة وستعود إلى ما قبلها، مثل OpenCode. سيعود نص الرسالة إلى مربع الكتابة للتعديل وإعادة الإرسال.',
@@ -2259,6 +2602,53 @@ const L={
   cancel:'Cancel',revOk:'Yes, revert ➥',
   revDone:'Reverted to before the message ➥ text is in the writing box',
   running:'Running…'}}[LANG]||{};
+
+/* 3.24 i18n: each language fully itself (proper names kept) */
+const I18N={
+ ar:{'دانیشتنەکان':'الجلسات','مۆدێلەکان':'النماذج','نوێ':'جديد',
+ 'داخستن':'إغلاق','هەڵوەشاندنەوە':'إلغاء','ناو':'الاسم','جۆر':'النوع',
+ 'پڕۆڤایدەرەکان':'المزودون','+ زیادکردنی پڕۆڤایدەر':'+ إضافة مزود',
+ 'زیاد بکە و مۆدێلەکان بهێنە':'أضف واجلب النماذج',
+ 'نوێکردنەوەی لیستەکە':'تحديث القائمة','لێرە بنووسە…':'اكتب هنا…',
+ 'گەڕان بە ناوی مۆدێل…':'ابحث باسم النموذج…',
+ 'بۆ نموونە: My Provider':'مثال: My Provider',
+ 'دۆخی خۆکار چالاکە':'الوضع التلقائي مفعّل',
+ 'گەڕانەوە':'رجوع','سڕینەوە':'حذف','ناوگۆڕین':'إعادة تسمية',
+ 'پینکردن':'تثبيت','تاقیکردنەوەی هەموو':'اختبار الكل',
+ 'هێنانی مۆدێلەکان':'جلب النماذج','پاشەکەوتکردن':'حفظ',
+ 'دانیشتنی نوێ':'جلسة جديدة','گەڕان':'بحث',
+ 'OpenCode خۆڕایی':'OpenCode مجاني','پڕۆڤایدەرەکانی خۆم':'مزودوني',
+ 'کار ناکات':'لا يعمل','چاوەڕێ بکە':'انتظر'},
+ en:{'دانیشتنەکان':'Sessions','مۆدێلەکان':'Models','نوێ':'New',
+ 'داخستن':'Close','هەڵوەشاندنەوە':'Cancel','ناو':'Name','جۆر':'Type',
+ 'پڕۆڤایدەرەکان':'Providers','+ زیادکردنی پڕۆڤایدەر':'+ Add provider',
+ 'زیاد بکە و مۆدێلەکان بهێنە':'Add and fetch models',
+ 'نوێکردنەوەی لیستەکە':'Refresh list','لێرە بنووسە…':'Write here…',
+ 'گەڕان بە ناوی مۆدێل…':'Search by model name…',
+ 'بۆ نموونە: My Provider':'e.g. My Provider',
+ 'دۆخی خۆکار چالاکە':'Auto mode on',
+ 'گەڕانەوە':'Revert','سڕینەوە':'Delete','ناوگۆڕین':'Rename',
+ 'پینکردن':'Pin','تاقیکردنەوەی هەموو':'Test all',
+ 'هێنانی مۆدێلەکان':'Fetch models','پاشەکەوتکردن':'Save',
+ 'دانیشتنی نوێ':'New session','گەڕان':'Search',
+ 'OpenCode خۆڕایی':'OpenCode free','پڕۆڤایدەرەکانی خۆم':'My providers',
+ 'کار ناکات':'not working','چاوەڕێ بکە':'please wait'}};
+function applyI18n(root){
+ const d=I18N[LANG]; if(!d)return;
+ const keys=Object.keys(d).sort((a,b)=>b.length-a.length);
+ const tr=t=>{let o=t;keys.forEach(k=>{if(o.indexOf(k)>=0)o=o.split(k).join(d[k])});return o};
+ const w=document.createTreeWalker(root||document.body,NodeFilter.SHOW_TEXT);
+ const nodes=[];while(w.nextNode())nodes.push(w.currentNode);
+ nodes.forEach(n=>{const v=tr(n.nodeValue);if(v!==n.nodeValue)n.nodeValue=v});
+ document.querySelectorAll('[placeholder]').forEach(e=>{
+  e.placeholder=tr(e.placeholder)});
+ document.documentElement.lang=LANG==='ar'?'ar':LANG==='en'?'en':'ckb';
+ document.documentElement.dir=LANG==='en'?'ltr':'rtl';}
+document.addEventListener('DOMContentLoaded',()=>applyI18n());
+new MutationObserver(m=>{if(I18N[LANG])m.forEach(x=>x.addedNodes.forEach(
+ n=>{if(n.nodeType===1)applyI18n(n)}))}).observe(document.body,
+ {childList:true,subtree:true});
+
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 function fmt(s){let h=esc(s);
  h=h.replace(/```[a-zA-Z0-9_-]*\n?([\s\S]*?)```/g,(m,c)=>'<pre>'+c+'</pre>');
@@ -2552,7 +2942,7 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
      esc(ev.text)+'</span>')}
     else if(ev.t==='error'){thinkDone();line('err','●',ev.text)}
     else if(ev.t==='system'&&ev.model){status.textContent=ev.model;
-     document.getElementById('hdr-model').textContent=ev.model}
+     var hm=document.getElementById('hdr-model');hm.textContent=ev.model;hm.title=ev.model}
     else if(ev.t==='wait'){status.textContent=ev.text}
    }}
   thinkDone();if(cur){cur.innerHTML=fmt(acc);if(cur._wrap)cur._wrap.classList.remove('streaming')}}
@@ -2576,7 +2966,14 @@ const SLASH=[['/help','Show commands',1],['/clear','New conversation',1],
 ['/statusline','Status line'],['/terminal-setup','Terminal keys'],
 ['/bug','Report a bug'],['/release-notes','Release notes'],
 ['/login','Sign in'],['/logout','Sign out'],['/upgrade','Upgrade plan'],
-['/privacy-settings','Privacy settings'],['/install-github-app','GitHub app']];
+['/privacy-settings','Privacy settings'],['/install-github-app','GitHub app'],
+['/effort','Reasoning effort'],['/fast','Fast mode'],
+['/plan','Plan mode'],['/tasks','Background tasks'],
+['/diff','View diff'],['/copy','Copy last reply'],
+['/export','Export conversation'],['/rename','Rename session',2],
+['/fork','Fork session'],['/sandbox','Sandbox settings'],
+['/statusline','Status line'],['/keybindings','Keybindings (terminal)'],
+['/exit','Exit (terminal)'],['/quit','Quit (terminal)']];
 const slashmenu=document.getElementById('slashmenu');
 let slashItems=[],slashSel=0,slashLastQ=null;
 function slashOpen(){return slashmenu.classList.contains('open')}
@@ -2623,39 +3020,62 @@ inp.addEventListener('input',renderSlash);
 document.addEventListener('click',e=>{
  if(e.target!==inp&&!slashmenu.contains(e.target))closeSlash()});
 
-let modelTries=0;
+let modelTries=0,allModels=[];
+const MGROUPS=[['claude','Claude · Opus / Sonnet / Haiku (FCC)'],
+ ['jarvis','Jarvis'],['fcc','FCC'],
+ ['opencode','OpenCode خۆڕایی'],
+ ['custom','پڕۆڤایدەرەکانی خۆم']];
+function shortModel(id){if(!id)return'…';
+ let m=id.replace(/^custom:[^/]+\//,'').replace(/^opencode\//,'');
+ return m}
+function setCurModel(id){curModel=id;
+ document.getElementById('modelbtn-label').textContent=shortModel(id);
+ document.getElementById('modelbtn').title=id;
+ var hm=document.getElementById('hdr-model');
+ hm.textContent=shortModel(id);hm.title=id}
+function renderModelList(){
+ const q=(document.getElementById('modelsearch').value||'').toLowerCase();
+ const box=document.getElementById('modellist');box.innerHTML='';
+ MGROUPS.forEach(pair=>{
+  const list=allModels.filter(m=>(m.group||'fcc')===pair[0]&&
+   (!q||(m.label+' '+m.id).toLowerCase().indexOf(q)>=0));
+  if(!list.length)return;
+  const h=document.createElement('div');h.className='mgroup';
+  h.textContent=pair[1];box.appendChild(h);
+  list.forEach(m=>{
+   const b=document.createElement('button');b.type='button';
+   b.className='mrow'+(m.id===curModel?' sel':'');
+   b.disabled=!m.available;
+   let st='';
+   if(m.test_ok===true)st='<span class="st ok">✓ '+(m.test_ms||'')+'ms</span>';
+   else if(m.test_ok===false)st='<span class="st bad">✗ کار ناکات</span>';
+   b.innerHTML='<span class="mmain"><span class="mlabel">'+esc(m.label)+
+    '</span>'+(m.note?'<span class="mnote">'+esc(m.note)+'</span>':'')+
+    '</span>'+st+(m.id===curModel?'<span class="msel">✓</span>':'');
+   b.onclick=async()=>{
+    const r2=await fetch('/model',{method:'POST',
+     headers:{'Content-Type':'application/json'},
+     body:JSON.stringify({model:m.id})});
+    const j2=await r2.json().catch(()=>({}));
+    if(r2.ok){setCurModel(m.id);closeModels();
+     status.textContent='مۆدێل: '+shortModel(m.id)+' ✓'}
+    else status.textContent='هەڵە: '+((j2&&j2.error)||r2.status)};
+   box.appendChild(b)})});
+ if(!box.children.length)box.innerHTML='<div class="provsub">هیچ مۆدێلێک نەدۆزرایەوە.</div>'}
+function openModels(){document.getElementById('modelpanel').classList.add('open');
+ renderModelList();models(false)}
+function closeModels(){document.getElementById('modelpanel').classList.remove('open')}
+document.getElementById('modelbtn').onclick=openModels;
+document.getElementById('modelclose').onclick=closeModels;
+document.getElementById('modelsearch').oninput=renderModelList;
+document.getElementById('modelrefresh').onclick=()=>models(true);
 async function models(manual){try{
  if(manual){modelTries=0;status.textContent='مۆدێلەکان نوێ دەکرێنەوە…'}
  const r=await fetch('/models');const j=await r.json();
- const sel=document.getElementById('modelsel');const keep=sel.value||j.current;
- sel.innerHTML='';
- const GROUPS=[['claude','Claude \u00b7 Opus / Sonnet / Haiku (FCC)'],
-  ['jarvis','Jarvis'],['fcc','FCC'],
-  ['opencode','OpenCode \u062e\u06c6\u0695\u0627\u06cc\u06cc \u00b7 Free'],
-  ['custom','\u067e\u0695\u06c6\u06a4\u0627\u06cc\u062f\u06d5\u0631\u06d5\u06a9\u0627\u0646\u06cc \u062e\u06c6\u0645 \u00b7 Custom']];
- const byGroup={};
- (j.models||[]).filter(m=>m.group!=='ayai'&&!/^ayai\//.test(m.id||'')).forEach(m=>{const g=m.group||'fcc';
-  (byGroup[g]=byGroup[g]||[]).push(m)});
- GROUPS.forEach(pair=>{const list=byGroup[pair[0]];
-  if(!list||!list.length)return;
-  const og=document.createElement('optgroup');og.label=pair[1];
-  list.forEach(m=>{const o=document.createElement('option');
-   o.value=m.id;
-   o.textContent=(m.available?'':'\ud83d\udd12 ')+m.label+(m.note?' \u2014 '+m.note:'');
-   o.disabled=!m.available;if(m.id===keep)o.selected=true;
-   og.appendChild(o)});
-  sel.appendChild(og)});
- curModel=sel.value;
- document.getElementById('hdr-model').textContent=curModel;
- sel.onchange=async()=>{const r2=await fetch('/model',{method:'POST',
-   headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({model:sel.value})});
-  const j2=await r2.json().catch(()=>({}));
-  if(r2.ok){curModel=sel.value;
-   document.getElementById('hdr-model').textContent=curModel;
-   status.textContent='مۆدێل: '+sel.value+' ✓'}
-  else status.textContent='هەڵە: '+((j2&&j2.error)||r2.status)};
- sel.onfocus=()=>models(false);
+ allModels=(j.models||[]).filter(m=>m.group!=='ayai'&&!/^ayai\//.test(m.id||''));
+ setCurModel(curModel&&allModels.some(m=>m.id===curModel)?curModel:j.current);
+ if(document.getElementById('modelpanel').classList.contains('open'))
+  renderModelList();
  if(j.stale&&modelTries<15){modelTries++;
   status.textContent='OpenCode دەست پێ دەکات؛ لیستی مۆدێل نوێ دەبێتەوە…';
   setTimeout(()=>models(false),4000)}
@@ -2673,7 +3093,7 @@ function typeLabel(t){return t==='anthropic'?'Anthropic':
  t==='responses'?'Responses':'OpenAI-compatible'}
 function renderProviders(){
  const box=document.getElementById('provlist');box.innerHTML='';
- document.getElementById('provcount').textContent=
+ var pc=document.getElementById('provcount');if(pc)pc.textContent=
   provList.length?provList.length+' پڕۆڤایدەر':'';
  if(!provList.length){const d=document.createElement('div');
   d.className='provcard';d.innerHTML='<div class="provsub">هێشتا هیچ پڕۆڤایدەرێک نییە — لە سەرەوە یەکێک زیاد بکە.</div>';
@@ -2721,7 +3141,7 @@ async function provAction(p,act,btn){
  try{
   if(act==='fetch'){pstat('مۆدێلەکانی '+p.name+' دەهێنرێن…');
    const j=await pj('/providers/fetch',{id:p.id});
-   pstat(j.models.length+' مۆدێل هات ✓ ('+j.latency_ms+'ms)')}
+   pstat(j.models.length+' مۆدێل هات ('+j.latency_ms+'ms) — هێنانی لیست بەڵگەی کارکردنی کلیل نییە؛ «تێستی هەموو» دابگرە')}
   else{pstat('هەموو مۆدێلەکانی '+p.name+' پێکەوە تێست دەکرێن…');
    const j=await pj('/providers/test-all',{id:p.id});
    const ok=j.results.filter(x=>x.ok).length;
@@ -2732,7 +3152,7 @@ async function provAction(p,act,btn){
 function openProv(){document.getElementById('provpanel').classList.add('open');
  pstat('');loadProviders()}
 function closeProv(){document.getElementById('provpanel').classList.remove('open')}
-document.getElementById('provb').onclick=openProv;
+/* 3.24: Providers entry moved to Access (owner order) */
 document.getElementById('provclose').onclick=closeProv;
 document.getElementById('padd').onclick=async()=>{
  const name=document.getElementById('pname').value.trim(),
@@ -2749,7 +3169,7 @@ document.getElementById('padd').onclick=async()=>{
   document.getElementById('purl').value='';
   pstat('زیادکرا ✓ مۆدێلەکان دەهێنرێن…');
   try{const f=await pj('/providers/fetch',{id:j.provider.id});
-   pstat(f.models.length+' مۆدێل هات ✓ ('+f.latency_ms+'ms) — ئێستا «تێستکردنی هەموو» دابگرە')}
+   pstat(f.models.length+' مۆدێل هات ('+f.latency_ms+'ms) — ئێستا «تێستی هەموو» دابگرە بۆ تێستی ڕاستەقینە')}
   catch(e){pstat('زیادکرا، بەڵام هێنانی مۆدێل سەرکەوتوو نەبوو: '+e.message)}
   await loadProviders();models(false);
  }catch(e){pstat('هەڵە: '+e.message)}
@@ -2757,6 +3177,7 @@ document.getElementById('padd').onclick=async()=>{
 if(location.search.indexOf('providers')>=0)openProv();
 else loadProviders();
 
+document.getElementById('hdr-model').onclick=function(){this.classList.toggle('open')};
 hist();health();models(false);
 </script>
 
@@ -3110,8 +3531,8 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 d = {}
             name = (d.get("name") or "").strip()[:80]
-            base = (d.get("base_url") or "").strip().rstrip("/")
-            key = (d.get("api_key") or "").strip()
+            base = prov_clean_base(d.get("base_url"))
+            key = prov_clean_key(d.get("api_key"))
             typ = (d.get("type") or "openai").strip()
             if not name or not base:
                 self._send(400, json.dumps(
@@ -3149,6 +3570,7 @@ class H(BaseHTTPRequestHandler):
                                             ensure_ascii=False))
                 return
             st = load_state(); st["model"] = mid; save_state(st)
+            sync_terminal_model(mid)  # 3.24: terminal shows same model
             self._send(200, json.dumps({"ok": True, "model": mid},
                                         ensure_ascii=False))
             return
@@ -3380,7 +3802,10 @@ class H(BaseHTTPRequestHandler):
                     cmd += ["--append-system-prompt", user_sys]
                 if model:
                     cmd += ["--model", model]
-                if cont:
+                if cont and state.get("session_id"):
+                    # 3.24 parity: resume the exact shared CLI session
+                    cmd += ["--resume", str(state["session_id"])]
+                elif cont:
                     cmd.append("--continue")
                 cmd.append(prompt_text)
                 _current["stopped"] = False
@@ -3462,6 +3887,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.23 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.24 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
