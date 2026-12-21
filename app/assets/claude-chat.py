@@ -112,9 +112,26 @@ def _new_session_obj(src=None):
             "seed_oc": src.get("seed_oc")}
 
 def load_store():
+    # crash-safe: if STATE is corrupt/missing, recover from .bak
+    for cand in (STATE, STATE + ".bak"):
+        try:
+            with open(cand, encoding="utf-8") as f:
+                s = json.load(f)
+        except Exception:
+            continue
+        got = _store_from(s)
+        if got is not None:
+            if cand != STATE:
+                save_store(got)  # restore main file from backup
+            return got
+    sess = _new_session_obj()
+    store = {"version": 2, "active_id": sess["id"], "model": None,
+             "oc_pins": [], "sessions": [sess]}
+    save_store(store)
+    return store
+
+def _store_from(s):
     try:
-        with open(STATE, encoding="utf-8") as f:
-            s = json.load(f)
         if isinstance(s, dict) and isinstance(s.get("sessions"), list) \
                 and s["sessions"]:
             s.setdefault("oc_pins", [])
@@ -133,17 +150,23 @@ def load_store():
             return store
     except Exception:
         pass
-    sess = _new_session_obj()
-    store = {"version": 2, "active_id": sess["id"], "model": None,
-             "oc_pins": [], "sessions": [sess]}
-    save_store(store)
-    return store
+    return None
 
 def save_store(store):
+    # atomic write + previous good copy kept as .bak for recovery
     try:
         tmp = STATE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(store, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            if os.path.exists(STATE):
+                with open(STATE, "rb") as a, \
+                        open(STATE + ".bak", "wb") as b:
+                    b.write(a.read())
+        except Exception:
+            pass
         os.replace(tmp, STATE)
     except Exception:
         pass
@@ -2941,6 +2964,42 @@ class H(BaseHTTPRequestHandler):
             with _store_lock:
                 self._send(200, json.dumps(sessions_public(load_store()),
                                            ensure_ascii=False))
+        elif self.path.startswith("/sessions/export"):
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            with _store_lock:
+                store = load_store()
+                sid = (q.get("id") or [store.get("active_id")])[0]
+                sess = next((x for x in store["sessions"]
+                             if x.get("id") == sid), None)
+                if sess is None:
+                    self._send(404, json.dumps(
+                        {"error": "session not found"}, ensure_ascii=False))
+                else:
+                    self._send(200, json.dumps(
+                        {"exported": _now(), "session": sess},
+                        ensure_ascii=False))
+        elif self.path.startswith("/sessions/search"):
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            needle = ((q.get("q") or [""])[0]).strip().lower()
+            hits = []
+            if needle:
+                with _store_lock:
+                    for x in load_store()["sessions"]:
+                        for m in x.get("history") or []:
+                            txt = m.get("text") or ""
+                            i = txt.lower().find(needle)
+                            if i >= 0 or needle in (x.get("title") or "").lower():
+                                hits.append({
+                                    "session_id": x.get("id"),
+                                    "title": x.get("title"),
+                                    "role": m.get("role"),
+                                    "snippet": txt[max(0, i - 60):i + 120]
+                                    if i >= 0 else txt[:120]})
+                                break
+            self._send(200, json.dumps({"q": needle, "hits": hits[:50]},
+                                       ensure_ascii=False))
         elif self.path == "/oc-sessions":
             self._send(200, json.dumps(oc_sessions_public(),
                                        ensure_ascii=False))

@@ -205,8 +205,32 @@ public class PhoneBridge {
         } catch (IOException ignored) { }
     }
 
+    // Local audit log of phone actions (method+path only, never
+    // bodies or tokens). Viewable/clearable via /phone/audit.
+    private void audit(String method, String path) {
+        if (path.equals("/phone/health") || path.equals("/phone/audit"))
+            return;
+        try {
+            File f = new File(context.getFilesDir(), "phone-audit.log");
+            if (f.length() > 262144) {
+                byte[] all = new byte[(int) f.length()];
+                try (FileInputStream in = new FileInputStream(f)) {
+                    int n = in.read(all);
+                    try (FileOutputStream o = new FileOutputStream(f)) {
+                        o.write(all, n / 2, n - n / 2);
+                    }
+                }
+            }
+            try (FileOutputStream o = new FileOutputStream(f, true)) {
+                o.write((System.currentTimeMillis() + " " + method + " "
+                        + path + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) { }
+    }
+
     private String route(String method, String path, Map<String, String> q, String body)
             throws Exception {
+        audit(method, path);
         switch (path) {
             case "/phone/health":
                 return "ok host-bridge android=" + Build.VERSION.RELEASE
@@ -223,7 +247,16 @@ public class PhoneBridge {
                 }
                 if (q.containsKey("cmd")) cmd = q.get("cmd");
                 if ("app".equals(q.get("via"))) preferShizuku = false;
-                if (cmd.isEmpty()) return "usage: POST /phone/shell body=<host shell command>\n";
+                if (cmd.isEmpty()) return "usage: POST /phone/shell body=<host shell command>[&full=1]\n";
+                if ("1".equals(q.get("full"))) {
+                    String out = "/storage/emulated/0/Download/cyber-shell-"
+                            + System.currentTimeMillis() + ".txt";
+                    return host.hostShell("{ " + cmd + " ; } > "
+                            + shellQuote(out) + " 2>&1; echo saved-to " + out
+                            + "; wc -c " + shellQuote(out)
+                            + "; tail -c 20000 " + shellQuote(out),
+                            preferShizuku);
+                }
                 return host.hostShell(cmd, preferShizuku);
             }
             case "/phone/apps":
@@ -1251,6 +1284,49 @@ public class PhoneBridge {
             case "/phone/tasks/top":
                 return host.hostShell("ps -A -o PID,USER,%CPU,%MEM,NAME 2>/dev/null"
                         + " | head -n 41 || ps | head -n 41", true);
+            case "/phone/audit": {
+                if ("1".equals(q.get("clear"))) {
+                    if (!"1".equals(q.get("confirm")))
+                        return "refused: add confirm=1 to clear audit log\n";
+                    new File(context.getFilesDir(), "phone-audit.log").delete();
+                    return "audit log cleared\n";
+                }
+                int lines = clampInt(q.getOrDefault("lines", "100"), 1, 1000, 100);
+                File f = new File(context.getFilesDir(), "phone-audit.log");
+                if (!f.exists()) return "audit log empty\n";
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(new FileInputStream(f),
+                                StandardCharsets.UTF_8))) {
+                    java.util.ArrayDeque<String> dq = new java.util.ArrayDeque<>();
+                    String ln;
+                    while ((ln = r.readLine()) != null) {
+                        dq.addLast(ln);
+                        while (dq.size() > lines) dq.removeFirst();
+                    }
+                    for (String x : dq) sb.append(x).append("\n");
+                }
+                return sb.toString();
+            }
+            case "/phone/screen/snapshot": {
+                String p = "/storage/emulated/0/Pictures/cyber-"
+                        + System.currentTimeMillis() + ".png";
+                return host.hostShell("mkdir -p /storage/emulated/0/Pictures;"
+                        + " screencap -p " + shellQuote(p)
+                        + "; ls -l " + shellQuote(p)
+                        + "; uiautomator dump --compressed"
+                        + " /storage/emulated/0/cyber-ui.xml >/dev/null 2>&1;"
+                        + " head -c 20000 /storage/emulated/0/cyber-ui.xml", true);
+            }
+            case "/phone/storage/cleanup":
+                return host.hostShell("df -h /storage/emulated/0 | tail -n 1;"
+                        + " du -sh /storage/emulated/0/Android/data/*/cache"
+                        + " 2>/dev/null | sort -rh | head -n 15;"
+                        + " echo suggestions-only nothing deleted", true);
+            case "/phone/usage":
+                return host.hostShell("dumpsys batterystats 2>/dev/null"
+                        + " | head -n 40; dumpsys netstats 2>/dev/null"
+                        + " | head -n 30", true);
             case "/phone/batch": {
                 // Parallel READ-ONLY batch: body lines are GET paths.
                 // Writes/destructive actions are refused here (run singly,
@@ -1338,6 +1414,9 @@ public class PhoneBridge {
                         + "/phone/power/battery-saver?state=on|off /phone/power/doze-whitelist?action=list|add|remove&package= "
                         + "/phone/power/doze?state=status|unforce|force-idle&confirm=1 GET /phone/qs/tiles POST /phone/qs/click?tile= "
                         + "GET|POST /phone/input/ime[?id=] GET /phone/dpm/status /phone/network/diag /phone/tasks/top\n"
+                        + "v3.23 strengthening: GET /phone/audit?lines= POST /phone/audit?clear=1&confirm=1 "
+                        + "POST /phone/screen/snapshot (screenshot+UI dump) GET /phone/storage/cleanup (suggestions, no delete) "
+                        + "/phone/usage POST /phone/shell?full=1 (full output to Download file)\n"
                         + "POST /phone/batch body=read-only GET paths, one per line (parallel, writes refused)\n"
                         + "POST /phone/alarm?hour=&minute= /phone/timer?seconds= /phone/open-url?url= /phone/share body=text\n"
                         + "Auth: header X-Phone-Token (token in /root/work/PHONE.md)\n";
@@ -1363,7 +1442,9 @@ public class PhoneBridge {
                     "/phone/cmd/power", "/phone/files/stat",
                     "/phone/qs/tiles", "/phone/input/ime",
                     "/phone/dpm/status", "/phone/network/diag",
-                    "/phone/tasks/top", "/phone/power/doze"));
+                    "/phone/tasks/top", "/phone/power/doze",
+                    "/phone/audit", "/phone/storage/cleanup",
+                    "/phone/usage"));
 
     private String batchOne(String p) throws Exception {
         String path = p;

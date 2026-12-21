@@ -619,3 +619,16 @@ not device owner by itself.
 | Terminals (rish) | /phone/shell rish-style session, 60s timeout, uid header |
 | Audio / Patching / Auto / TV / vendor | Not in 3.23 (audio-policy/hooking/vendor APIs not legitimately available to shell uid, or out of scope) |
 | Development libraries | Standard Shizuku API (UserService shell); no extra libs copied |
+
+
+## v3.23 strengthening
+- Crash-safe sessions: atomic writes, .bak backup, corrupt-file recovery.
+- Session export (`/sessions/export`) and message search (`/sessions/search`).
+- Phone audit log (`/phone/audit`, local, method+path only, clearable).
+- Screenshot+UI dump together (`/phone/screen/snapshot`), storage cleanup
+  suggestions (`/phone/storage/cleanup`, no auto-delete), battery/data
+  usage (`/phone/usage`), shell full-output-to-file (`/phone/shell?full=1`).
+- Prompt import from clipboard per section (Claude/OpenCode separate).
+- Already present and verified: Shizuku binder death/received listeners,
+  auto-rebind, status states, batch read-only checks, 60s command timeout,
+  destructive confirmations, cached model lists, collapsed tool steps.

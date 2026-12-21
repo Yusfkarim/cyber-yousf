@@ -327,6 +327,29 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Import a prompt from the clipboard into one section.
+    private void pastePrompt(EditText input, TextView status) {
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            CharSequence cs = cm.hasPrimaryClip()
+                    && cm.getPrimaryClip().getItemCount() > 0
+                    ? cm.getPrimaryClip().getItemAt(0).coerceToText(this)
+                    : null;
+            if (cs == null || cs.toString().trim().isEmpty()) {
+                if (status != null) status.setText(
+                        "کلیپبۆرد بەتاڵە — هیچ نییە بۆ هێنان.");
+                return;
+            }
+            input.setText(cs.toString());
+            input.setSelection(input.getText().length());
+            if (status != null) status.setText(
+                    "لە کلیپبۆرد هێنرا ✓ ئێستا پاشەکەوت بکە.");
+        } catch (Exception e) {
+            if (status != null) status.setText("هێنان نەکرا: " + e.getMessage());
+        }
+    }
+
     // Long prompt field scrolls internally; at its edges the page
     // ScrollView takes over again (no trapped page scroll, v3.23).
     private void enableFieldScroll(final EditText et) {
@@ -784,6 +807,12 @@ public class MainActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
         pcpLp.setMargins(dp(4), 0, dp(4), 0); promptCopy.setLayoutParams(pcpLp);
         btnIcon(promptCopy, "ic_copy", 17, C_ACCENT); promptRow.addView(promptCopy);
+        Button promptPaste = makeButton("بهێنە", false,
+                v -> pastePrompt(promptInput, promptStatusView));
+        LinearLayout.LayoutParams ppLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+        ppLp.setMargins(dp(4), 0, dp(4), 0); promptPaste.setLayoutParams(ppLp);
+        btnIcon(promptPaste, "ic_download", 17, C_ACCENT); promptRow.addView(promptPaste);
         promptCard.addView(promptRow);
         Button promptRestart = styledButton(promptCard, "پاشەکەوت بکە و OpenCode ڕیستارت بکە", false, v -> saveCustomPrompt(true));
         btnIcon(promptRestart, "ic_restart", 18, C_ACCENT);
@@ -846,6 +875,14 @@ public class MainActivity extends Activity {
         claudePromptCopy.setLayoutParams(ccpLp);
         btnIcon(claudePromptCopy, "ic_copy", 17, C_ACCENT);
         claudePromptRow.addView(claudePromptCopy);
+        Button claudePromptPaste = makeButton("بهێنە", false,
+                v -> pastePrompt(claudePromptInput, claudePromptStatusView));
+        LinearLayout.LayoutParams cppLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+        cppLp.setMargins(dp(4), 0, dp(4), 0);
+        claudePromptPaste.setLayoutParams(cppLp);
+        btnIcon(claudePromptPaste, "ic_download", 17, C_ACCENT);
+        claudePromptRow.addView(claudePromptPaste);
         claudePromptCard.addView(claudePromptRow);
         Button claudePromptRestart = styledButton(claudePromptCard,
                 "پاشەکەوت بکە و Claude ڕیستارت بکە", false, v -> saveClaudePrompt(true));
@@ -2559,6 +2596,10 @@ public class MainActivity extends Activity {
                     + "Software management: pm list/path/enable/disable(confirm)/clear(confirm)/compile, force-stop, clear-cache.\n"
                     + "Task manager: /phone/processes, /phone/tasks/top, am kill/kill-all(confirm), activity-top.\n"
                     + "Terminals/rish: /phone/shell is the rish-style Shizuku shell session (60s timeout, header says which uid ran it).\n"
+                    + "STRONGEST PATH FIRST: dedicated validated endpoint > /phone/batch read-only checks > /phone/shell raw. "
+                    + "For vision use POST /phone/screen/snapshot (screenshot+UI dump together). Long output: POST /phone/shell?full=1 saves full output to Download. "
+                    + "Audit: GET /phone/audit. Storage suggestions: GET /phone/storage/cleanup (never auto-delete). Usage: GET /phone/usage. "
+                    + "Sessions are crash-safe (atomic write + .bak recovery); export/search via Claude chat /sessions/export and /sessions/search.\n"
                     + "Audio DSP/EQ, patching, Android Auto/TV, vendor-specific tweaks: not in 3.23 (need audio-policy/hooking/vendor APIs shell uid cannot legitimately provide, or out of scope).\n"
                     + "Auth: header X-Phone-Token only (no ?token=). Body cap 4MB.\n";
             try (OutputStream os = new FileOutputStream(new File(workspaceDir, "PHONE.md"))) {
