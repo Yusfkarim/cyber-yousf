@@ -44,22 +44,7 @@ _oc_proc = {"proc": None}
 _oc_spawn_lock = threading.Lock()
 _last_models = {"ts": 0, "oc": None, "source": "", "stale": True}
 
-def load_state():
-    try:
-        with open(STATE, encoding="utf-8") as f:
-            s = json.load(f)
-        if isinstance(s, dict):
-            s.setdefault("session_id", None)
-            s.setdefault("oc_session_id", None)
-            s.setdefault("history", [])
-            s.setdefault("seed_claude", None)
-            s.setdefault("seed_oc", None)
-            ensure_ids(s)
-            return s
-    except Exception:
-        pass
-    return {"session_id": None, "oc_session_id": None, "history": [],
-            "seed_claude": None, "seed_oc": None}
+# load_state/save_state: see v3.23 session store below
 
 def new_msg_id():
     return "m" + uuid.uuid4().hex[:12]
@@ -91,15 +76,265 @@ def append_seed(state, done_backend, user_text, reply):
                 "[End of earlier context]", "") + extra +
                 "\n[End of earlier context]")[-14000:]
 
-def save_state(s):
+
+# ---------- v3.23 multi-session store ----------
+# STATE file v2: {version, active_id, model, oc_pins, sessions:[...]}.
+# Old single-session state (3.22) migrates into the first session, so
+# upgrading keeps the existing conversation. load_state()/save_state()
+# keep their old contract: they read/write the ACTIVE session (plus
+# the global model). save_state() with a dict that has no id creates
+# and activates a new session (that is what POST /new already did).
+_store_lock = threading.Lock()
+
+def _now():
+    return int(time.time())
+
+def _auto_title(history):
+    for m in history or []:
+        if isinstance(m, dict) and m.get("role") == "user":
+            t = (m.get("text") or "").strip().split("\n")[0].strip()
+            if t:
+                return t[:60]
+    return "دانیشتنی نوێ"
+
+def _new_session_obj(src=None):
+    src = src or {}
+    hist = src.get("history") or []
+    return {"id": "s" + uuid.uuid4().hex[:12],
+            "title": (src.get("title") or "").strip() or _auto_title(hist),
+            "pinned": bool(src.get("pinned")),
+            "created": src.get("created") or _now(),
+            "updated": src.get("updated") or _now(),
+            "session_id": src.get("session_id"),
+            "oc_session_id": src.get("oc_session_id"),
+            "history": hist[-80:],
+            "seed_claude": src.get("seed_claude"),
+            "seed_oc": src.get("seed_oc")}
+
+def load_store():
     try:
-        s["history"] = s.get("history", [])[-80:]
+        with open(STATE, encoding="utf-8") as f:
+            s = json.load(f)
+        if isinstance(s, dict) and isinstance(s.get("sessions"), list) \
+                and s["sessions"]:
+            s.setdefault("oc_pins", [])
+            if not any(x.get("id") == s.get("active_id")
+                       for x in s["sessions"]):
+                s["active_id"] = s["sessions"][0]["id"]
+            for x in s["sessions"]:
+                ensure_ids(x)
+            return s
+        if isinstance(s, dict) and ("history" in s or "session_id" in s):
+            sess = _new_session_obj(s)  # migrate 3.22 single session
+            store = {"version": 2, "active_id": sess["id"],
+                     "model": s.get("model"), "oc_pins": [],
+                     "sessions": [sess]}
+            save_store(store)  # persist now: ids must be stable
+            return store
+    except Exception:
+        pass
+    sess = _new_session_obj()
+    store = {"version": 2, "active_id": sess["id"], "model": None,
+             "oc_pins": [], "sessions": [sess]}
+    save_store(store)
+    return store
+
+def save_store(store):
+    try:
         tmp = STATE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(s, f, ensure_ascii=False)
+            json.dump(store, f, ensure_ascii=False)
         os.replace(tmp, STATE)
     except Exception:
         pass
+
+def _active(store):
+    for x in store["sessions"]:
+        if x.get("id") == store.get("active_id"):
+            return x
+    return store["sessions"][0]
+
+def load_state():
+    with _store_lock:
+        store = load_store()
+        out = dict(_active(store))
+        out["model"] = store.get("model")
+        return out
+
+def save_state(s):
+    with _store_lock:
+        store = load_store()
+        if s.get("model"):
+            store["model"] = s["model"]
+        sid = s.get("id")
+        sess = None
+        for x in store["sessions"]:
+            if x.get("id") == sid:
+                sess = x
+                break
+        if sess is None:
+            # no id -> brand-new session, becomes active; prune other
+            # empty unpinned sessions so tapping New cannot pile up
+            store["sessions"] = [
+                x for x in store["sessions"]
+                if x.get("history") or x.get("pinned")]
+            sess = _new_session_obj(s)
+            store["sessions"].append(sess)
+            store["active_id"] = sess["id"]
+        else:
+            for k in ("session_id", "oc_session_id", "seed_claude",
+                      "seed_oc"):
+                if k in s:
+                    sess[k] = s[k]
+            if "history" in s:
+                sess["history"] = (s.get("history") or [])[-80:]
+            if (s.get("title") or "").strip():
+                sess["title"] = s["title"].strip()[:80]
+            elif sess.get("title") in ("", "دانیشتنی نوێ"):
+                sess["title"] = _auto_title(sess.get("history"))
+            sess["updated"] = _now()
+        save_store(store)
+
+def sessions_public(store):
+    rows = []
+    for x in store["sessions"]:
+        rows.append({"id": x["id"], "title": x.get("title") or "دانیشتنی نوێ",
+                     "pinned": bool(x.get("pinned")),
+                     "created": x.get("created") or 0,
+                     "updated": x.get("updated") or 0,
+                     "active": x["id"] == store.get("active_id"),
+                     "count": len(x.get("history") or [])})
+    rows.sort(key=lambda r: (not r["pinned"], -r["updated"]))
+    return {"sessions": rows, "active_id": store.get("active_id")}
+
+def session_action(action, payload):
+    """Returns (http_code, obj). Pin/rename/delete/open/new."""
+    with _store_lock:
+        store = load_store()
+        sid = (payload.get("id") or "").strip()
+        sess = None
+        for x in store["sessions"]:
+            if x.get("id") == sid:
+                sess = x
+                break
+        if action == "new":
+            store["sessions"] = [
+                x for x in store["sessions"]
+                if x.get("history") or x.get("pinned")]
+            sess = _new_session_obj()
+            store["sessions"].append(sess)
+            store["active_id"] = sess["id"]
+        elif sess is None:
+            return 404, {"error": "session not found"}
+        elif action == "open":
+            store["active_id"] = sess["id"]
+        elif action == "pin":
+            sess["pinned"] = bool(payload.get("pinned"))
+        elif action == "rename":
+            title = (payload.get("title") or "").strip()
+            if not title:
+                return 400, {"error": "ناوەکە بەتاڵە — ناوێک بنووسە"}
+            sess["title"] = title[:80]
+        elif action == "delete":
+            was_active = store.get("active_id") == sess["id"]
+            store["sessions"] = [x for x in store["sessions"]
+                                 if x["id"] != sess["id"]]
+            if not store["sessions"]:
+                store["sessions"] = [_new_session_obj()]
+            if was_active:
+                rest = sorted(store["sessions"],
+                              key=lambda x: (not x.get("pinned"),
+                                             -(x.get("updated") or 0)))
+                store["active_id"] = rest[0]["id"]
+            sess = _active(store)
+        else:
+            return 404, {"error": "unknown action"}
+        save_store(store)
+        out = sessions_public(store)
+        out["ok"] = True
+        out["history"] = _active(store).get("history", [])
+        return 200, out
+
+def oc_request_method(method, path, data=None, timeout=15):
+    req = urllib.request.Request(
+        OC_BASE + path, method=method,
+        data=json.dumps(data).encode("utf-8") if data is not None else None,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = r.read()
+        return r.status, (json.loads(body) if body else None)
+
+def oc_sessions_public():
+    """OpenCode sessions via its own server API. Pin state is local
+    (OpenCode has no pin); rename/delete go to the OC server."""
+    with _store_lock:
+        store = load_store()
+        pins = list(store.get("oc_pins") or [])
+        active_oc = _active(store).get("oc_session_id")
+    try:
+        _, data = oc_request("/session", timeout=6)
+    except Exception as e:
+        return {"sessions": [], "error":
+                "OpenCode وەڵام نادات — سەرەتا تابی OpenCode بکەرەوە. (%s)" % e}
+    rows = []
+    for x in data or []:
+        if not isinstance(x, dict) or not x.get("id"):
+            continue
+        t = x.get("time") or {}
+        rows.append({"id": x["id"],
+                     "title": (x.get("title") or "OpenCode session")[:80],
+                     "pinned": x["id"] in pins,
+                     "created": int((t.get("created") or 0) / 1000),
+                     "updated": int((t.get("updated") or 0) / 1000),
+                     "active": x["id"] == active_oc,
+                     "count": 0})
+    rows.sort(key=lambda r: (not r["pinned"], -r["updated"]))
+    return {"sessions": rows, "active_id": active_oc}
+
+def oc_session_action(action, payload):
+    sid = (payload.get("id") or "").strip()
+    if not re.match(r"^[A-Za-z0-9_-]+$", sid or ""):
+        return 400, {"error": "bad session id"}
+    try:
+        if action == "pin":
+            with _store_lock:
+                store = load_store()
+                pins = [p for p in (store.get("oc_pins") or [])
+                        if p != sid]
+                if payload.get("pinned"):
+                    pins.append(sid)
+                store["oc_pins"] = pins
+                save_store(store)
+        elif action == "rename":
+            title = (payload.get("title") or "").strip()
+            if not title:
+                return 400, {"error": "ناوەکە بەتاڵە — ناوێک بنووسە"}
+            oc_request_method("PATCH", "/session/" + sid,
+                              {"title": title[:80]})
+        elif action == "delete":
+            oc_request_method("DELETE", "/session/" + sid)
+            with _store_lock:
+                store = load_store()
+                store["oc_pins"] = [p for p in (store.get("oc_pins") or [])
+                                    if p != sid]
+                for x in store["sessions"]:
+                    if x.get("oc_session_id") == sid:
+                        x["oc_session_id"] = None
+                save_store(store)
+        elif action == "open":
+            # select it as the bridge session for OpenCode free models
+            with _store_lock:
+                store = load_store()
+                _active(store)["oc_session_id"] = sid
+                save_store(store)
+        else:
+            return 404, {"error": "unknown action"}
+    except Exception as e:
+        return 502, {"error": "OpenCode: %s" % e}
+    out = oc_sessions_public()
+    out["ok"] = True
+    return 200, out
+
 
 def wrapper_env():
     env = dict(os.environ)
@@ -485,6 +720,30 @@ def claude_system_prompt():
                 t = f.read().strip()
             if t:
                 return t[:12000]
+        except Exception:
+            pass
+    return ""
+
+def claude_user_prompt():
+    """Owner Claude prompt from the CLAUDE.md marked block (v3.23).
+
+    Applied for real as Claude Code system prompt via
+    --append-system-prompt on the FCC/CLI path, in addition to the
+    built-in Cyber Yousf instructions (never replacing them). The
+    custom-provider and OpenCode-bridge paths already include the
+    whole CLAUDE.md (with this block) in their system prompt.
+    """
+    for p in (os.path.join(WORK, "CLAUDE.md"), "/root/.claude/CLAUDE.md"):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                t = f.read()
+            a = t.find("<!-- cyber-claude-user-prompt-start -->")
+            b = t.find("<!-- cyber-claude-user-prompt-end -->")
+            if a >= 0 and b > a:
+                body = t[a + len("<!-- cyber-claude-user-prompt-start -->"):b]
+                body = body.strip()
+                if body:
+                    return body[:60000]
         except Exception:
             pass
     return ""
@@ -1446,34 +1705,34 @@ html,body{height:100%;margin:0}
 @font-face{font-family:CyberArabic;src:local("Noto Naskh Arabic"),local("Noto Sans Arabic"),local("Noto Sans Arabic UI"),local(KacstNaskh),local("Segoe UI"),local(Tahoma);
  unicode-range:U+0600-06FF,U+0750-077F,U+08A0-08FF,U+FB50-FDFF,U+FE70-FEFF}
 @font-face{font-family:CyberTerm;src:local("JetBrains Mono"),local(Menlo),local(Consolas),local("DejaVu Sans Mono"),local(monospace)}
-body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
+body{display:flex;flex-direction:column;background:#0c0c0c;color:#f3ede4;
  font-family:CyberVazir,CyberNaskh,CyberArabic,CyberTerm,ui-monospace,Menlo,Consolas,"Noto Naskh Arabic","Noto Sans Arabic",KacstNaskh,monospace;
  text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased}
 #term{flex:1;overflow-y:auto;padding:14px 14px 10px;font-size:18.5px;line-height:1.9}
 .logo{color:#d97757;font-size:15px;line-height:1.25;white-space:pre}
 .hdr{display:flex;gap:14px;align-items:flex-start;margin-bottom:4px}
-.hdr .meta{font-size:15px;line-height:1.5;color:#e8e8e8;padding-top:2px}
-.hdr .meta .dim{color:#8a8a8a}
+.hdr .meta{font-size:15px;line-height:1.5;color:#f3ede4;padding-top:2px}
+.hdr .meta .dim{color:#a89c8d}
 .hdr .meta b{color:#fff}
-#modelrow{display:flex;align-items:center;gap:8px;margin:8px 0 2px;font-size:15px;color:#8a8a8a}
-#modelsel{flex:1;min-width:0;direction:ltr;text-align:left;background:#161616;color:#e8e8e8;
+#modelrow{display:flex;align-items:center;gap:8px;margin:8px 0 2px;font-size:15px;color:#a89c8d}
+#modelsel{flex:1;min-width:0;direction:ltr;text-align:left;background:#201c19;color:#f3ede4;
  border:1px solid #333;border-radius:6px;padding:7px 9px;font-size:15px;font-family:inherit}
-.mbtn{background:#161616;color:#cfcfcf;border:1px solid #333;border-radius:6px;
+.mbtn{background:#201c19;color:#d8cfc2;border:1px solid #333;border-radius:6px;
  padding:7px 11px;font-size:15px;font-family:inherit;cursor:pointer}
 .line{display:flex;gap:9px;margin:10px 0;align-items:flex-start;animation:cyin .25s ease-out}
 .mark{flex:none;width:22px;text-align:center;color:#d97757}
 .body{flex:1;min-width:0;white-space:pre-wrap;word-break:break-word;text-align:start;
  font-family:CyberNaskh,CyberVazir,CyberArabic,CyberTerm,ui-monospace,monospace;line-height:1.95}
 .userline{background:#1c1c1c;border-radius:6px;padding:6px 10px;margin-inline:-10px}
-.userline .mark{color:#8a8a8a;font-weight:700}
-.asst .mark{color:#e8e8e8}
-.err .body{color:#ff7b72}
-.sys .body{color:#8a8a8a;font-size:15px}
+.userline .mark{color:#a89c8d;font-weight:700}
+.asst .mark{color:#f3ede4}
+.err .body{color:#e07a5f}
+.sys .body{color:#a89c8d;font-size:15px}
 .tool .body{font-size:16px}
-.tool .tname{color:#e8e8e8}
+.tool .tname{color:#f3ede4}
 .tool pre,.body pre{direction:ltr;text-align:left;background:#111;border:1px solid #2a2a2a;
  border-radius:9px;padding:9px 11px;overflow-x:auto;font-size:14.5px;line-height:1.55;
- white-space:pre-wrap;word-break:break-word;color:#cfcfcf;margin:6px 0}
+ white-space:pre-wrap;word-break:break-word;color:#d8cfc2;margin:6px 0}
 .tres{color:#b9c4be;font-size:15px}
 .body code{direction:ltr;unicode-bidi:embed;background:#222;border-radius:4px;padding:1px 6px;font-size:15.5px}
 #spin{color:#e8a184;font-size:16.5px;margin:10px 0;display:none;background:#171310;border:1px solid #33241b;border-radius:999px;padding:6px 14px;width:fit-content}
@@ -1481,33 +1740,33 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
 #promptbox{display:flex;gap:10px;align-items:flex-end;border:1px solid #444;border-radius:10px;
  padding:10px 12px;background:#101010}
 #promptbox:focus-within{border-color:#777}
-#gt{color:#8a8a8a;font-size:19px;font-weight:700;line-height:1.7}
+#gt{color:#a89c8d;font-size:19px;font-weight:700;line-height:1.7}
 #inp{flex:1;background:transparent;border:0;outline:none;color:#fff;resize:none;
  font-size:18.5px;line-height:1.85;font-family:CyberVazir,CyberNaskh,CyberArabic,CyberTerm,monospace;max-height:34vh;padding:0}
 #inp::placeholder{color:#666}
 #send{flex:none;width:40px;height:40px;border-radius:50%;border:1px solid #444;
- background:#1c1c1c;color:#e8e8e8;font-size:20px;cursor:pointer}
+ background:#1c1c1c;color:#f3ede4;font-size:20px;cursor:pointer}
 #statusline{display:flex;justify-content:space-between;gap:10px;padding:5px 16px
- calc(8px + env(safe-area-inset-bottom));font-size:14.5px;color:#8a8a8a}
-#automode{color:#4ec9a2;white-space:nowrap}
+ calc(8px + env(safe-area-inset-bottom));font-size:14.5px;color:#a89c8d}
+#automode{color:#7fb069;white-space:nowrap}
 #status{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #provrow{display:flex;gap:8px;align-items:center;margin:6px 0 2px}
-#provb{flex:1;background:#161616;color:#e8e8e8;border:1px solid #333;
+#provb{flex:1;background:#201c19;color:#f3ede4;border:1px solid #333;
  border-radius:8px;padding:8px 11px;font-size:16px;font-family:inherit;cursor:pointer}
 #provb b{color:#d97757}
-#provcount{font-size:14px;color:#8a8a8a;white-space:nowrap}
+#provcount{font-size:14px;color:#a89c8d;white-space:nowrap}
 #provpanel{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.72);
  display:none;overflow-y:auto;padding:14px 12px calc(18px + env(safe-area-inset-bottom))}
 #provpanel.open{display:block}
-.provcard{background:#141414;border:1px solid #2c2c2c;border-radius:14px;
+.provcard{background:#1c1917;border:1px solid #332e2a;border-radius:14px;
  padding:14px;margin:0 auto 12px;max-width:560px}
 .provcard h2{margin:0 0 4px;font-size:20px;color:#fff}
 .provcard h3{margin:0 0 8px;font-size:17px;color:#d97757}
-.provsub{color:#8a8a8a;font-size:14.5px;line-height:1.7;margin-bottom:10px}
+.provsub{color:#a89c8d;font-size:14.5px;line-height:1.7;margin-bottom:10px}
 .pfield{margin:9px 0}
-.pfield label{display:block;font-size:14.5px;color:#bdbdbd;margin-bottom:4px}
-.pfield input,.pfield select{width:100%;background:#0f0f0f;color:#fff;
- border:1px solid #383838;border-radius:9px;padding:10px 11px;font-size:16px;
+.pfield label{display:block;font-size:14.5px;color:#c4b8a8;margin-bottom:4px}
+.pfield input,.pfield select{width:100%;background:#171412;color:#fff;
+ border:1px solid #453e38;border-radius:9px;padding:10px 11px;font-size:16px;
  font-family:inherit;outline:none}
 .pfield input:focus,.pfield select:focus{border-color:#d97757}
 .pfield input.ltr{direction:ltr;text-align:left;font-size:15px}
@@ -1516,41 +1775,41 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
 .pbtn:disabled{opacity:.55}
 .prowbtns{display:flex;gap:7px;margin-top:9px}
 .prowbtns .pbtn2{flex:1;white-space:nowrap;padding:8px 4px;font-size:14.5px}
-.pbtn2{background:#1d1d1d;color:#e8e8e8;border:1px solid #383838;border-radius:8px;
+.pbtn2{background:#26221f;color:#f3ede4;border:1px solid #453e38;border-radius:8px;
  padding:8px 11px;font-size:15px;font-family:inherit;cursor:pointer}
 .pbtn2:disabled{opacity:.55}
-.pbtn2.danger{color:#ff7b72;border-color:#5a2b28}
+.pbtn2.danger{color:#e07a5f;border-color:#5a2b28}
 .phead{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
 .pname{font-size:18px;color:#fff;font-weight:700;word-break:break-word}
 .pbadge{flex:none;background:#2a1c16;color:#e8a184;border:1px solid #5a3524;
  border-radius:999px;padding:2px 9px;font-size:13px;direction:ltr}
-.pmeta{color:#8a8a8a;font-size:14px;line-height:1.7;word-break:break-all}
+.pmeta{color:#a89c8d;font-size:14px;line-height:1.7;word-break:break-all}
 .pmeta .ltr{direction:ltr;unicode-bidi:embed}
 .pmodels{margin-top:9px;border-top:1px solid #262626}
 .pmodel{display:flex;gap:8px;align-items:center;padding:8px 0;
  border-bottom:1px solid #202020;font-size:15px}
 .pmodel .mid{flex:1;min-width:0;direction:ltr;text-align:left;
- word-break:break-all;color:#e8e8e8}
+ word-break:break-all;color:#f3ede4}
 .pmodel .st{flex:none;font-size:14px;white-space:nowrap}
-.pmodel .ok{color:#4ec9a2}.pmodel .bad{color:#ff7b72}.pmodel .wait{color:#8a8a8a}
-.pmodel .use{flex:none;background:#17352c;color:#7ee2c4;border:1px solid #24584a;
+.pmodel .ok{color:#7fb069}.pmodel .bad{color:#e07a5f}.pmodel .wait{color:#a89c8d}
+.pmodel .use{flex:none;background:#17352c;color:#a3c585;border:1px solid #3d4a35;
  border-radius:8px;padding:6px 10px;font-size:14.5px;font-family:inherit;cursor:pointer}
-.perr{color:#ff7b72;font-size:13.5px;line-height:1.6;word-break:break-word;
+.perr{color:#e07a5f;font-size:13.5px;line-height:1.6;word-break:break-word;
  padding:0 0 7px;direction:ltr;text-align:left}
 /* 3.19 live steps: thinking, tool input/output, revert, side stop */
 .think .mark{color:#d97757;opacity:.75}
 .think .body{color:#c9bda9;font-size:16px;line-height:1.8}
 .think .tlabel{color:#d97757;font-size:13.5px;opacity:.85}
-.tool .thead{color:#e8e8e8;display:block;direction:ltr;text-align:left}
+.tool .thead{color:#f3ede4;display:block;direction:ltr;text-align:left}
 .tool .thead .targ{color:#9a9a9a;direction:ltr;unicode-bidi:embed;
  font-size:14.5px;word-break:break-all}
-.tool .tstate{color:#8a8a8a;font-size:14px}
-.tool .tstate.ok{color:#4ec9a2}.tool .tstate.bad{color:#ff7b72}
+.tool .tstate{color:#a89c8d;font-size:14px}
+.tool .tstate.ok{color:#7fb069}.tool .tstate.bad{color:#e07a5f}
 .tool pre{max-height:46vh}
 .step .body{color:#9a9a9a;font-size:14.5px}
 .revrow{display:flex;justify-content:flex-end;margin:-6px 2px 2px}
 .revbtn{font-family:sans-serif;background:transparent;border:1px solid #333;border-radius:999px;
- color:#bdbdbd;font-size:16px;line-height:1;padding:5px 13px;cursor:pointer;
+ color:#c4b8a8;font-size:16px;line-height:1;padding:5px 13px;cursor:pointer;
  font-family:inherit;opacity:.75}
 .revbtn:active{opacity:1;background:#2a1c16;color:#e8a184;border-color:#5a3524}
 .revbtn:disabled{opacity:.3}
@@ -1558,56 +1817,56 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
 /* 3.19: beautiful live step cards (thinking / bash / write / tools) */
 @keyframes cyin{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
 @keyframes cypulse{0%,100%{opacity:1}50%{opacity:.3}}
-.think .body,.tool .body{background:linear-gradient(180deg,#181512,#121212);
+.think .body,.tool .body{background:linear-gradient(180deg,#181512,#1a1714);
  border:1px solid #2c2620;border-inline-start:3px solid #d97757;border-radius:12px;
  padding:9px 12px;box-shadow:0 3px 14px rgba(0,0,0,.35)}
-.tool-bash .body{border-inline-start-color:#4ec9a2}
+.tool-bash .body{border-inline-start-color:#7fb069}
 .tool-write .body{border-inline-start-color:#e8a184}
-.tool-read .body{border-inline-start-color:#7ab8ff}
-.tool-search .body{border-inline-start-color:#c792ea}
+.tool-read .body{border-inline-start-color:#9db4c0}
+.tool-search .body{border-inline-start-color:#c9a0b4}
 .think .tlabel{display:inline-flex;align-items:center;gap:6px;background:#2a1c16;
  color:#e8a184;border:1px solid #5a3524;border-radius:999px;padding:2px 11px;
  font-size:13px;margin-bottom:5px}
 .think .tlabel .dot{width:7px;height:7px;border-radius:50%;background:#d97757;
  animation:cypulse 1s infinite}
-.think.done .tlabel .dot{animation:none;background:#4ec9a2}
+.think.done .tlabel .dot{animation:none;background:#7fb069}
 .tool .thead{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .tool .ticon{flex:none;width:26px;height:26px;border-radius:8px;background:#222;
  border:1px solid #333;display:inline-flex;align-items:center;justify-content:center;
  font-size:13px;color:#e8a184}
-.tool-bash .ticon{color:#4ec9a2}.tool-read .ticon{color:#7ab8ff}
-.tool-search .ticon{color:#c792ea}
+.tool-bash .ticon{color:#7fb069}.tool-read .ticon{color:#9db4c0}
+.tool-search .ticon{color:#c9a0b4}
 .tool .tname{font-weight:700;color:#fff;direction:ltr}
-.tool .tstate{margin-inline-start:auto;flex:none;background:#1d1d1d;border:1px solid #333;
- border-radius:999px;padding:2px 10px;font-size:13px;color:#bdbdbd;direction:ltr}
+.tool .tstate{margin-inline-start:auto;flex:none;background:#26221f;border:1px solid #333;
+ border-radius:999px;padding:2px 10px;font-size:13px;color:#c4b8a8;direction:ltr}
 .tool .tstate.run{color:#e8a184;border-color:#5a3524;animation:cypulse 1.2s infinite}
-.tool .tstate.ok{color:#4ec9a2;border-color:#24584a;animation:none}
-.tool .tstate.bad{color:#ff7b72;border-color:#5a2b28;animation:none}
+.tool .tstate.ok{color:#7fb069;border-color:#3d4a35;animation:none}
+.tool .tstate.bad{color:#e07a5f;border-color:#5a2b28;animation:none}
 .tool pre{background:#0a0f0d;border-color:#22302a}
 .tool pre.tin{color:#b7e4c7}
 .tool pre:empty{display:none}
 .treswrap{margin-top:7px}
 .treslabel{color:#7d8a82;font-size:12.5px;direction:ltr;text-align:left;margin-bottom:3px}
-.treswrap.err .treslabel{color:#ff7b72}
-.step .body{background:#141414;border:1px solid #262626;border-radius:999px;
+.treswrap.err .treslabel{color:#e07a5f}
+.step .body{background:#1c1917;border:1px solid #262626;border-radius:999px;
  padding:4px 13px;width:fit-content;flex:none}
 @media (prefers-reduced-motion:reduce){.line{animation:none}
  .think .tlabel .dot,.tool .tstate.run{animation:none}}
 #revmodal{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.74);
  display:none;align-items:center;justify-content:center;padding:18px}
 #revmodal.open{display:flex}
-.revcard{background:#161616;border:1px solid #3a3a3a;border-radius:14px;
+.revcard{background:#201c19;border:1px solid #3a3a3a;border-radius:14px;
  padding:18px;max-width:480px;width:100%}
 .revcard h2{margin:0 0 8px;font-size:19px;color:#fff}
-.revcard p{color:#cfcfcf;font-size:16px;line-height:1.9;margin:0 0 10px}
-.revprev{background:#0f0f0f;border:1px solid #2c2c2c;border-radius:8px;
+.revcard p{color:#d8cfc2;font-size:16px;line-height:1.9;margin:0 0 10px}
+.revprev{background:#171412;border:1px solid #332e2a;border-radius:8px;
  padding:9px 11px;color:#e8a184;font-size:15.5px;line-height:1.8;
  max-height:22vh;overflow-y:auto;white-space:pre-wrap;word-break:break-word;
  margin-bottom:14px}
 .revbtns{display:flex;gap:9px}
 .revbtns button{flex:1;border-radius:9px;padding:11px;font-size:16px;
  font-family:inherit;cursor:pointer}
-#revcancel{background:#1d1d1d;color:#e8e8e8;border:1px solid #383838}
+#revcancel{background:#26221f;color:#f3ede4;border:1px solid #453e38}
 #revok{background:#d97757;color:#fff;border:0;font-weight:700}
 #pstatus{color:#e8a184;font-size:15px;line-height:1.7;min-height:24px;
  max-width:560px;margin:0 auto 8px}
@@ -1664,20 +1923,20 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
 .think .mark,.tool .mark{display:none}
 .think .body,.tool .body{position:relative;overflow:hidden;border-radius:16px;
  padding:12px 14px 13px;
- background:linear-gradient(180deg,#1a1714 0%,#121212 55%,#0f0f0f 100%);
+ background:linear-gradient(180deg,#1a1714 0%,#1a1714 55%,#171412 100%);
  border:1px solid #2e2822;border-inline-start:3px solid #d97757;
  box-shadow:0 8px 26px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.045)}
-.tool-bash .body{border-inline-start-color:#4ec9a2}
+.tool-bash .body{border-inline-start-color:#7fb069}
 .tool-write .body{border-inline-start-color:#e8a184}
-.tool-read .body{border-inline-start-color:#7ab8ff}
-.tool-search .body{border-inline-start-color:#c792ea}
+.tool-read .body{border-inline-start-color:#9db4c0}
+.tool-search .body{border-inline-start-color:#c9a0b4}
 .tprog{position:absolute;top:0;left:0;right:0;height:3px;
  background:linear-gradient(90deg,transparent,#d97757,#f2b894,#d97757,transparent);
  background-size:220px 100%;animation:cyprog 1.1s linear infinite}
-.tool-bash .tprog{background:linear-gradient(90deg,transparent,#2f9e78,#7ee2c4,#2f9e78,transparent);background-size:220px 100%}
+.tool-bash .tprog{background:linear-gradient(90deg,transparent,#6a994e,#a3c585,#6a994e,transparent);background-size:220px 100%}
 .tool-read .tprog{background:linear-gradient(90deg,transparent,#4a86c9,#a8d2ff,#4a86c9,transparent);background-size:220px 100%}
 .tool-search .tprog{background:linear-gradient(90deg,transparent,#8b5cc9,#dcb8ff,#8b5cc9,transparent);background-size:220px 100%}
-.tool.done .tprog{animation:none;background:#2f9e78;opacity:.75}
+.tool.done .tprog{animation:none;background:#6a994e;opacity:.75}
 .tool.errd .tprog{animation:none;background:#c94a3f;opacity:.9}
 .tool .thead{display:flex;align-items:center;gap:10px;flex-wrap:nowrap}
 .tool .ticon{flex:none;width:36px;height:36px;border-radius:11px;
@@ -1685,7 +1944,7 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
  background:linear-gradient(145deg,#2b2019,#1b1512);border:1px solid #453227;
  color:#f2b894;box-shadow:inset 0 1px 0 rgba(255,255,255,.07)}
 .tool .ticon svg{width:20px;height:20px}
-.tool-bash .ticon{color:#7ee2c4;background:linear-gradient(145deg,#17352c,#101d19);border-color:#24584a}
+.tool-bash .ticon{color:#a3c585;background:linear-gradient(145deg,#17352c,#101d19);border-color:#3d4a35}
 .tool-read .ticon{color:#a8d2ff;background:linear-gradient(145deg,#1a2c42,#111a26);border-color:#2c4a6e}
 .tool-search .ticon{color:#dcb8ff;background:linear-gradient(145deg,#2c1e42,#1a1226);border-color:#4a3570}
 .tool .tmeta{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.35}
@@ -1699,7 +1958,7 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
 .tool .tstate svg{width:14px;height:14px}
 .tool .tstate.run{color:#f2b894;border-color:#5a3524;animation:none}
 .tool .tstate.run svg{animation:cyspin .9s linear infinite}
-.tool .tstate.ok{color:#7ee2c4;border-color:#24584a}
+.tool .tstate.ok{color:#a3c585;border-color:#3d4a35}
 .tool .tstate.bad{color:#ff9d8a;border-color:#5a2b28}
 .tool .targ{display:block;direction:ltr;text-align:left;margin-top:9px;
  color:#b9c4be;font-size:13.5px;line-height:1.55;word-break:break-all;
@@ -1715,7 +1974,7 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
  background:rgba(255,255,255,.035);border-bottom:1px solid rgba(255,255,255,.05)}
 .tdots{display:inline-flex;gap:5px}
 .tdots i{width:8px;height:8px;border-radius:50%;background:#c94a3f;display:block}
-.tdots i:nth-child(2){background:#e0a83e}.tdots i:nth-child(3){background:#2f9e78}
+.tdots i:nth-child(2){background:#e0a83e}.tdots i:nth-child(3){background:#6a994e}
 .tprelabel{direction:ltr;color:#7d8a82;font-size:12px;
  font-family:CyberTerm,ui-monospace,monospace;white-space:nowrap;
  overflow:hidden;text-overflow:ellipsis}
@@ -1731,10 +1990,10 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
  color:#8fa398;font-size:12.5px;direction:ltr;text-align:left;
  background:rgba(255,255,255,.03);border-bottom:1px solid rgba(255,255,255,.05);
  font-family:CyberTerm,ui-monospace,monospace}
-.treslabel svg{width:14px;height:14px;color:#4ec9a2}
+.treslabel svg{width:14px;height:14px;color:#7fb069}
 .treswrap.err{border-color:#4a2622}
 .treswrap.err .treslabel{color:#ff9d8a}
-.treswrap.err .treslabel svg{color:#ff7b72}
+.treswrap.err .treslabel svg{color:#e07a5f}
 .tool pre.tres{color:#cfe0d6}
 .think .thead{display:flex;align-items:center;gap:10px;margin-bottom:7px}
 .think .ticon{flex:none;width:36px;height:36px;border-radius:11px;
@@ -1749,11 +2008,11 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#e8e8e8;
  display:block;animation:cydot 1.2s ease-in-out infinite}
 .think .tdots2 i:nth-child(2){animation-delay:.15s}
 .think .tdots2 i:nth-child(3){animation-delay:.3s}
-.think.done .tdots2 i{animation:none;background:#4ec9a2;opacity:.8}
+.think.done .tdots2 i{animation:none;background:#7fb069;opacity:.8}
 .think .ttext{color:#d8c9b4;font-size:16px;line-height:1.85}
 .step .body{display:inline-flex;align-items:center;gap:8px;flex:none;
- width:fit-content;max-width:100%;background:linear-gradient(180deg,#191919,#121212);
- border:1px solid #2c2c2c;border-radius:999px;padding:6px 14px;
+ width:fit-content;max-width:100%;background:linear-gradient(180deg,#191919,#1a1714);
+ border:1px solid #332e2a;border-radius:999px;padding:6px 14px;
  color:#bdb4a8;font-size:14.5px;box-shadow:0 4px 16px rgba(0,0,0,.35)}
 .stepic{display:inline-flex;color:#e8a184;flex:none}
 .stepic svg{width:16px;height:16px}
@@ -1822,7 +2081,7 @@ body{background:radial-gradient(130% 55% at 50% -8%,#20150e 0%,#0c0c0c 58%)}
 #send.stopmode svg{width:16px;height:16px}
 #send.stopping{opacity:.8;animation:none}
 #send.stopping svg{animation:cyspin .8s linear infinite}
-#automode{background:#12291f;border:1px solid #24584a;color:#7ee2c4;
+#automode{background:#12291f;border:1px solid #3d4a35;color:#a3c585;
  border-radius:999px;padding:1px 11px}
 #spin{border-radius:999px}
 @media (prefers-reduced-motion:reduce){.revrow.show{animation:none}
@@ -1904,12 +2163,12 @@ body{background:
  <div class="hdr"><div class="logo"> ▐▛███▜▌
 ▝▜█████▛▘
   ▘▘ ▝▝</div>
- <div class="meta"><b>Claude Code</b> <span class="dim">v3.22 · Cyber Yousf</span><br>
+ <div class="meta"><b>Claude Code</b> <span class="dim">v3.23 · Cyber Yousf</span><br>
  <span id="hdr-model" class="dim">…</span><br>
  <span class="dim">/root/work</span></div></div>
  <div id="modelrow"><span>model:</span><select id="modelsel"></select>
  <button class="mbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان">⟳</button>
- <button class="mbtn" id="newb">دانیشتنی نوێ</button></div>
+ <button class="mbtn" id="newb">دانیشتنی نوێ</button><button class="mbtn" id="sessb" title="دانیشتنەکان" aria-label="دانیشتنەکان"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg> دانیشتنەکان</button></div>
  <div id="provrow"><button id="provb"><b>⚙</b> پڕۆڤایدەرەکان · Providers</button>
  <span id="provcount"></span></div>
  <div id="chat"></div>
@@ -2159,7 +2418,7 @@ function toolOutput(id,text,err){
   tb.out.scrollTop=tb.out.scrollHeight;
   const lines=tb.outText.split('\n').filter(x=>x.trim());
   if(lines.length)tb.live.textContent=lines[lines.length-1].slice(0,140)}
- if(err)tb.out.style.color='#ff7b72'}
+ if(err)tb.out.style.color='#e07a5f'}
 function toolDone(id,err){
  const tb=toolBlocks[id];if(!tb)return;
  if(tb.timer)clearInterval(tb.timer);
@@ -2476,7 +2735,178 @@ if(location.search.indexOf('providers')>=0)openProv();
 else loadProviders();
 
 hist();health();models(false);
-</script></body></html>"""
+</script>
+
+<style>
+/* 3.23 sessions list */
+#sessb svg{width:16px;height:16px;vertical-align:-3px}
+#sesspanel{position:fixed;inset:0;z-index:31;background:rgba(0,0,0,.72);
+ display:none;overflow-y:auto;padding:14px 12px calc(18px + env(safe-area-inset-bottom))}
+#sesspanel.open{display:block}
+.sesscard{background:#1c1917;border:1px solid #332e2a;border-radius:14px;
+ padding:14px;margin:0 auto 12px;max-width:560px}
+.sesscard h2{margin:0;font-size:20px;color:#fff}
+.sesstabs{display:flex;gap:7px;margin:12px 0 10px}
+.sesstab{flex:1;background:#26221f;color:#d8cfc2;border:1px solid #453e38;
+ border-radius:9px;padding:9px 6px;font-size:15.5px;font-family:inherit;cursor:pointer}
+.sesstab.on{background:#2a1c16;color:#e8a184;border-color:#d97757}
+#sesssearch{width:100%;box-sizing:border-box;background:#171412;color:#fff;
+ border:1px solid #453e38;border-radius:9px;padding:10px 11px;font-size:16px;
+ font-family:inherit;outline:none;margin-bottom:10px}
+#sesssearch:focus{border-color:#d97757}
+.sessrow{display:flex;gap:8px;align-items:center;background:#181818;
+ border:1px solid #2a2a2a;border-radius:12px;padding:10px 11px;margin-bottom:8px}
+.sessrow.active{border-color:#d97757;background:#1f1712}
+.sessmain{flex:1;min-width:0;cursor:pointer}
+.sesstitle{font-size:16.5px;color:#fff;line-height:1.6;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis}
+.sessmeta{font-size:13px;color:#a89c8d;line-height:1.6}
+.sessmeta .act{color:#e8a184}
+.sessacts{display:flex;gap:5px;flex:none}
+.sessbtn{width:38px;height:38px;border-radius:9px;background:#26221f;
+ border:1px solid #453e38;color:#d8cfc2;cursor:pointer;padding:7px}
+.sessbtn svg{width:100%;height:100%;display:block}
+.sessbtn.pinned{color:#e8a184;border-color:#d97757;background:#2a1c16}
+.sessbtn.danger{color:#e07a5f}
+.sessbtn.confirm{width:auto;color:#fff;background:#8c2f28;border-color:#8c2f28;
+ font-size:14px;font-family:inherit;padding:7px 10px}
+.sessedit{display:flex;gap:6px;flex:1;min-width:0}
+.sessedit input{flex:1;min-width:0;background:#171412;color:#fff;
+ border:1px solid #d97757;border-radius:9px;padding:9px 10px;font-size:16px;
+ font-family:inherit;outline:none}
+.sessempty{color:#a89c8d;font-size:15px;line-height:1.8;padding:8px 2px}
+.sessnote{color:#a89c8d;font-size:13.5px;line-height:1.7;margin-top:4px}
+</style>
+<div id="sesspanel">
+ <div class="sesscard">
+  <div class="phead"><h2>دانیشتنەکان</h2>
+  <button class="pbtn2" id="sessclose">داخستن ✕</button></div>
+  <div class="sesstabs">
+   <button class="sesstab on" id="sesstab-claude">Claude</button>
+   <button class="sesstab" id="sesstab-oc">OpenCode</button>
+  </div>
+  <input id="sesssearch" dir="auto" placeholder="گەڕان بە ناو…">
+  <button class="pbtn" id="sessnew">+ دانیشتنی نوێ</button>
+  <div style="height:10px"></div>
+  <div id="sesslist"></div>
+  <div class="sessnote" id="sessnote"></div>
+ </div>
+</div>
+<script>
+(function(){
+const ICONS={
+ pin:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 3h6l1 7 3 3H5l3-3z"/></svg>',
+ edit:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5z"/></svg>',
+ trash:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></svg>'};
+let tab='claude',rows=[],confirmId=null,editId=null;
+const panel=document.getElementById('sesspanel'),
+ list=document.getElementById('sesslist'),
+ note=document.getElementById('sessnote'),
+ search=document.getElementById('sesssearch');
+function esc2(s){return String(s||'').replace(/[&<>"']/g,
+ c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function fmtDate(ts){if(!ts)return'';
+ const d=new Date(ts*1000);
+ return d.toLocaleDateString('en-GB')+' '+
+  d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}
+async function api(path,body){
+ const r=await fetch(path,{method:body?'POST':'GET',
+  headers:{'Content-Type':'application/json'},
+  body:body?JSON.stringify(body):undefined});
+ const j=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
+ return j}
+function render(){
+ const q=search.value.trim().toLowerCase();
+ const shown=rows.filter(r=>!q||(r.title||'').toLowerCase().includes(q));
+ note.textContent=tab==='oc'
+  ?'دانیشتنەکانی OpenCode لە سێرڤەرەکەی خۆیەوە دەخوێنرێنەوە؛ پینکردن لێرە دەپارێزرێت، ناوگۆڕین و سڕینەوە لە OpenCode خۆیدا دەکرێن. دەستلێدان واتە هەڵبژاردنی بۆ مۆدێلە خۆڕاییەکان.'
+  :'پینکراوەکان لە سەرەوەن. سڕینەوە تەنها ئەو دانیشتنە دەسڕێتەوە.';
+ if(!shown.length){list.innerHTML='<div class="sessempty">'+
+  (q?'هیچ دانیشتنێک بەو ناوە نییە.':'هێشتا هیچ دانیشتنێک نییە.')+'</div>';return}
+ list.innerHTML='';
+ shown.forEach(r=>{
+  const row=document.createElement('div');
+  row.className='sessrow'+(r.active?' active':'');
+  if(editId===r.id){
+   row.innerHTML='<div class="sessedit"><input dir="auto" value="'+
+    esc2(r.title)+'"><button class="pbtn2" data-a="save">پاشەکەوت</button>'+
+    '<button class="pbtn2" data-a="cancel">هەڵوەشاندنەوە</button></div>';
+   const inp=row.querySelector('input');
+   row.querySelector('[data-a=save]').onclick=async()=>{
+    const t=inp.value.trim();
+    if(!t){inp.focus();return}
+    await act('rename',{id:r.id,title:t})};
+   row.querySelector('[data-a=cancel]').onclick=()=>{editId=null;render()};
+   list.appendChild(row);setTimeout(()=>inp.focus(),30);return}
+  const main=document.createElement('div');main.className='sessmain';
+  main.innerHTML='<div class="sesstitle" dir="auto">'+esc2(r.title)+'</div>'+
+   '<div class="sessmeta">'+fmtDate(r.updated||r.created)+
+   (r.count?' · '+r.count+' نامە':'')+
+   (r.active?' · <span class="act">ئێستا کراوەیە</span>':'')+'</div>';
+  main.onclick=async()=>{
+   if(tab==='claude'){
+    const j=await act('open',{id:r.id},true);
+    if(j){renderHist(j.history||[]);closeSess()}}
+   else{await act('open',{id:r.id})}};
+  const acts=document.createElement('div');acts.className='sessacts';
+  const pin=document.createElement('button');
+  pin.className='sessbtn'+(r.pinned?' pinned':'');
+  pin.innerHTML=ICONS.pin;pin.title=r.pinned?'لابردنی پین':'پینکردن';
+  pin.onclick=()=>act('pin',{id:r.id,pinned:!r.pinned});
+  const ed=document.createElement('button');
+  ed.className='sessbtn';ed.innerHTML=ICONS.edit;ed.title='ناوگۆڕین';
+  ed.onclick=()=>{editId=r.id;confirmId=null;render()};
+  const del=document.createElement('button');
+  if(confirmId===r.id){
+   del.className='sessbtn confirm';del.textContent='دڵنیایت؟ سڕینەوە';
+   del.onclick=async()=>{
+    const wasActive=r.active;
+    const j=await act('delete',{id:r.id},true);
+    if(j&&tab==='claude'&&wasActive)renderHist(j.history||[])};
+  }else{
+   del.className='sessbtn danger';del.innerHTML=ICONS.trash;
+   del.title='سڕینەوە';
+   del.onclick=()=>{confirmId=r.id;editId=null;render()}}
+  acts.append(pin,ed,del);row.append(main,acts);list.appendChild(row)})}
+async function load(){
+ list.innerHTML='<div class="sessempty">بار دەبێت…</div>';
+ try{
+  const j=await api(tab==='claude'?'/sessions':'/oc-sessions');
+  rows=j.sessions||[];
+  if(j.error)note.textContent=j.error;
+ }catch(e){rows=[];note.textContent=String(e.message||e)}
+ render()}
+async function act(action,body,returnJson){
+ if(busy){note.textContent='سەرەتا کارەکەی ئێستا بوەستێنە، پاشان هەوڵ بدەرەوە.';return null}
+ confirmId=null;editId=null;
+ try{
+  const base=tab==='claude'?'/sessions/':'/oc-sessions/';
+  const j=await api(base+action,body);
+  if(j.sessions)rows=j.sessions;else await load();
+  render();return returnJson?j:null;
+ }catch(e){note.textContent=String(e.message||e);render();return null}}
+function setTab(t){tab=t;confirmId=null;editId=null;
+ document.getElementById('sesstab-claude').classList.toggle('on',t==='claude');
+ document.getElementById('sesstab-oc').classList.toggle('on',t==='oc');
+ document.getElementById('sessnew').style.display=t==='claude'?'':'none';
+ load()}
+function openSess(){panel.classList.add('open');load()}
+function closeSess(){panel.classList.remove('open');confirmId=null;editId=null}
+document.getElementById('sessb').onclick=openSess;
+document.getElementById('sessclose').onclick=closeSess;
+panel.addEventListener('click',e=>{if(e.target===panel)closeSess()});
+document.getElementById('sesstab-claude').onclick=()=>setTab('claude');
+document.getElementById('sesstab-oc').onclick=()=>setTab('oc');
+search.addEventListener('input',render);
+document.getElementById('sessnew').onclick=async()=>{
+ if(busy)return;
+ const j=await act('new',{},true);
+ if(j){renderHist(j.history||[]);closeSess();
+  line('sys','✻','دانیشتنی نوێ دەستی پێکرد ✓')}};
+})();
+</script>
+</body></html>"""
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -2507,6 +2937,13 @@ class H(BaseHTTPRequestHandler):
                 {"providers": [provider_public(p)
                                for p in providers_load()]},
                 ensure_ascii=False))
+        elif self.path == "/sessions":
+            with _store_lock:
+                self._send(200, json.dumps(sessions_public(load_store()),
+                                           ensure_ascii=False))
+        elif self.path == "/oc-sessions":
+            self._send(200, json.dumps(oc_sessions_public(),
+                                       ensure_ascii=False))
         elif self.path == "/history":
             s = load_state()
             self._send(200, json.dumps(
@@ -2655,6 +3092,19 @@ class H(BaseHTTPRequestHandler):
             st = load_state(); st["model"] = mid; save_state(st)
             self._send(200, json.dumps({"ok": True, "model": mid},
                                         ensure_ascii=False))
+            return
+        _sm = re.match(r"^/(oc-)?sessions/(new|open|pin|rename|delete)$",
+                       self.path)
+        if _sm:
+            try:
+                _payload = json.loads(raw or b"{}")
+            except Exception:
+                _payload = {}
+            if _sm.group(1):
+                _code, _obj = oc_session_action(_sm.group(2), _payload)
+            else:
+                _code, _obj = session_action(_sm.group(2), _payload)
+            self._send(_code, json.dumps(_obj, ensure_ascii=False))
             return
         if self.path == "/new":
             st = load_state()
@@ -2866,6 +3316,9 @@ class H(BaseHTTPRequestHandler):
                 cmd = [CLAUDE_BIN, "-p", "--output-format", "stream-json",
                        "--verbose", "--include-partial-messages",
                        "--permission-mode", "bypassPermissions"]
+                user_sys = claude_user_prompt()
+                if user_sys:
+                    cmd += ["--append-system-prompt", user_sys]
                 if model:
                     cmd += ["--model", model]
                 if cont:
@@ -2950,6 +3403,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.22 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.23 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

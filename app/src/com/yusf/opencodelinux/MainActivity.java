@@ -2,6 +2,8 @@ package com.yusf.opencodelinux;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
@@ -19,6 +21,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.system.Os;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.WebChromeClient;
@@ -63,16 +66,16 @@ public class MainActivity extends Activity {
     // v3.5: compact animated globe + SVG vector icons everywhere.
     // v3.4 palette: midnight indigo + violet primary + mint accent,
     // soft layered cards, high contrast, easy on the eyes.
-    private static final int C_BG = Color.rgb(9, 11, 26);
-    private static final int C_CARD = Color.rgb(24, 28, 52);
-    private static final int C_INPUT = Color.rgb(15, 18, 38);
-    private static final int C_SECONDARY = Color.rgb(38, 44, 78);
-    private static final int C_BORDER = Color.rgb(99, 110, 175);
-    private static final int C_GREEN = Color.rgb(129, 92, 246);
-    private static final int C_ACCENT = Color.rgb(94, 234, 212);
-    private static final int C_TEXT = Color.rgb(248, 250, 252);
-    private static final int C_MUTED = Color.rgb(193, 201, 226);
-    private static final int C_ON_GREEN = Color.rgb(255, 255, 255);
+    private static final int C_BG = Color.rgb(23, 20, 18);
+    private static final int C_CARD = Color.rgb(38, 34, 31);
+    private static final int C_INPUT = Color.rgb(31, 27, 24);
+    private static final int C_SECONDARY = Color.rgb(51, 46, 42);
+    private static final int C_BORDER = Color.rgb(96, 84, 74);
+    private static final int C_GREEN = Color.rgb(217, 119, 87);
+    private static final int C_ACCENT = Color.rgb(232, 161, 132);
+    private static final int C_TEXT = Color.rgb(243, 237, 228);
+    private static final int C_MUTED = Color.rgb(196, 184, 168);
+    private static final int C_ON_GREEN = Color.rgb(255, 248, 240);
     private static final String INSTALL_VERSION = "1";
     private static final String[] HOST_FILES = {
             "proot", "loader", "loader32", "libtalloc.so.2", "libandroid-shmem.so"
@@ -274,7 +277,8 @@ public class MainActivity extends Activity {
     private GradientDrawable roundedBg(int fill, int stroke, int radiusDp) {
         GradientDrawable g = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{shade(fill, 1.22f), fill, shade(fill, 0.80f)});
+                new int[]{shade(fill, 1.38f), shade(fill, 1.14f), fill,
+                        shade(fill, 0.70f)});
         g.setCornerRadius(dp(radiusDp));
         g.setStroke(Math.max(1, dp(1)), stroke != 0 ? stroke : shade(fill, 1.7f));
         return g;
@@ -293,6 +297,60 @@ public class MainActivity extends Activity {
                 b.setCompoundDrawableTintList(ColorStateList.valueOf(tint));
         } catch (Exception ignored) { }
     }
+    private void btnIconTop(Button b, String name, int sizeDp, int tint) {
+        try {
+            Drawable d = getResources().getDrawable(iconRes(name), getTheme()).mutate();
+            d.setBounds(0, 0, dp(sizeDp), dp(sizeDp));
+            b.setCompoundDrawables(null, d, null, null);
+            b.setCompoundDrawablePadding(dp(1));
+            if (Build.VERSION.SDK_INT >= 23)
+                b.setCompoundDrawableTintList(ColorStateList.valueOf(tint));
+        } catch (Exception ignored) { }
+    }
+
+    // Copy one prompt section (Claude or OpenCode) to the clipboard.
+    private void copyPrompt(EditText input, TextView status) {
+        String text = input == null ? "" : input.getText().toString();
+        if (text.trim().isEmpty()) {
+            if (status != null) status.setText(
+                    "\u067e\u0631\u06c6\u0645\u067e\u062a\u06d5\u06a9\u06d5 \u0628\u06d5\u062a\u0627\u06b5\u06d5 \u2014 \u0647\u06cc\u0686 \u0646\u06cc\u06cc\u06d5 \u0628\u06c6 \u06a9\u06c6\u067e\u06cc\u06a9\u0631\u062f\u0646.");
+            return;
+        }
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("Cyber Yousf prompt", text));
+            if (status != null) status.setText(
+                    "\u06a9\u06c6\u067e\u06cc \u06a9\u0631\u0627 \u2713");
+        } catch (Exception e) {
+            if (status != null) status.setText("\u06a9\u06c6\u067e\u06cc \u0646\u06d5\u06a9\u0631\u0627: " + e.getMessage());
+        }
+    }
+
+    // Long prompt field scrolls internally; at its edges the page
+    // ScrollView takes over again (no trapped page scroll, v3.23).
+    private void enableFieldScroll(final EditText et) {
+        et.setVerticalScrollBarEnabled(true);
+        et.setScrollbarFadingEnabled(false);
+        final float[] lastY = new float[1];
+        et.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+                lastY[0] = ev.getY();
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+            } else if (ev.getAction() == MotionEvent.ACTION_MOVE) {
+                float dy = ev.getY() - lastY[0];
+                lastY[0] = ev.getY();
+                boolean can = dy < 0 ? et.canScrollVertically(1)
+                        : et.canScrollVertically(-1);
+                v.getParent().requestDisallowInterceptTouchEvent(can);
+            } else if (ev.getAction() == MotionEvent.ACTION_UP
+                    || ev.getAction() == MotionEvent.ACTION_CANCEL) {
+                v.getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            return false;
+        });
+    }
+
     private ImageView iconView(String name, int sizeDp, int tint, boolean chip) {
         ImageView iv = new ImageView(this);
         iv.setImageResource(iconRes(name));
@@ -307,29 +365,34 @@ public class MainActivity extends Activity {
         return iv;
     }
 
-    private Button barButton(String label, String icon, View.OnClickListener l) {
+    // Compact tab button (v3.23): SVG icon on top, short label below,
+    // weighted width so no label overlaps or hides; header stays small.
+    private Button barButton(String label, String icon, float weight,
+                             View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(label);
-        b.setTextSize(11);
+        b.setTextSize(9.5f);
         b.setAllCaps(false);
         b.setSingleLine(true);
         b.setEllipsize(null);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
-        b.setPadding(dp(2), 0, dp(2), 0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(1), dp(2), dp(1), dp(2));
         if (Build.VERSION.SDK_INT >= 26) {
             b.setAutoSizeTextTypeUniformWithConfiguration(
-                    9, 12, 1, TypedValue.COMPLEX_UNIT_SP);
+                    8, 10, 1, TypedValue.COMPLEX_UNIT_SP);
         }
         b.setTextColor(C_TEXT);
-        b.setBackground(buttonBg(C_SECONDARY, C_BORDER, 14));
+        b.setBackground(buttonBg(C_SECONDARY, C_BORDER, 12));
         b.setStateListAnimator(null);
         b.setOnClickListener(l);
         b.setElevation(dp(3));
-        btnIcon(b, icon, 15, C_ACCENT);
+        btnIconTop(b, icon, 15, C_ACCENT);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, dp(34), 1f);
-        lp.setMargins(dp(3), 0, dp(3), 0);
+                0, dp(38), weight);
+        lp.setMargins(dp(2), 0, dp(2), 0);
         b.setLayoutParams(lp);
         tabButtons.add(b);
         return b;
@@ -339,12 +402,12 @@ public class MainActivity extends Activity {
         for (int i = 0; i < tabButtons.size(); i++) {
             Button b = tabButtons.get(i);
             if (b == selected) {
-                b.setBackground(roundedBg(C_GREEN, 0, 14));
+                b.setBackground(roundedBg(C_GREEN, 0, 12));
                 b.setTextColor(C_ON_GREEN);
                 if (Build.VERSION.SDK_INT >= 23)
                     b.setCompoundDrawableTintList(ColorStateList.valueOf(C_ON_GREEN));
             } else {
-                b.setBackground(roundedBg(C_SECONDARY, C_BORDER, 14));
+                b.setBackground(roundedBg(C_SECONDARY, C_BORDER, 12));
                 b.setTextColor(C_TEXT);
                 if (Build.VERSION.SDK_INT >= 23)
                     b.setCompoundDrawableTintList(ColorStateList.valueOf(C_ACCENT));
@@ -357,17 +420,17 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         rootView = root;
         root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{Color.rgb(16, 18, 44), C_BG, Color.rgb(7, 9, 22)}));
+                new int[]{Color.rgb(36, 31, 27), C_BG, Color.rgb(18, 15, 13)}));
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(10), dp(2), dp(10), dp(0));
+        header.setPadding(dp(10), dp(1), dp(10), dp(0));
         TextView appTitle = new TextView(this);
         appTitle.setText("Cyber Yousf");
-        appTitle.setTextColor(C_ACCENT);
-        appTitle.setTextSize(12);
+        appTitle.setTextColor(C_TEXT);
+        appTitle.setTextSize(13);
         appTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         appTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -380,7 +443,7 @@ public class MainActivity extends Activity {
         langPill.setBackground(roundedBg(C_SECONDARY, C_BORDER, 13));
         langPill.setPadding(dp(6), dp(2), dp(6), dp(2));
         langPill.setElevation(dp(3));
-        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(dp(68), dp(26));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(dp(72), dp(24));
         pillLp.setMargins(dp(6), 0, dp(2), 0);
         langPill.setLayoutParams(pillLp);
         headerGlobeIcon = iconView("ic_globe", 16, C_ACCENT, false);
@@ -414,7 +477,7 @@ public class MainActivity extends Activity {
         }
         TextView liveDot = new TextView(this);
         liveDot.setText("\u25cf");
-        liveDot.setTextColor(C_GREEN);
+        liveDot.setTextColor(Color.rgb(163, 197, 133));
         liveDot.setTextSize(8);
         liveDot.setPadding(dp(4), 0, 0, 0);
         header.addView(liveDot);
@@ -432,14 +495,14 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         barLp.setMargins(dp(8), dp(2), dp(8), dp(0));
         bar.setLayoutParams(barLp);
-        bar.setPadding(dp(3), dp(3), dp(3), dp(3)); bar.setElevation(dp(3));
-        opencodeTabBtn = barButton("OpenCode", "ic_code", v -> {
+        bar.setPadding(dp(2), dp(2), dp(2), dp(2)); bar.setElevation(dp(3));
+        opencodeTabBtn = barButton("OpenCode", "ic_code", 1.25f, v -> {
             show(webView);
             if (webView.getUrl() == null && opencodePendingUrl == null)
                 loadOpenCodeWhenReady();
         });
         bar.addView(opencodeTabBtn);
-        claudeTabBtn = barButton("Claude", "ic_terminal", v -> {
+        claudeTabBtn = barButton("Claude", "ic_terminal", 1.0f, v -> {
             show(claudePanel);
             if (claudeWebView != null && claudeWebView.getUrl() == null
                     && claudePendingUrl == null)
@@ -447,18 +510,18 @@ public class MainActivity extends Activity {
                         CLAUDE_CHAT_PORT, "/health", "Claude دەست پێ دەکات… چاوەڕێ بکە.");
         });
         bar.addView(claudeTabBtn);
-        bar.addView(barButton("\u0644\u06c6\u06af", "ic_log", v -> show(logPanel)));
-        bar.addView(barButton("\u062f\u06d5\u0633\u062a\u06af\u06d5\u06cc\u0634\u062a\u0646", "ic_key", v -> { show(accessScroll); refreshAccess(); }));
-        bar.addView(barButton("پرۆمپت", "ic_chat", v -> show(promptScroll)));
-        bar.addView(barButton("\u0695\u06cc\u0633\u062a\u0627\u0631\u062a", "ic_restart", v -> restart()));
+        bar.addView(barButton("\u0644\u06c6\u06af", "ic_log", 0.8f, v -> show(logPanel)));
+        bar.addView(barButton("\u062f\u06d5\u0633\u062a\u06af\u06d5\u06cc\u0634\u062a\u0646", "ic_key", 1.35f, v -> { show(accessScroll); refreshAccess(); }));
+        bar.addView(barButton("پرۆمپت", "ic_chat", 1.0f, v -> show(promptScroll)));
+        bar.addView(barButton("\u0695\u06cc\u0633\u062a\u0627\u0631\u062a", "ic_restart", 1.05f, v -> restart()));
         root.addView(bar);
 
         statusView = new TextView(this);
         statusView.setText("\u0644\u06cc\u0646\u0648\u06a9\u0633 \u062f\u06d5\u0633\u062a \u067e\u06ce \u062f\u06d5\u06a9\u0627\u062a…");
         statusView.setTextColor(C_ACCENT);
-        statusView.setTextSize(9);
+        statusView.setTextSize(8.5f);
         statusView.setGravity(Gravity.CENTER);
-        statusView.setPadding(dp(10), dp(0), dp(10), dp(2));
+        statusView.setPadding(dp(10), dp(0), dp(10), dp(1));
         try {
             Drawable sd = getResources().getDrawable(iconRes("ic_pulse"), getTheme()).mutate();
             sd.setBounds(0, 0, dp(13), dp(13));
@@ -676,11 +739,12 @@ public class MainActivity extends Activity {
         promptScroll = new ScrollView(this);
         promptScroll.setBackgroundColor(C_BG);
         promptScroll.setFillViewport(true);
+        promptScroll.setSmoothScrollingEnabled(true);
         LinearLayout promptCol = new LinearLayout(this);
         promptCol.setOrientation(LinearLayout.VERTICAL);
         promptCol.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         promptCol.setPadding(dp(16), dp(18), dp(16), dp(28));
-        LinearLayout promptCard = accessCard(promptCol, "ic_chat", "پرۆمپتی سیستەم");
+        LinearLayout promptCard = accessCard(promptCol, "ic_code", "پرۆمپتی OpenCode");
         cardSubtitle(promptCard, "پرۆمپتەکەت لێرە بنووسە؛ پاشەکەوت دەکرێت و لە هەموو دانیشتنێکی OpenCode بار دەبێت.");
         promptInput = new EditText(this);
         promptInput.setHint("بۆ نموونە: هەمیشە بە کوردی وەڵام بدەرەوە و کارەکان ڕاستەوخۆ بکە…");
@@ -694,9 +758,10 @@ public class MainActivity extends Activity {
         promptInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         promptInput.setBackground(roundedBg(C_INPUT, C_BORDER, 16));
         LinearLayout.LayoutParams promptLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(340));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300));
         promptLp.topMargin = dp(14);
         promptInput.setLayoutParams(promptLp);
+        enableFieldScroll(promptInput);
         promptCard.addView(promptInput);
         LinearLayout promptRow = new LinearLayout(this);
         promptRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -712,7 +777,13 @@ public class MainActivity extends Activity {
         Button promptClear = makeButton("پاک بکەرەوە", false, v -> { promptInput.setText(""); saveCustomPrompt(false); });
         LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         pcLp.setMargins(dp(4), 0, dp(4), 0); promptClear.setLayoutParams(pcLp);
-        btnIcon(promptClear, "ic_copy", 17, C_ACCENT); promptRow.addView(promptClear);
+        btnIcon(promptClear, "ic_restart", 17, C_ACCENT); promptRow.addView(promptClear);
+        Button promptCopy = makeButton("\u06a9\u06c6\u067e\u06cc", false,
+                v -> copyPrompt(promptInput, promptStatusView));
+        LinearLayout.LayoutParams pcpLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+        pcpLp.setMargins(dp(4), 0, dp(4), 0); promptCopy.setLayoutParams(pcpLp);
+        btnIcon(promptCopy, "ic_copy", 17, C_ACCENT); promptRow.addView(promptCopy);
         promptCard.addView(promptRow);
         Button promptRestart = styledButton(promptCard, "پاشەکەوت بکە و OpenCode ڕیستارت بکە", false, v -> saveCustomPrompt(true));
         btnIcon(promptRestart, "ic_restart", 18, C_ACCENT);
@@ -724,7 +795,7 @@ public class MainActivity extends Activity {
         promptStatusView.setPadding(0, dp(12), 0, 0);
         promptCard.addView(promptStatusView);
         // ---- Claude Code system prompt (v3.9, separate from OpenCode) ----
-        LinearLayout claudePromptCard = accessCard(promptCol, "ic_terminal", "پرۆمپتی Claude Code");
+        LinearLayout claudePromptCard = accessCard(promptCol, "ic_terminal", "پرۆمپتی Claude");
         cardSubtitle(claudePromptCard, "پرۆمپتی تایبەتی Claude Code لێرە بنووسە؛ جیاوازە لە پرۆمپتی OpenCode و لە هەموو دانیشتنێکی Claude بار دەبێت.");
         claudePromptInput = new EditText(this);
         claudePromptInput.setHint("بۆ نموونە: هەمیشە بە کوردی وەڵام بدەرەوە و کارەکان لەسەر مۆبایلەکە بکە…");
@@ -739,9 +810,10 @@ public class MainActivity extends Activity {
         claudePromptInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         claudePromptInput.setBackground(roundedBg(C_INPUT, C_BORDER, 16));
         LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(340));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300));
         cpLp.topMargin = dp(14);
         claudePromptInput.setLayoutParams(cpLp);
+        enableFieldScroll(claudePromptInput);
         claudePromptCard.addView(claudePromptInput);
         LinearLayout claudePromptRow = new LinearLayout(this);
         claudePromptRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -764,8 +836,16 @@ public class MainActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         cpcLp.setMargins(dp(4), 0, dp(4), 0);
         claudePromptClear.setLayoutParams(cpcLp);
-        btnIcon(claudePromptClear, "ic_copy", 17, C_ACCENT);
+        btnIcon(claudePromptClear, "ic_restart", 17, C_ACCENT);
         claudePromptRow.addView(claudePromptClear);
+        Button claudePromptCopy = makeButton("\u06a9\u06c6\u067e\u06cc", false,
+                v -> copyPrompt(claudePromptInput, claudePromptStatusView));
+        LinearLayout.LayoutParams ccpLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+        ccpLp.setMargins(dp(4), 0, dp(4), 0);
+        claudePromptCopy.setLayoutParams(ccpLp);
+        btnIcon(claudePromptCopy, "ic_copy", 17, C_ACCENT);
+        claudePromptRow.addView(claudePromptCopy);
         claudePromptCard.addView(claudePromptRow);
         Button claudePromptRestart = styledButton(claudePromptCard,
                 "پاشەکەوت بکە و Claude ڕیستارت بکە", false, v -> saveClaudePrompt(true));
@@ -777,6 +857,60 @@ public class MainActivity extends Activity {
         claudePromptStatusView.setTextSize(12.5f);
         claudePromptStatusView.setPadding(0, dp(12), 0, 0);
         claudePromptCard.addView(claudePromptStatusView);
+
+        // ---- Prompt segment tabs: Claude | OpenCode (v3.23) ----
+        LinearLayout promptSeg = new LinearLayout(this);
+        promptSeg.setOrientation(LinearLayout.HORIZONTAL);
+        promptSeg.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        promptSeg.setBackground(roundedBg(C_CARD, C_BORDER, 16));
+        promptSeg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        promptSeg.setElevation(dp(4));
+        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        segLp.bottomMargin = dp(12);
+        promptSeg.setLayoutParams(segLp);
+        final Button[] segBtns = new Button[2];
+        final View[] segCards = new View[]{claudePromptCard, promptCard};
+        String[] segLabels = new String[]{
+                "\u067e\u0631\u06c6\u0645\u067e\u062a\u06cc Claude",
+                "\u067e\u0631\u06c6\u0645\u067e\u062a\u06cc OpenCode"};
+        String[] segIcons = new String[]{"ic_terminal", "ic_code"};
+        for (int i = 0; i < 2; i++) {
+            final int idx = i;
+            Button sb = new Button(this);
+            sb.setText(segLabels[i]);
+            sb.setTextSize(13);
+            sb.setAllCaps(false);
+            sb.setSingleLine(true);
+            sb.setMinWidth(0);
+            sb.setMinimumWidth(0);
+            sb.setStateListAnimator(null);
+            sb.setElevation(dp(2));
+            btnIcon(sb, segIcons[i], 16, C_ACCENT);
+            LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                    0, dp(42), 1f);
+            sbLp.setMargins(dp(2), 0, dp(2), 0);
+            sb.setLayoutParams(sbLp);
+            sb.setOnClickListener(v -> {
+                for (int j = 0; j < 2; j++) {
+                    boolean sel = j == idx;
+                    segCards[j].setVisibility(sel ? View.VISIBLE : View.GONE);
+                    segBtns[j].setBackground(roundedBg(
+                            sel ? C_GREEN : C_SECONDARY,
+                            sel ? 0 : C_BORDER, 13));
+                    segBtns[j].setTextColor(sel ? C_ON_GREEN : C_TEXT);
+                    if (Build.VERSION.SDK_INT >= 23)
+                        segBtns[j].setCompoundDrawableTintList(
+                                ColorStateList.valueOf(
+                                        sel ? C_ON_GREEN : C_ACCENT));
+                }
+                promptScroll.smoothScrollTo(0, 0);
+            });
+            segBtns[i] = sb;
+            promptSeg.addView(sb);
+        }
+        promptCol.addView(promptSeg, 0);
+        segBtns[0].performClick();
 
         promptScroll.addView(promptCol);
         promptScroll.setVisibility(View.GONE);
@@ -1257,7 +1391,7 @@ public class MainActivity extends Activity {
 
     private TextView monoText() {
         TextView t = new TextView(this);
-        t.setTextColor(Color.rgb(220, 220, 220));
+        t.setTextColor(Color.rgb(216, 207, 194));
         t.setTextSize(12);
         t.setTypeface(android.graphics.Typeface.MONOSPACE);
         t.setPadding(16, 12, 16, 12);
@@ -1958,15 +2092,15 @@ public class MainActivity extends Activity {
                 stv.setText(sb.toString());
                 stv.setTextSize(13);
                 stv.setPadding(0, dp(6), 0, 0);
-                if ("active".equals(status)) stv.setTextColor(Color.rgb(120, 255, 140));
+                if ("active".equals(status)) stv.setTextColor(Color.rgb(163, 197, 133));
                 else if ("exhausted".equals(status) || "invalid".equals(status))
-                    stv.setTextColor(Color.rgb(255, 110, 110));
-                else if ("standby".equals(status)) stv.setTextColor(Color.rgb(140, 200, 255));
+                    stv.setTextColor(Color.rgb(224, 122, 95));
+                else if ("standby".equals(status)) stv.setTextColor(Color.rgb(157, 180, 192));
                 else stv.setTextColor(Color.GRAY);
                 row.addView(stv);
                 Button del = makeButton("\u0626\u06d5\u0645 \u06a9\u0644\u06cc\u0644\u06d5 \u0628\u0633\u0695\u06d5\u0648\u06d5", false,
                         v -> new Thread(() -> deleteJarvisKey(idx)).start());
-                del.setTextColor(Color.rgb(255, 140, 140));
+                del.setTextColor(Color.rgb(232, 161, 132));
                 del.setTextSize(13.5f);
                 del.setMinHeight(dp(44));
                 LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(
@@ -2372,7 +2506,61 @@ public class MainActivity extends Activity {
                     + "/phone/open-url?url=https://.. /phone/share body=text\n"
                     + "RE/web: apk-audit app.apk | web-audit https://site | install-re-tools android|web (authorized only)\n"
                     + "phone helper shortcuts: phone capabilities | phone owner | phone owner-grant | "
-                    + "phone torch on | phone sensors | phone telephony | phone processes | phone logcat\n";
+                    + "phone torch on | phone sensors | phone telephony | phone processes | phone logcat\n"
+                    + "# v3.23 dedicated Shizuku endpoints (validated, concise, real exit/output)\n"
+                    + "Prefer these over raw /phone/shell. Destructive ones need confirm=1. "
+                    + "Header always says which uid ran it; if it says Shizuku NOT used, "
+                    + "tell the user to Start Shizuku and retry. Shell timeout is 60s.\n"
+                    + "pm: GET /phone/pm/list?type=third|system|all&filter= /phone/pm/path?package= "
+                    + "POST /phone/pm/grant?package=&permission= /phone/pm/revoke?package=&permission=&confirm=1 "
+                    + "/phone/pm/enable?package= /phone/pm/disable?package=&confirm=1 "
+                    + "/phone/pm/clear?package=&confirm=1 (deletes app data) /phone/pm/compile?package=&mode=speed\n"
+                    + "appops: GET /phone/appops/get?package=[&op=CAMERA] "
+                    + "POST /phone/appops/set?package=&op=&mode=allow|ignore|deny|default&confirm=1 "
+                    + "/phone/appops/reset?package=&confirm=1\n"
+                    + "settings: GET /phone/settings/list?ns=system|secure|global&filter= "
+                    + "POST /phone/settings/delete?ns=&key=&confirm=1 "
+                    + "/phone/settings/preset?name=dark|light|dnd-on|dnd-off|airplane-on|airplane-off|wifi-on|wifi-off|data-on|data-off "
+                    + "(svc/airplane often rejected on new Android/OEM - report real result)\n"
+                    + "am/cmd: POST /phone/am/start?component=pkg/.Class /phone/am/stopservice?component= "
+                    + "/phone/am/broadcast?action=&component= /phone/am/kill?package= /phone/am/kill-all?confirm=1 "
+                    + "GET /phone/cmd/activity-top /phone/cmd/jobscheduler?package= /phone/cmd/alarm "
+                    + "/phone/cmd/shortcut /phone/cmd/role /phone/cmd/notification /phone/cmd/thermal /phone/cmd/power "
+                    + "POST /phone/cmd/statusbar?action=expand|collapse\n"
+                    + "diagnostics: GET /phone/dumpsys?service=battery|power|wifi|connectivity|activity-top|usagestats|notification|meminfo|gfxinfo&package=&lines=80 "
+                    + "/phone/getprop?filter=ro.product /phone/logcat?lines=100&tag=ActivityManager&priority=I\n"
+                    + "input/screen: POST /phone/input/tap?x=&y= /phone/input/swipe?x1=&y1=&x2=&y2=&ms= "
+                    + "/phone/input/keyevent?code=KEYCODE_HOME /phone/input/text body=text "
+                    + "/phone/screen/capture[?path=/storage/emulated/0/Pictures/x.png] "
+                    + "/phone/screen/record?seconds=10[&path=*.mp4] GET /phone/ui/dump\n"
+                    + "files: GET /phone/files/stat?path= /phone/files/du?path= "
+                    + "/phone/files/find?path=&name=&limit= /phone/content/query?kind=images|video|audio|downloads&limit= "
+                    + "(all file endpoints sdcard-only; other apps' private data is not readable)\n"
+                    + "# Shizuku capability map (basis: https://github.com/timschneeb/awesome-shizuku)\n"
+                    + "Reference list only - no code copied from listed apps, no APK downloads/installs from ShizuStore or elsewhere, no silent install. "
+                    + "Works with official Shizuku and API-compatible forks (official app is broken on Android 17 per the list; no specific fork required). "
+                    + "Shizuku = shell uid 2000, not root, not device owner by itself.\n"
+                    + "AI agents: Cyber Yousf itself (OpenCode+Claude, phone bridge, accessibility, input, screen capture/record, ui dump). "
+                    + "Virtual-display agents: future/not in 3.23 (large, needs virtual display + OCR stack).\n"
+                    + "Automation: am start/stopservice/broadcast, alarm/timer intents, jobscheduler/alarm dumps, input tap/swipe/keyevent/text. "
+                    + "No background trigger engine in 3.23.\n"
+                    + "Customization: settings presets dark/light/DND, wallpaper, volume, torch, display brightness/rotation/timeout, overscan, refresh-rate settings.\n"
+                    + "Development utilities: logcat tag/priority, dumpsys trimmed, getprop, pm compile, ui dump, content query.\n"
+                    + "Device owner DPM: /phone/device-owner status + grant/revoke authority, /phone/dpm/status. "
+                    + "True device-owner only if Android accepts dpm set-device-owner (usually needs no accounts); never claimed when rejected.\n"
+                    + "Display: brightness/rotation/timeout, overscan, refresh settings, screen capture/record. OEM may ignore overscan/refresh - report real result.\n"
+                    + "File management: sdcard list/read/write/mkdir/move/delete(confirm)/stat/du/find, MediaStore query. Other apps' private data: not readable via shell uid.\n"
+                    + "Input methods: /phone/input/ime list/set, input text/keyevent.\n"
+                    + "Installer/app stores: installer UI only (/phone/apps/install), never silent; no ShizuStore downloads.\n"
+                    + "Network: wifi/bluetooth scan+power+bond, network diag, ip/mac info (hardware MAC/carrier IP cannot be forced without root).\n"
+                    + "Power: battery, battery-saver, doze status/force-idle(confirm)/unforce, doze whitelist add/remove, thermal.\n"
+                    + "Privacy: appops get/set/reset, pm grant/revoke, permissions authority grant/revoke.\n"
+                    + "Quick settings: /phone/qs/tiles list, /phone/qs/click tile (OEM may reject).\n"
+                    + "Software management: pm list/path/enable/disable(confirm)/clear(confirm)/compile, force-stop, clear-cache.\n"
+                    + "Task manager: /phone/processes, /phone/tasks/top, am kill/kill-all(confirm), activity-top.\n"
+                    + "Terminals/rish: /phone/shell is the rish-style Shizuku shell session (60s timeout, header says which uid ran it).\n"
+                    + "Audio DSP/EQ, patching, Android Auto/TV, vendor-specific tweaks: not in 3.23 (need audio-policy/hooking/vendor APIs shell uid cannot legitimately provide, or out of scope).\n"
+                    + "Auth: header X-Phone-Token only (no ?token=). Body cap 4MB.\n";
             try (OutputStream os = new FileOutputStream(new File(workspaceDir, "PHONE.md"))) {
                 os.write(phone.getBytes(StandardCharsets.UTF_8));
             }
@@ -2603,6 +2791,55 @@ public class MainActivity extends Activity {
                             }
                         }
                     } catch (Exception ignored2) { }
+                }
+                if (agents.exists() && !readText(agents).contains("cyber-v323")) {
+                    String extra = "\n<!-- cyber-v323 -->\n"
+                            + "v3.23 SHIZUKU ENDPOINTS (both agents): PRIORITY ORDER (owner): 1) the real phone "
+                            + "first, 2) server and local Linux system. Prefer the dedicated validated bridge "
+                            + "endpoints in PHONE.md over raw /phone/shell: /phone/pm/* (list/path/grant/revoke/"
+                            + "enable/disable/clear/compile), /phone/appops/*, /phone/settings/list|delete|preset "
+                            + "(dark/light/dnd), /phone/am/*, /phone/cmd/*, /phone/dumpsys?service=, "
+                            + "/phone/getprop, /phone/logcat?tag=&priority=, /phone/input/*, "
+                            + "/phone/screen/capture|record, /phone/ui/dump, /phone/files/stat|du|find, "
+                            + "/phone/content/query. Destructive actions need confirm=1 - verify state first, "
+                            + "never blind-retry. The result header says which uid ran it; if it says Shizuku "
+                            + "NOT used, say so plainly in Sorani Kurdish, tell the user to Start Shizuku, retry. "
+                            + "Shell timeout 60s. Token header-only, never print it. No silent install/open, "
+                            + "no lock/permission bypass, no other apps' private data.\n";
+                    try (OutputStream os = new FileOutputStream(agents, true)) {
+                        os.write(extra.getBytes(StandardCharsets.UTF_8));
+                    }
+                    try {
+                        File gdir = new File(rootfsDir, "root/.config/opencode");
+                        gdir.mkdirs();
+                        File gag = new File(gdir, "AGENTS.md");
+                        String cur = gag.exists() ? readText(gag) : "";
+                        if (!cur.contains("cyber-v323")) {
+                            try (OutputStream os = new FileOutputStream(gag, true)) {
+                                os.write(extra.getBytes(StandardCharsets.UTF_8));
+                            }
+                        }
+                    } catch (Exception ignored2) { }
+                }
+                if (agents.exists() && !readText(agents).contains("cyber-v323b")) {
+                    String map = "\n<!-- cyber-v323b -->\n"
+                            + "SHIZUKU CAPABILITY MAP (basis https://github.com/timschneeb/awesome-shizuku, "
+                            + "reference only, no code copied, no APK downloads, no silent install): full map in PHONE.md. "
+                            + "New in 3.23: /phone/display/overscan|refresh, /phone/power/battery-saver|doze|doze-whitelist, "
+                            + "/phone/qs/tiles|click, /phone/input/ime, /phone/dpm/status, /phone/network/diag, /phone/tasks/top. "
+                            + "Official Shizuku and API-compatible forks both work (official broken on Android 17 per list). "
+                            + "Virtual-display agents, audio DSP, patching: not in 3.23 - do not claim them.\n";
+                    try (OutputStream os = new FileOutputStream(agents, true)) {
+                        os.write(map.getBytes(StandardCharsets.UTF_8));
+                    } catch (Exception ignored3) { }
+                    try {
+                        File gag2 = new File(rootfsDir, "root/.config/opencode/AGENTS.md");
+                        if (gag2.exists() && !readText(gag2).contains("cyber-v323b")) {
+                            try (OutputStream os = new FileOutputStream(gag2, true)) {
+                                os.write(map.getBytes(StandardCharsets.UTF_8));
+                            }
+                        }
+                    } catch (Exception ignored4) { }
                 }
                 if (agents.exists() && !readText(agents).contains("netid")) {
                     String extra = "\nMAC inside app: use netid (show/set-mac/random-mac)."
@@ -3195,7 +3432,7 @@ public class MainActivity extends Activity {
         EditText e = new EditText(this);
         e.setHint(hint);
         e.setTextColor(C_TEXT);
-        e.setHintTextColor(Color.rgb(110, 125, 116));
+        e.setHintTextColor(Color.rgb(168, 156, 141));
         e.setTextSize(15);
         e.setSingleLine(true);
         e.setBackground(roundedBg(C_INPUT, C_BORDER, 16));
@@ -3558,7 +3795,12 @@ public class MainActivity extends Activity {
             reader.start();
             if (!p.waitFor(seconds, TimeUnit.SECONDS)) {
                 p.destroy();
-                out.append("[timeout ").append(seconds).append("s - su prompt not approved?]\n");
+                out.append("[timeout ").append(seconds)
+                        .append("s - command killed; may have partially run, verify state]\n");
+            } else {
+                reader.join(2000);
+                out.append("[exit ").append(p.exitValue()).append("]\n");
+                return out.toString();
             }
             reader.join(2000);
         } catch (Exception e) {
@@ -3838,7 +4080,7 @@ public class MainActivity extends Activity {
             };
             Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
                     new ComponentName(getPackageName(), ShizukuShellService.class.getName()))
-                    .daemon(false).processNameSuffix("shizuku").debuggable(false).version(1);
+                    .daemon(false).processNameSuffix("shizuku").debuggable(false).version(44);
             Shizuku.bindUserService(args, conn);
             if (!latch.await(20, TimeUnit.SECONDS)) {
                 err[0] = new Exception("Shizuku UserService bind timeout");
@@ -3911,24 +4153,18 @@ public class MainActivity extends Activity {
                         + appShell(cmd);
             }
         }
-        return "[host via app uid=" + android.os.Process.myUid() + "]\n" + appShell(cmd);
+        return "[host via app uid=" + android.os.Process.myUid()
+                + (preferShizuku
+                        ? " - Shizuku NOT used (not running or not granted); "
+                                + "start Shizuku for shell uid=2000 authority"
+                        : "")
+                + "]\n" + appShell(cmd);
     }
 
+    // v3.23: app-uid shell also has a hard timeout (60s) so a hung
+    // command cannot lock a bridge thread forever.
     private String appShell(String cmd) {
-        StringBuilder out = new StringBuilder();
-        try {
-            Process p = new ProcessBuilder("/system/bin/sh", "-c", cmd)
-                    .redirectErrorStream(true).start();
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) out.append(line).append('\n');
-            }
-            out.append("[exit ").append(p.waitFor()).append("]\n");
-        } catch (Exception e) {
-            out.append("ERROR: ").append(e).append('\n');
-        }
-        return out.toString();
+        return appShellTimeout(cmd, 60);
     }
 
 
@@ -5009,6 +5245,25 @@ public class MainActivity extends Activity {
                 if (!cur.contains("cyber-v322-re")) {
                     try (OutputStream os = new FileOutputStream(f, true)) {
                         os.write(extraRe.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            }
+            String extra323 = "\n<!-- cyber-v323 -->\n"
+                    + "v3.23 SHIZUKU ENDPOINTS (both agents): PRIORITY ORDER (owner): 1) the real phone "
+                    + "first, 2) server and local Linux system. Prefer the dedicated validated bridge "
+                    + "endpoints in PHONE.md over raw /phone/shell: /phone/pm/*, /phone/appops/*, "
+                    + "/phone/settings/list|delete|preset, /phone/am/*, /phone/cmd/*, "
+                    + "/phone/dumpsys?service=, /phone/getprop, /phone/logcat?tag=&priority=, "
+                    + "/phone/input/*, /phone/screen/capture|record, /phone/ui/dump, "
+                    + "/phone/files/stat|du|find, /phone/content/query. Destructive = confirm=1, verify "
+                    + "first, never blind-retry. If the result header says Shizuku NOT used, say so "
+                    + "plainly in Sorani Kurdish and ask the user to Start Shizuku. Shell timeout 60s, "
+                    + "token header-only, never print it. No silent install/open, no bypass.\n";
+            for (File f : targets) {
+                String cur = f.exists() ? readText(f) : "";
+                if (!cur.contains("cyber-v323")) {
+                    try (OutputStream os = new FileOutputStream(f, true)) {
+                        os.write(extra323.getBytes(StandardCharsets.UTF_8));
                     }
                 }
             }

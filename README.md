@@ -531,3 +531,91 @@ Change IP/MAC INSIDE the app (Cyber Yusf Linux identity, interface cyber0):
   input box himself.
 - Complete project source pushed to GitHub; secrets/API keys/passwords
   and the keystore private key are NEVER included (safety).
+
+## v3.23 (2026-12-21)
+- Dedicated validated Shizuku bridge endpoints (same uid=2000/root
+  authority as /phone/shell, typed + concise, confirm=1 destructive):
+  /phone/pm/list|path|grant|revoke|enable|disable|clear|compile,
+  /phone/appops/get|set|reset, /phone/settings/list|delete|preset
+  (dark/light/dnd/airplane/wifi/data - svc/airplane may be rejected
+  by Android/OEM, real result returned), /phone/am/start|stopservice|
+  broadcast|kill|kill-all, /phone/cmd/activity-top|jobscheduler|alarm|
+  shortcut|role|notification|statusbar|thermal|power,
+  /phone/dumpsys?service= (trimmed), /phone/getprop?filter=,
+  /phone/logcat?tag=&priority=, /phone/input/tap|swipe|keyevent|text,
+  /phone/screen/capture|record, /phone/ui/dump,
+  /phone/files/stat|du|find, /phone/content/query (MediaStore read).
+- Audit-risk fixes: 60s timeout in ShizukuShellService.exec() and
+  appShell() (hung command killed, session restarted, partial output
+  + explicit note), output cap 2MB -> 1MB, Shizuku UserService
+  version bumped (44), bridge token header-only (no ?token=) with
+  constant-time compare (clients already used the header), request
+  body cap 4MB (413), files list/read/write restricted to sdcard
+  like mkdir/move/delete, fallback header explicitly says
+  "Shizuku NOT used" when running as app uid.
+- PHONE.md/AGENTS.md/CLAUDE.md document the new endpoints for both
+  agents (phone first, server/local Linux second).
+- Sessions list (owner request): compact button in the Claude
+  model row opens a neat panel (search included). Claude is now
+  multi-session: old single-session state migrates into the
+  first session; rows show title/date/message count/active,
+  tap opens, pin (pinned first, persisted), rename (empty
+  rejected), delete with inline confirmation (deleting the
+  active session switches to the newest remaining or a fresh
+  one). OpenCode tab lists sessions from the OpenCode server
+  API: pin stored locally, rename/delete via the OC API, tap
+  selects it as the bridge session for OpenCode free models
+  (the OpenCode tab UI itself still manages its own view).
+- Delivery (owner rule): full source pushed to GitHub
+  Yusfkarim/cyber-yousf + source zip with the APK; APK attached
+  directly to the GitHub Release (not link-only). Secrets/keystore
+  never included.
+
+
+## v3.23 design + prompt (2026-12-21)
+- Claude Code-inspired palette everywhere: warm charcoal background,
+  cream text, clay/terracotta accent, warm grey cards/borders; layered
+  gradient 3D cards/buttons with soft shadows, SVG icons, no emoji icons.
+- Compact header (not taller): icon-over-label weighted tab buttons so
+  no label overlaps or hides at phone width.
+- Prompt tab separated: segment tabs "پرۆمپتی Claude" | "پرۆمپتی OpenCode",
+  each with own field, Save, Clear, Copy, Save+restart for that agent
+  only. Page scrolls; long fields scroll internally and release at edges.
+- Claude prompt really applied as system prompt: FCC/CLI path passes
+  --append-system-prompt with the CLAUDE.md marked block; custom-provider
+  and OpenCode-bridge paths include CLAUDE.md in their system prompt.
+  OpenCode prompt keeps its AGENTS.md marked block. Neither leaks into
+  the other; saved prompts from 3.22 are preserved.
+
+
+## Shizuku capability map (basis: awesome-shizuku)
+Reference: https://github.com/timschneeb/awesome-shizuku — used as a
+capability checklist only. No code was copied from listed apps and no
+APKs are downloaded/installed from ShizuStore or elsewhere; installs
+always go through the Android installer UI with the user's tap.
+Cyber Yousf works with official Shizuku and API-compatible forks
+(the list notes the official app is broken on Android 17); no
+specific fork is required. Shizuku gives shell uid 2000 — not root,
+not device owner by itself.
+
+| awesome-shizuku category | Cyber Yousf 3.23 |
+|---|---|
+| Shizuku implementations/forks | Compatible via standard Shizuku API; none bundled/required |
+| AI agents | Cyber Yousf itself (OpenCode + Claude, bridge, a11y, input, capture). Virtual-display agents: future, not in 3.23 |
+| Automation | am start/stopservice/broadcast, alarm/timer, jobscheduler/alarm dumps, input. No trigger engine in 3.23 |
+| Customization | dark/light/DND presets, wallpaper, volume, torch, brightness/rotation/timeout, overscan, refresh settings |
+| Development utilities | logcat tag/priority, trimmed dumpsys, getprop, pm compile, ui dump, content query |
+| Device owner (DPM) | device-owner status/grant/revoke, dpm/status; true owner only if Android accepts it |
+| Display management | brightness/rotation/timeout/overscan/refresh, capture/record (OEM may ignore some) |
+| File management | sdcard list/read/write/mkdir/move/delete(confirm)/stat/du/find, MediaStore query |
+| Input methods | ime list/set, input text/keyevent/tap/swipe |
+| Installer & app stores | Installer UI only, never silent; no store downloads |
+| Network | wifi/bluetooth scan/power/bond, network diag, ip/mac info (no forced hardware MAC/carrier IP) |
+| Power management | battery, battery-saver, doze status/force(confirm)/unforce, doze whitelist, thermal |
+| Privacy | appops get/set/reset, pm grant/revoke, authority grant/revoke |
+| Quick settings | qs tiles list + click (OEM may reject) |
+| Software management | pm list/path/enable/disable(confirm)/clear(confirm)/compile, force-stop, clear-cache |
+| Task manager | processes, tasks/top, am kill/kill-all(confirm), activity-top |
+| Terminals (rish) | /phone/shell rish-style session, 60s timeout, uid header |
+| Audio / Patching / Auto / TV / vendor | Not in 3.23 (audio-policy/hooking/vendor APIs not legitimately available to shell uid, or out of scope) |
+| Development libraries | Standard Shizuku API (UserService shell); no extra libs copied |

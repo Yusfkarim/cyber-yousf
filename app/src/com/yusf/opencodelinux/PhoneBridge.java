@@ -133,6 +133,19 @@ public class PhoneBridge {
                     }
                 }
             }
+            if (contentLength < 0 || contentLength > 4_000_000) {
+                byte[] msg = ("request body too large: " + contentLength
+                        + " bytes (cap 4000000)\n").getBytes(StandardCharsets.UTF_8);
+                OutputStream o = sock.getOutputStream();
+                o.write(("HTTP/1.1 413 Payload Too Large\r\n"
+                        + "Content-Type: text/plain; charset=utf-8\r\n"
+                        + "Content-Length: " + msg.length
+                        + "\r\nConnection: close\r\n\r\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                o.write(msg);
+                o.flush();
+                return;
+            }
             StringBuilder body = new StringBuilder();
             char[] buf = new char[8192];
             int remaining = contentLength;
@@ -155,11 +168,16 @@ public class PhoneBridge {
                 }
             }
 
+            // v3.23: header-only token (no ?token= in URLs/logs),
+            // constant-time compare. Clients (phone helper, PHONE.md
+            // examples) already send the header.
             String given = headers.get("x-phone-token");
-            if (given == null) given = q.get("token");
             int code = 200;
             String result;
-            if (!token.equals(given)) {
+            boolean tokenOk = given != null && java.security.MessageDigest.isEqual(
+                    token.getBytes(StandardCharsets.UTF_8),
+                    given.getBytes(StandardCharsets.UTF_8));
+            if (!tokenOk) {
                 code = 401;
                 result = "unauthorized: send header X-Phone-Token (see /root/work/PHONE.md)\n";
             } else {
@@ -222,11 +240,17 @@ public class PhoneBridge {
             }
             case "/phone/files": {
                 String p = q.getOrDefault("path", "/storage/emulated/0");
-                return listFiles(p);
+                File dir = sdcardPath(p, true);
+                if (dir == null)
+                    return "path must be under /storage/emulated/0 (sdcard only)\n";
+                return listFiles(dir.getPath());
             }
             case "/phone/files/read": {
                 String p = q.getOrDefault("path", "");
-                File f = new File(p);
+                File f = sdcardPath(p, false);
+                if (f == null)
+                    return "path must be under /storage/emulated/0 (sdcard only; "
+                            + "other apps' private data is not readable)\n";
                 if (!f.isFile()) return "not a file: " + p + "\n";
                 if (f.length() > 2_000_000) return "too large: " + f.length() + " bytes\n";
                 byte[] data = new byte[(int) f.length()];
@@ -243,7 +267,9 @@ public class PhoneBridge {
             case "/phone/files/write": {
                 String p = q.getOrDefault("path", "");
                 if (p.isEmpty()) return "usage: POST /phone/files/write?path=/storage/emulated/0/x.txt body=content\n";
-                File f = new File(p);
+                File f = sdcardPath(p, false);
+                if (f == null)
+                    return "path must be under /storage/emulated/0 (sdcard only)\n";
                 if (f.getParentFile() != null) f.getParentFile().mkdirs();
                 try (FileOutputStream fos = new FileOutputStream(f)) {
                     fos.write(body.getBytes(StandardCharsets.UTF_8));
@@ -658,7 +684,18 @@ public class PhoneBridge {
                         + " || ps | head -n 60", true);
             case "/phone/logcat": {
                 int lines = clampInt(q.getOrDefault("lines", "100"), 1, 500, 100);
-                return host.hostShell("logcat -d -t " + lines, true);
+                String tag = q.getOrDefault("tag", "");
+                String prio = q.getOrDefault("priority", "");
+                if (!tag.isEmpty() && !tag.matches("[A-Za-z0-9_.-]{1,64}"))
+                    return "usage: GET /phone/logcat?lines=100[&tag=ActivityManager&priority=I|D|W|E|F|V]\n";
+                if (!prio.isEmpty() && !prio.matches("[VDIWEF]"))
+                    return "priority must be one of V D I W E F\n";
+                String cmd = "logcat -d -t " + lines;
+                if (!tag.isEmpty())
+                    cmd += " -s " + tag + ":" + (prio.isEmpty() ? "V" : prio) + " *:S";
+                else if (!prio.isEmpty())
+                    cmd += " *:" + prio;
+                return host.hostShell(cmd, true);
             }
             case "/phone/files/mkdir": {
                 String p = q.getOrDefault("path", body.trim());
@@ -796,6 +833,424 @@ public class PhoneBridge {
                         + (System.currentTimeMillis() - t0) + "ms window="
                         + svc.windowPackage() + "\n";
             }
+
+            // ---- v3.23: dedicated validated Shizuku endpoints ----
+            // Same authority as /phone/shell (Shizuku uid 2000 / root),
+            // but typed + validated + concise, confirm=1 for
+            // destructive actions. Real exit/output always returned;
+            // Android/OEM rejections are reported, never faked.
+            case "/phone/pm/list": {
+                String type = q.getOrDefault("type", "third");
+                String flag = type.equals("system") ? " -s"
+                        : type.equals("all") ? "" : " -3";
+                String filter = q.getOrDefault("filter", "");
+                if (!filter.isEmpty() && !filter.matches("[A-Za-z0-9_.-]{1,64}"))
+                    return "usage: GET /phone/pm/list?type=third|system|all&filter=x\\n";
+                String cmd = "pm list packages" + flag;
+                if (!filter.isEmpty()) cmd += " | grep -i " + filter;
+                return host.hostShell(cmd + " | head -n 300", true);
+            }
+            case "/phone/pm/path": {
+                String pkg = q.getOrDefault("package", body.trim());
+                if (!validPkg(pkg)) return "usage: GET /phone/pm/path?package=com.example\\n";
+                return host.hostShell("pm path " + pkg, true);
+            }
+            case "/phone/pm/grant":
+            case "/phone/pm/revoke": {
+                boolean grant = path.endsWith("grant");
+                String pkg = q.getOrDefault("package", "");
+                String perm = q.getOrDefault("permission", "");
+                if (!validPkg(pkg) || !validPerm(perm))
+                    return "usage: POST /phone/pm/" + (grant ? "grant" : "revoke?confirm=1")
+                            + "&package=com.example&permission=android.permission.CAMERA\\n";
+                if (!grant && !"1".equals(q.get("confirm")))
+                    return "refused: add confirm=1 to revoke " + perm + " from " + pkg + "\\n";
+                return host.hostShell("pm " + (grant ? "grant " : "revoke ")
+                        + pkg + " " + perm + "; echo pm-" + (grant ? "grant" : "revoke")
+                        + " done " + pkg + " " + perm, true);
+            }
+            case "/phone/pm/enable":
+            case "/phone/pm/disable": {
+                boolean enable = path.endsWith("enable");
+                String pkg = q.getOrDefault("package", body.trim());
+                if (!validPkg(pkg))
+                    return "usage: POST /phone/pm/" + (enable ? "enable" : "disable?confirm=1")
+                            + "&package=com.example\\n";
+                String own = ownPkgRefusal(pkg, enable ? "enable" : "disable");
+                if (own != null) return own;
+                if (!enable && !"1".equals(q.get("confirm")))
+                    return "refused: add confirm=1 to disable " + pkg
+                            + " (system apps may be rejected by Android)\\n";
+                return host.hostShell(enable
+                        ? "pm enable " + pkg
+                        : "pm disable-user --user 0 " + pkg, true);
+            }
+            case "/phone/pm/clear": {
+                String pkg = q.getOrDefault("package", body.trim());
+                if (!validPkg(pkg)) return "usage: POST /phone/pm/clear?package=com.example&confirm=1\\n";
+                String own = ownPkgRefusal(pkg, "clear data of");
+                if (own != null) return own;
+                if (!"1".equals(q.get("confirm")))
+                    return "refused: add confirm=1 - pm clear DELETES all data of " + pkg + "\\n";
+                return host.hostShell("pm clear " + pkg, true);
+            }
+            case "/phone/pm/compile": {
+                String pkg = q.getOrDefault("package", body.trim());
+                String mode = q.getOrDefault("mode", "speed");
+                if (!validPkg(pkg) || !(mode.equals("speed") || mode.equals("verify")
+                        || mode.equals("quicken")))
+                    return "usage: POST /phone/pm/compile?package=com.example&mode=speed|verify|quicken (slow)\\n";
+                return host.hostShell("cmd package compile -m " + mode + " -f " + pkg, true);
+            }
+            case "/phone/appops/get": {
+                String pkg = q.getOrDefault("package", body.trim());
+                String op = q.getOrDefault("op", "");
+                if (!validPkg(pkg) || (!op.isEmpty() && !validOp(op)))
+                    return "usage: GET /phone/appops/get?package=com.example[&op=CAMERA]\\n";
+                return host.hostShell("cmd appops get " + pkg
+                        + (op.isEmpty() ? "" : " " + op), true);
+            }
+            case "/phone/appops/set": {
+                String pkg = q.getOrDefault("package", "");
+                String op = q.getOrDefault("op", "");
+                String mode = q.getOrDefault("mode", "");
+                if (!validPkg(pkg) || !validOp(op) || !(mode.equals("allow")
+                        || mode.equals("ignore") || mode.equals("deny")
+                        || mode.equals("default")))
+                    return "usage: POST /phone/appops/set?package=&op=CAMERA&mode=allow|ignore|deny|default&confirm=1\\n";
+                if (!"1".equals(q.get("confirm")))
+                    return "refused: add confirm=1 to set appop " + op + "=" + mode
+                            + " for " + pkg + "\\n";
+                return host.hostShell("cmd appops set " + pkg + " " + op + " " + mode
+                        + "; cmd appops get " + pkg + " " + op, true);
+            }
+            case "/phone/appops/reset": {
+                String pkg = q.getOrDefault("package", body.trim());
+                if (!validPkg(pkg)) return "usage: POST /phone/appops/reset?package=com.example&confirm=1\\n";
+                if (!"1".equals(q.get("confirm")))
+                    return "refused: add confirm=1 to reset all appops of " + pkg + "\\n";
+                return host.hostShell("cmd appops reset " + pkg, true);
+            }
+            case "/phone/settings/list": {
+                String ns = q.getOrDefault("ns", "system");
+                String filter = q.getOrDefault("filter", "");
+                if (!validNs(ns) || (!filter.isEmpty()
+                        && !filter.matches("[A-Za-z0-9_.-]{1,64}")))
+                    return "usage: GET /phone/settings/list?ns=system|secure|global[&filter=brightness]\\n";
+                String cmd = "settings list " + ns;
+                if (!filter.isEmpty()) cmd += " | grep -i " + filter;
+                return host.hostShell(cmd + " | head -n 200", true);
+            }
+            case "/phone/settings/delete": {
+                String ns = q.getOrDefault("ns", "system");
+                String key = q.getOrDefault("key", "");
+                if (!validNs(ns) || !validKey(key))
+                    return "usage: POST /phone/settings/delete?ns=&key=&confirm=1\\n";
+                if (!"1".equals(q.get("confirm")))
+                    return "refused: add confirm=1 to delete " + ns + "/" + key + "\\n";
+                return host.hostShell("settings delete " + ns + " " + key
+                        + "; settings get " + ns + " " + key, true);
+            }
+            case "/phone/settings/preset": {
+                String name = q.getOrDefault("name", body.trim());
+                String cmd;
+                switch (name) {
+                    case "dark": cmd = "cmd uimode night yes; cmd uimode night"; break;
+                    case "light": cmd = "cmd uimode night no; cmd uimode night"; break;
+                    case "dnd-on": cmd = "settings put global zen_mode 1; settings get global zen_mode"; break;
+                    case "dnd-off": cmd = "settings put global zen_mode 0; settings get global zen_mode"; break;
+                    case "airplane-on":
+                        cmd = "settings put global airplane_mode_on 1; am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true; settings get global airplane_mode_on"; break;
+                    case "airplane-off":
+                        cmd = "settings put global airplane_mode_on 0; am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false; settings get global airplane_mode_on"; break;
+                    case "wifi-on": cmd = "svc wifi enable; settings get global wifi_on"; break;
+                    case "wifi-off": cmd = "svc wifi disable; settings get global wifi_on"; break;
+                    case "data-on": cmd = "svc data enable; settings get global mobile_data"; break;
+                    case "data-off": cmd = "svc data disable; settings get global mobile_data"; break;
+                    default:
+                        return "usage: POST /phone/settings/preset?name=dark|light|dnd-on|dnd-off|airplane-on|airplane-off|wifi-on|wifi-off|data-on|data-off"
+                                + " (svc/airplane are often rejected on new Android/OEM - real result returned)\\n";
+                }
+                return host.hostShell(cmd, true);
+            }
+            case "/phone/am/start":
+            case "/phone/am/stopservice": {
+                boolean start = path.endsWith("start");
+                String comp = q.getOrDefault("component", body.trim());
+                if (!validComponent(comp))
+                    return "usage: POST /phone/am/" + (start ? "start" : "stopservice")
+                            + "?component=com.example/.MainActivity (exported components only)\\n";
+                return host.hostShell("am " + (start ? "start -n " : "stopservice -n ")
+                        + comp, true);
+            }
+            case "/phone/am/broadcast": {
+                String action = q.getOrDefault("action", "");
+                String comp = q.getOrDefault("component", "");
+                if (!validAction(action) || (!comp.isEmpty() && !validComponent(comp)))
+                    return "usage: POST /phone/am/broadcast?action=com.example.ACTION[&component=com.example/.Receiver]\\n";
+                return host.hostShell("am broadcast -a " + action
+                        + (comp.isEmpty() ? "" : " -n " + comp), true);
+            }
+            case "/phone/am/kill": {
+                String pkg = q.getOrDefault("package", body.trim());
+                if (!validPkg(pkg)) return "usage: POST /phone/am/kill?package=com.example\\n";
+                String own = ownPkgRefusal(pkg, "kill");
+                if (own != null) return own;
+                return host.hostShell("am kill " + pkg + "; echo kill attempted " + pkg, true);
+            }
+            case "/phone/am/kill-all": {
+                if (!"1".equals(q.get("confirm")))
+                    return "refused: add confirm=1 for am kill-all (kills background processes)\\n";
+                return host.hostShell("am kill-all; echo kill-all done", true);
+            }
+            case "/phone/cmd/activity-top":
+                return host.hostShell("dumpsys activity top | head -n 60", true);
+            case "/phone/cmd/jobscheduler": {
+                String pkg = q.getOrDefault("package", "");
+                if (!pkg.isEmpty() && !validPkg(pkg))
+                    return "usage: GET /phone/cmd/jobscheduler[?package=com.example]\\n";
+                return host.hostShell("dumpsys jobscheduler"
+                        + (pkg.isEmpty() ? " | head -n 80" : " | grep -i " + pkg + " | head -n 60"), true);
+            }
+            case "/phone/cmd/alarm":
+                return host.hostShell("dumpsys alarm | head -n 80", true);
+            case "/phone/cmd/shortcut":
+                return host.hostShell("cmd shortcut get-default-launcher; dumpsys shortcut | head -n 40", true);
+            case "/phone/cmd/role":
+                return host.hostShell("dumpsys role | head -n 80", true);
+            case "/phone/cmd/notification":
+                return host.hostShell("cmd notification list | head -n 80", true);
+            case "/phone/cmd/statusbar": {
+                String action = q.getOrDefault("action", "expand");
+                if (!action.equals("expand") && !action.equals("collapse"))
+                    return "usage: POST /phone/cmd/statusbar?action=expand|collapse\\n";
+                return host.hostShell("cmd statusbar "
+                        + (action.equals("expand") ? "expand-notifications" : "collapse"), true);
+            }
+            case "/phone/cmd/thermal":
+                return host.hostShell("dumpsys thermalservice | head -n 60", true);
+            case "/phone/cmd/power":
+                return host.hostShell("dumpsys power | head -n 60", true);
+            case "/phone/dumpsys": {
+                String svcName = q.getOrDefault("service", "");
+                String pkg = q.getOrDefault("package", "");
+                int lines = clampInt(q.getOrDefault("lines", "80"), 5, 300, 80);
+                String cmd;
+                switch (svcName) {
+                    case "battery": cmd = "dumpsys battery"; break;
+                    case "power": cmd = "dumpsys power"; break;
+                    case "wifi": cmd = "dumpsys wifi"; break;
+                    case "connectivity": cmd = "dumpsys connectivity"; break;
+                    case "activity-top": cmd = "dumpsys activity top"; break;
+                    case "usagestats": cmd = "dumpsys usagestats"; break;
+                    case "notification": cmd = "dumpsys notification"; break;
+                    case "meminfo":
+                        if (!validPkg(pkg)) return "usage: GET /phone/dumpsys?service=meminfo&package=com.example\\n";
+                        cmd = "dumpsys meminfo " + pkg; break;
+                    case "gfxinfo":
+                        if (!validPkg(pkg)) return "usage: GET /phone/dumpsys?service=gfxinfo&package=com.example\\n";
+                        cmd = "dumpsys gfxinfo " + pkg; break;
+                    default:
+                        return "usage: GET /phone/dumpsys?service=battery|power|wifi|connectivity|activity-top|usagestats|notification|meminfo|gfxinfo[&package=&lines=80]\\n";
+                }
+                return host.hostShell(cmd + " | head -n " + lines, true);
+            }
+            case "/phone/getprop": {
+                String filter = q.getOrDefault("filter", "");
+                if (!filter.isEmpty() && !filter.matches("[A-Za-z0-9_.-]{1,64}"))
+                    return "usage: GET /phone/getprop[?filter=ro.product]\\n";
+                return host.hostShell("getprop"
+                        + (filter.isEmpty() ? " | head -n 120" : " | grep -i " + filter), true);
+            }
+            case "/phone/input/tap": {
+                int x = clampInt(q.getOrDefault("x", "-1"), 0, 10000, -1);
+                int y = clampInt(q.getOrDefault("y", "-1"), 0, 10000, -1);
+                if (x < 0 || y < 0) return "usage: POST /phone/input/tap?x=540&y=1200\\n";
+                return host.hostShell("input tap " + x + " " + y + "; echo tap " + x + "," + y, true);
+            }
+            case "/phone/input/swipe": {
+                int x1 = clampInt(q.getOrDefault("x1", "-1"), 0, 10000, -1);
+                int y1 = clampInt(q.getOrDefault("y1", "-1"), 0, 10000, -1);
+                int x2 = clampInt(q.getOrDefault("x2", "-1"), 0, 10000, -1);
+                int y2 = clampInt(q.getOrDefault("y2", "-1"), 0, 10000, -1);
+                int ms = clampInt(q.getOrDefault("ms", "300"), 50, 5000, 300);
+                if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0)
+                    return "usage: POST /phone/input/swipe?x1=&y1=&x2=&y2=&ms=300\\n";
+                return host.hostShell("input swipe " + x1 + " " + y1 + " " + x2 + " " + y2
+                        + " " + ms + "; echo swipe done", true);
+            }
+            case "/phone/input/keyevent": {
+                String code = q.getOrDefault("code", body.trim());
+                if (!code.matches("[0-9]{1,4}|KEYCODE_[A-Z0-9_]{1,40}"))
+                    return "usage: POST /phone/input/keyevent?code=KEYCODE_HOME|3\\n";
+                return host.hostShell("input keyevent " + code + "; echo keyevent " + code, true);
+            }
+            case "/phone/input/text": {
+                String text = body.isEmpty() ? q.getOrDefault("text", "") : body;
+                if (text.isEmpty() || text.length() > 500)
+                    return "usage: POST /phone/input/text body=text to type (max 500 chars)\\n";
+                String enc = text.replace(" ", "%s");
+                return host.hostShell("input text " + shellQuote(enc) + "; echo text sent", true);
+            }
+            case "/phone/screen/capture": {
+                String p = q.getOrDefault("path",
+                        "/storage/emulated/0/Pictures/cyber-" + System.currentTimeMillis() + ".png");
+                File f = sdcardPath(p, false);
+                if (f == null || !p.toLowerCase().endsWith(".png"))
+                    return "usage: POST /phone/screen/capture[?path=/storage/emulated/0/Pictures/x.png]"
+                            + " (protected/banking screens may come out black)\\n";
+                if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                return host.hostShell("screencap -p " + shellQuote(f.getPath())
+                        + "; ls -l " + shellQuote(f.getPath()), true);
+            }
+            case "/phone/screen/record": {
+                int secs = clampInt(q.getOrDefault("seconds", "10"), 1, 30, 10);
+                String p = q.getOrDefault("path",
+                        "/storage/emulated/0/Movies/cyber-" + System.currentTimeMillis() + ".mp4");
+                File f = sdcardPath(p, false);
+                if (f == null || !p.toLowerCase().endsWith(".mp4"))
+                    return "usage: POST /phone/screen/record?seconds=1..30[&path=/storage/emulated/0/Movies/x.mp4]\\n";
+                if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                return host.hostShell("screenrecord --time-limit " + secs + " "
+                        + shellQuote(f.getPath()) + "; ls -l " + shellQuote(f.getPath()), true);
+            }
+            case "/phone/ui/dump": {
+                String p = "/storage/emulated/0/cyber-ui.xml";
+                return host.hostShell("uiautomator dump --compressed " + p
+                        + " >/dev/null 2>&1; head -c 20000 " + p + "; echo; echo [dump: " + p + "]", true);
+            }
+            case "/phone/files/stat": {
+                File f = sdcardPath(q.getOrDefault("path", ""), true);
+                if (f == null) return "usage: GET /phone/files/stat?path=/storage/emulated/0/x (sdcard only)\\n";
+                return host.hostShell("stat " + shellQuote(f.getPath())
+                        + " 2>/dev/null || ls -ld " + shellQuote(f.getPath()), true);
+            }
+            case "/phone/files/du": {
+                File f = sdcardPath(q.getOrDefault("path", ""), true);
+                if (f == null) return "usage: GET /phone/files/du?path=/storage/emulated/0/Download (sdcard only)\\n";
+                return host.hostShell("du -sh " + shellQuote(f.getPath())
+                        + " 2>/dev/null | head -n 5", true);
+            }
+            case "/phone/files/find": {
+                File f = sdcardPath(q.getOrDefault("path", "/storage/emulated/0"), true);
+                String name = q.getOrDefault("name", "");
+                int limit = clampInt(q.getOrDefault("limit", "50"), 1, 300, 50);
+                if (f == null || !name.matches("[A-Za-z0-9_. -]{1,64}"))
+                    return "usage: GET /phone/files/find?path=/storage/emulated/0&name=photo&limit=50 (sdcard only)\\n";
+                return host.hostShell("find " + shellQuote(f.getPath())
+                        + " -maxdepth 4 -iname " + shellQuote("*" + name + "*")
+                        + " 2>/dev/null | head -n " + limit, true);
+            }
+            case "/phone/content/query": {
+                String kind = q.getOrDefault("kind", "images");
+                int limit = clampInt(q.getOrDefault("limit", "30"), 1, 200, 30);
+                String uri;
+                switch (kind) {
+                    case "images": uri = "content://media/external/images/media"; break;
+                    case "video": uri = "content://media/external/video/media"; break;
+                    case "audio": uri = "content://media/external/audio/media"; break;
+                    case "downloads": uri = "content://downloads/all_downloads"; break;
+                    default: return "usage: GET /phone/content/query?kind=images|video|audio|downloads&limit=30\\n";
+                }
+                return host.hostShell("content query --uri " + uri
+                        + " --projection _id:_display_name:_size 2>&1 | head -n " + limit, true);
+            }
+            // ---- v3.23 awesome-shizuku basis additions ----
+            // Reference: https://github.com/timschneeb/awesome-shizuku
+            // (capability map only; no code copied, no APK downloads).
+            case "/phone/display/overscan": {
+                if ("1".equals(q.get("reset")))
+                    return host.hostShell("wm overscan reset; wm overscan", true);
+                int l = clampInt(q.get("left"), 0, 500, -1);
+                int t = clampInt(q.get("top"), 0, 500, -1);
+                int r = clampInt(q.get("right"), 0, 500, -1);
+                int b = clampInt(q.get("bottom"), 0, 500, -1);
+                if (l < 0 || t < 0 || r < 0 || b < 0)
+                    return "usage: POST /phone/display/overscan?left=0&top=0&right=0&bottom=0"
+                            + " or ?reset=1 (OEM may ignore; real result returned)\n";
+                return host.hostShell("wm overscan " + l + "," + t + ","
+                        + r + "," + b + "; wm overscan", true);
+            }
+            case "/phone/display/refresh": {
+                String v = q.getOrDefault("hz", "");
+                if (!v.matches("[0-9]{2,3}(\\.[0-9])?"))
+                    return "usage: POST /phone/display/refresh?hz=60|90|120"
+                            + " (peak/min refresh settings; OEM may ignore)\n";
+                return host.hostShell("settings put system peak_refresh_rate " + v
+                        + "; settings put system min_refresh_rate " + v
+                        + "; settings get system peak_refresh_rate", true);
+            }
+            case "/phone/power/battery-saver": {
+                String st = q.getOrDefault("state", "");
+                if (!st.equals("on") && !st.equals("off"))
+                    return "usage: POST /phone/power/battery-saver?state=on|off\n";
+                int v = st.equals("on") ? 1 : 0;
+                return host.hostShell("settings put global low_power " + v
+                        + "; cmd power set-adaptive-power-saver-enabled "
+                        + (v == 1) + "; settings get global low_power", true);
+            }
+            case "/phone/power/doze-whitelist": {
+                String action = q.getOrDefault("action", "list");
+                String pkg = q.getOrDefault("package", "");
+                if (action.equals("list"))
+                    return host.hostShell(
+                            "dumpsys deviceidle whitelist | head -n 80", true);
+                if ((!action.equals("add") && !action.equals("remove"))
+                        || !validPkg(pkg))
+                    return "usage: GET /phone/power/doze-whitelist?action=list"
+                            + " POST ?action=add|remove&package=com.x\n";
+                return host.hostShell("dumpsys deviceidle whitelist "
+                        + (action.equals("add") ? "+" : "-") + pkg
+                        + "; dumpsys deviceidle whitelist | grep -F " + pkg, true);
+            }
+            case "/phone/power/doze": {
+                String st = q.getOrDefault("state", "status");
+                switch (st) {
+                    case "status":
+                        return host.hostShell("dumpsys deviceidle | head -n 40", true);
+                    case "unforce":
+                        return host.hostShell("dumpsys deviceidle unforce", true);
+                    case "force-idle":
+                        if (!"1".equals(q.get("confirm")))
+                            return "refused: add confirm=1 to force doze idle\n";
+                        return host.hostShell("dumpsys deviceidle force-idle", true);
+                    default:
+                        return "usage: GET /phone/power/doze?state=status"
+                                + " POST ?state=unforce|force-idle&confirm=1\n";
+                }
+            }
+            case "/phone/qs/tiles":
+                return host.hostShell("settings get secure sysui_qs_tiles"
+                        + "; cmd statusbar get-tile 2>&1 | head -n 5", true);
+            case "/phone/qs/click": {
+                String tile = q.getOrDefault("tile", "");
+                if (!tile.matches("[A-Za-z0-9_./:()-]{1,120}"))
+                    return "usage: POST /phone/qs/click?tile=wifi"
+                            + " (tile spec from /phone/qs/tiles; OEM may reject)\n";
+                return host.hostShell("cmd statusbar click-tile "
+                        + shellQuote(tile) + "; echo qs click " + shellQuote(tile), true);
+            }
+            case "/phone/input/ime": {
+                String id = q.getOrDefault("id", "");
+                if (id.isEmpty())
+                    return host.hostShell("ime list -s 2>/dev/null | head -n 40"
+                            + "; settings get secure default_input_method", true);
+                if (!id.matches("[A-Za-z0-9_./]{1,160}"))
+                    return "usage: GET /phone/input/ime"
+                            + " POST /phone/input/ime?id=com.pkg/.ImeService\n";
+                return host.hostShell("ime enable " + shellQuote(id)
+                        + "; ime set " + shellQuote(id)
+                        + "; settings get secure default_input_method", true);
+            }
+            case "/phone/dpm/status":
+                return host.hostShell("dumpsys device_policy 2>/dev/null"
+                        + " | head -n 60", true);
+            case "/phone/network/diag":
+                return host.hostShell("ip -brief addr 2>/dev/null; ip route 2>/dev/null"
+                        + " | head -n 10; cmd wifi status 2>&1 | head -n 20", true);
+            case "/phone/tasks/top":
+                return host.hostShell("ps -A -o PID,USER,%CPU,%MEM,NAME 2>/dev/null"
+                        + " | head -n 41 || ps | head -n 41", true);
             case "/phone/batch": {
                 // Parallel READ-ONLY batch: body lines are GET paths.
                 // Writes/destructive actions are refused here (run singly,
@@ -864,6 +1319,25 @@ public class PhoneBridge {
                         + "POST /phone/torch?state=on|off /phone/vibrate?ms= /phone/wallpaper?path=  GET /phone/sensors/read?seconds= /phone/telephony /phone/processes /phone/logcat?lines=\n"
                         + "POST /phone/files/mkdir|move|delete?confirm=1 (sdcard only)  GET /phone/media?kind=images|video|audio /phone/sms/list /phone/calls /phone/calendar\n"
                         + "FAST UI: GET /phone/ui/text /phone/ui/wait?text=&seconds=  POST /phone/ui/click?text= /phone/ui/clickxy?x=&y= /phone/ui/swipe?x1=&y1=&x2=&y2= (verified after)\n"
+                        + "v3.23 Shizuku endpoints: GET /phone/pm/list?type=third|system|all&filter= /phone/pm/path?package= POST /phone/pm/grant|revoke?confirm=1|enable|disable?confirm=1|clear?confirm=1|compile?package=&mode=\n"
+                        + "GET /phone/appops/get?package=&op= POST /phone/appops/set?package=&op=&mode=&confirm=1 /phone/appops/reset?package=&confirm=1\n"
+                        + "GET /phone/settings/list?ns=&filter= POST /phone/settings/delete?ns=&key=&confirm=1 /phone/settings/preset?name=dark|light|dnd-on|dnd-off|airplane-on|off|wifi-on|off|data-on|off\n"
+                        + "POST /phone/am/start|stopservice?component=pkg/.Class /phone/am/broadcast?action=&component= /phone/am/kill?package= /phone/am/kill-all?confirm=1\n"
+                        + "GET /phone/cmd/activity-top|jobscheduler|alarm|shortcut|role|notification|thermal|power POST /phone/cmd/statusbar?action=expand|collapse\n"
+                        + "GET /phone/dumpsys?service=battery|power|wifi|connectivity|activity-top|usagestats|notification|meminfo|gfxinfo&package=&lines= /phone/getprop?filter= /phone/logcat?lines=&tag=&priority=\n"
+                        + "POST /phone/input/tap?x=&y= /phone/input/swipe?x1=&y1=&x2=&y2=&ms= /phone/input/keyevent?code=KEYCODE_HOME /phone/input/text body=text\n"
+                        + "POST /phone/screen/capture[?path=*.png] /phone/screen/record?seconds=&path=*.mp4 GET /phone/ui/dump\n"
+                        + "GET /phone/files/stat|du?path= /phone/files/find?path=&name=&limit= /phone/content/query?kind=images|video|audio|downloads&limit= (sdcard only)\n"
+                        + "v3.23 awesome-shizuku basis (https://github.com/timschneeb/awesome-shizuku): "
+                        + "POST /phone/display/overscan?left=&top=&right=&bottom=|reset=1 /phone/display/refresh?hz= "
+                        + "/phone/power/battery-saver?state=on|off /phone/power/doze-whitelist?action=list|add|remove&package= "
+                        + "/phone/power/doze?state=status|unforce|force-idle&confirm=1 GET /phone/qs/tiles POST /phone/qs/click?tile= "
+                        + "GET|POST /phone/input/ime[?id=] GET /phone/dpm/status /phone/network/diag /phone/tasks/top\n"
+                        + "v3.23 awesome-shizuku basis (https://github.com/timschneeb/awesome-shizuku): "
+                        + "POST /phone/display/overscan?left=&top=&right=&bottom=|reset=1 /phone/display/refresh?hz= "
+                        + "/phone/power/battery-saver?state=on|off /phone/power/doze-whitelist?action=list|add|remove&package= "
+                        + "/phone/power/doze?state=status|unforce|force-idle&confirm=1 GET /phone/qs/tiles POST /phone/qs/click?tile= "
+                        + "GET|POST /phone/input/ime[?id=] GET /phone/dpm/status /phone/network/diag /phone/tasks/top\n"
                         + "POST /phone/batch body=read-only GET paths, one per line (parallel, writes refused)\n"
                         + "POST /phone/alarm?hour=&minute= /phone/timer?seconds= /phone/open-url?url= /phone/share body=text\n"
                         + "Auth: header X-Phone-Token (token in /root/work/PHONE.md)\n";
@@ -882,7 +1356,14 @@ public class PhoneBridge {
                     "/phone/battery", "/phone/storage", "/phone/network",
                     "/phone/wifi", "/phone/bluetooth", "/phone/settings",
                     "/phone/apps", "/phone/location", "/phone/sensors",
-                    "/phone/telephony", "/phone/processes", "/phone/ui/text"));
+                    "/phone/telephony", "/phone/processes", "/phone/ui/text",
+                    "/phone/pm/list", "/phone/pm/path", "/phone/appops/get",
+                    "/phone/settings/list", "/phone/dumpsys", "/phone/getprop",
+                    "/phone/cmd/activity-top", "/phone/cmd/thermal",
+                    "/phone/cmd/power", "/phone/files/stat",
+                    "/phone/qs/tiles", "/phone/input/ime",
+                    "/phone/dpm/status", "/phone/network/diag",
+                    "/phone/tasks/top", "/phone/power/doze"));
 
     private String batchOne(String p) throws Exception {
         String path = p;
@@ -1391,14 +1872,45 @@ public class PhoneBridge {
         } catch (Exception e) { return dflt; }
     }
     private File sdcardFile(String p) {
+        return sdcardPath(p, false);
+    }
+    // Canonical path under /storage/emulated/0 only (symlinks resolved,
+    // so ../ and linked dirs cannot escape). Root itself only when
+    // allowRoot (list/stat/du/find); never for write/delete/move.
+    private File sdcardPath(String p, boolean allowRoot) {
         try {
             if (p == null || p.isEmpty()) return null;
+            if (p.equals("/sdcard")) p = "/storage/emulated/0";
+            else if (p.startsWith("/sdcard/"))
+                p = "/storage/emulated/0" + p.substring("/sdcard".length());
             File base = new File("/storage/emulated/0").getCanonicalFile();
             File f = new File(p).getCanonicalFile();
             String bp = base.getPath(), fp = f.getPath();
-            if (fp.equals(bp)) return null; // never the sdcard root itself
+            if (fp.equals(bp)) return allowRoot ? f : null;
             return fp.startsWith(bp + "/") ? f : null;
         } catch (Exception e) { return null; }
+    }
+    private static boolean validPerm(String p) {
+        return p != null && p.matches("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+");
+    }
+    private static boolean validOp(String op) {
+        return op != null && op.matches("[A-Z][A-Z0-9_]{1,60}");
+    }
+    private static boolean validComponent(String c) {
+        // pkg/Class or pkg/.Class
+        return c != null && c.matches(
+                "[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+/"
+                + "(\\.?[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)*)");
+    }
+    private static boolean validAction(String a) {
+        return a != null && a.matches("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+");
+    }
+    private static String shellQuote(String s) {
+        return "'" + s.replace("'", "'\\''") + "'";
+    }
+    private String ownPkgRefusal(String pkg, String what) {
+        return pkg.equals(context.getPackageName())
+                ? "refused: will not " + what + " Cyber Yousf itself\n" : null;
     }
     private boolean deleteTree(File f) {
         if (f.isDirectory()) {
@@ -1410,7 +1922,7 @@ public class PhoneBridge {
 
     public String capabilities() {
         StringBuilder sb = new StringBuilder();
-        sb.append("Cyber Yousf Android authority (v3.22)\n");
+        sb.append("Cyber Yousf Android authority (v3.23)\n");
         sb.append("shizuku: ").append(host.shizukuStatus()).append('\n');
         sb.append(deviceOwnerStatus());
         sb.append("accessibility: ").append(PhoneAccessibilityService.instance != null

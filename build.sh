@@ -9,7 +9,7 @@ BT="$SDK/build-tools/35.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 OUT=out
 mkdir -p "$OUT" app/assets/host app/res/mipmap-xxxhdpi
-# v3.22: Claude/FCC bundle must NOT be inside the APK (downloaded
+# v3.23: Claude/FCC bundle must NOT be inside the APK (downloaded
 # resumably on first Claude enable); fail the build if it returns.
 if [ -f app/assets/claude-fcc.tar.gz ]; then
   echo "ERROR: app/assets/claude-fcc.tar.gz present; bundle must stay out of the APK" >&2
@@ -78,7 +78,7 @@ if [ ! -f "$KS" ]; then
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=OpenCode Linux,C=US"
 fi
-APK="$OUT/cyber-yousf-3.22.apk"
+APK="$OUT/cyber-yousf-3.23.apk"
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --out "$APK" "$OUT/aligned.apk"
 
@@ -91,7 +91,7 @@ ls -lh "$APK"
 sha256sum "$APK"
 python3 - <<'PY'
 import zipfile
-z = zipfile.ZipFile("out/cyber-yousf-3.22.apk")
+z = zipfile.ZipFile("out/cyber-yousf-3.23.apk")
 for i in z.infolist():
     print(i.filename, i.file_size, "stored" if i.compress_type == 0 else "deflated")
 PY
