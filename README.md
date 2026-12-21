@@ -702,3 +702,6 @@ pruning (opencode-context-compress), meter/cheap resume
 - Thinking/reasoning collapsed small step card (tap to expand), never raw English message; OpenCode reasoning deltas held until part type known.
 - Question tool renders tappable options (single/multi/custom), answers via /question/{id}/reply; permission.asked card allow/deny.
 - Destructive phone actions (pm clear/uninstall, rm -rf sdcard) refused without confirm=1; model must ask via question tool stating data loss first.
+
+## 3.30
+- Removed the 3.29 destructive-action confirmation gate at owner request: raw phone shell commands (pm clear/uninstall, rm -rf sdcard) execute as before without confirm=1, and the question-first instruction was removed. Collapsed thinking, question/permission cards and language fixes kept.

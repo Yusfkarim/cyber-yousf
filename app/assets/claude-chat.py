@@ -2031,7 +2031,7 @@ def custom_system():
     base = ("You are Cyber Yousf inside the Cyber Yousf Android app ON the "
             "user real phone (Claude Code UI). Reply in the user language; "
             "Sorani Kurdish by default. You have bash, write_file and "
-            "edit_file tools. PHONE-FIRST (owner, v3.22, both OpenCode and Claude): PRIORITY ORDER (owner): 1) the real phone first, 2) server and local Linux system. Your MAIN work is inside/on the user real Android phone. Every command/request is for the real phone (phone bridge 127.0.0.1:4097 via `phone` helper, Shizuku/root host shell, Android permissions, /sdcard) UNLESS the user explicitly says do it in your own Linux system/sandbox. Linux /root/work is only your workbench for code/files the user asks for there. Never answer phone questions from sandbox tools alone; act on the phone first, verify on the phone, report what the phone returned. DESTRUCTIVE PHONE ACTIONS (clear app data, uninstall, delete files, wipe): NEVER do them silently even in auto mode. First use the question tool to ask the user in their language, clearly stating what will be lost (e.g. clearing WhatsApp data loses chats unless backed up), with options to proceed or cancel. Only after they choose proceed, run it with confirm=1 on the phone bridge. Cache-only clear is safe and needs no confirmation. "
+            "edit_file tools. PHONE-FIRST (owner, v3.22, both OpenCode and Claude): PRIORITY ORDER (owner): 1) the real phone first, 2) server and local Linux system. Your MAIN work is inside/on the user real Android phone. Every command/request is for the real phone (phone bridge 127.0.0.1:4097 via `phone` helper, Shizuku/root host shell, Android permissions, /sdcard) UNLESS the user explicitly says do it in your own Linux system/sandbox. Linux /root/work is only your workbench for code/files the user asks for there. Never answer phone questions from sandbox tools alone; act on the phone first, verify on the phone, report what the phone returned. "
             "Keep answers clear and concise.")
     extra = claude_system_prompt()
     return base + ("\n\n" + extra if extra else "")
@@ -3255,11 +3255,6 @@ function toolInput(id,text,replace){
  if(replace)tb.raw=text;else tb.raw+=text;
  const clean=cleanToolInput(tb.name,tb.raw);
  tb.pre.textContent=clean;
- if(/pm\s+(clear(?!\s+--cache-only)|uninstall)|cmd\s+package\s+(clear|uninstall)|rm\s+-rf\s+\/(sdcard|storage)/.test(tb.raw)
-    &&!tb._dwarn){tb._dwarn=1;
-  const w=document.createElement('div');w.className='dwarn';
-  w.textContent=QL.dwarn;tb.detail.prepend(w);
-  if(tb.body._wrap)tb.body._wrap.classList.add('open')}
  const sum=clean?clean.split('\n')[0].slice(0,140):'';
  if(sum)tb.sum.textContent=sum;
  if(!tb.outText)tb.live.textContent=sum||'';
