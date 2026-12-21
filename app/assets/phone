@@ -1,0 +1,27 @@
+#!/bin/sh
+# phone - Cyber Yusf phone bridge helper. Token read internally, never printed.
+# Usage: phone info|battery|wifi|wifi-scan|network|ip|storage|location|bluetooth|health
+#        phone apps [filter] | phone shell "cmd" | phone get /phone/... | phone post /phone/... ["data"]
+BASE="http://127.0.0.1:4097"
+TOKEN=$(grep -m1 -o "X-Phone-Token: [A-Za-z0-9_-]*" /root/work/PHONE.md 2>/dev/null | cut -d" " -f2)
+if [ -z "$TOKEN" ]; then echo "phone: token not found in /root/work/PHONE.md" >&2; exit 1; fi
+# Never route loopback bridge through proxy
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+export no_proxy="127.0.0.1,localhost" NO_PROXY="127.0.0.1,localhost"
+cmd="$1"; shift 2>/dev/null
+case "$cmd" in
+  info|battery|network|ip|storage|location|health|wifi|bluetooth|settings|notifications|clipboard)
+    curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/$cmd"; echo ;;
+  wifi-scan) curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/wifi/scan"; echo ;;
+  bluetooth-scan) curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/bluetooth/scan"; echo ;;
+  apps)
+    if [ -n "$1" ]; then curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/apps?filter=$1"; else curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/apps"; fi; echo ;;
+  shell) curl -s -H "X-Phone-Token: $TOKEN" -X POST --data-binary "$*" "$BASE/phone/shell"; echo ;;
+  get) curl -s -H "X-Phone-Token: $TOKEN" "$BASE$1"; echo ;;
+  post)
+    path="$1"; shift
+    if [ -n "$1" ]; then curl -s -H "X-Phone-Token: $TOKEN" -X POST --data-binary "$*" "$BASE$path"; else curl -s -H "X-Phone-Token: $TOKEN" -X POST "$BASE$path"; fi; echo ;;
+  ""|help|-h|--help)
+    echo "Usage: phone info|battery|wifi|wifi-scan|network|ip|storage|location|bluetooth|apps [filter]|shell \"cmd\"|get /phone/...|post /phone/... [data]" ;;
+  *) echo "phone: unknown command: $cmd (try: phone help)" >&2; exit 1 ;;
+esac

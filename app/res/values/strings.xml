@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">Lets OpenCode Linux read screen text and tap buttons for you via the local phone bridge. Only enable if you want the agent to control apps.</string>
+    <string name="accessibility_label">Cyber Yousf</string>
+    <string name="admin_label">Cyber Yousf</string>
+    <string name="admin_desc">Optional device admin for OpenCode Linux (lock screen, password policy).</string>
+</resources>

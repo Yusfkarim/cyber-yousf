@@ -1,0 +1,78 @@
+#!/bin/sh
+# Cyber Yusf ip wrapper v1.6: real iproute2 unchanged, plus labelled virtual
+# cyber0 on plain addr/link listings, including global-option forms such as
+# `ip -4 addr`, `ip -br addr`, `ip addr show`. Machine output (-j/-json/-o/
+# -oneline) and mutating/specific-device commands delegate untouched.
+REAL=/sbin/ip
+[ -x "$REAL" ] || REAL=/usr/sbin/ip
+[ -x "$REAL" ] || REAL=/bin/ip
+
+cfg_val() {
+  for f in /root/work/.cyber-netid /etc/cyber-netid; do
+    [ -f "$f" ] || continue
+    v=$(grep "^$1=" "$f" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+    [ -n "$v" ] && { echo "$v"; return; }
+  done
+  echo "$2"
+}
+cyber0() {
+  vip=$(cfg_val CYBER_VIRTUAL_IP 10.13.37.2)
+  vmac=$(cfg_val CYBER_VIRTUAL_MAC 02:13:37:00:00:02)
+  if [ "${1:-}" = "brief" ]; then
+    if [ "${2:-}" = "link" ]; then
+      echo "cyber0           UP             $vmac <BROADCAST,MULTICAST,UP,LOWER_UP> (VIRTUAL)"
+    else
+      echo "cyber0           UP             $vip/24 (VIRTUAL - Cyber Yusf)"
+    fi
+    return
+  fi
+  echo "99: cyber0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP (VIRTUAL - Cyber Yusf app identity, change: netid)"
+  echo "    link/ether $vmac brd ff:ff:ff:ff:ff:ff"
+  if [ "${1:-}" != "link" ] && [ "${2:-}" != "6" ]; then
+    echo "    inet $vip/24 scope global cyber0"
+    echo "       valid_lft forever preferred_lft forever"
+  fi
+}
+
+obj=""; brief=0; machine=0; fam=""; specific=""; mutate=0; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -f|-family|-N|-netns|-rc|-i|-l) prev=""; continue ;;
+  esac
+  case "$a" in
+    -4) fam=4 ;;
+    -6) fam=6 ;;
+    -br|-brief) brief=1 ;;
+    -j|-json|-o|-oneline|-pretty) machine=1 ;;
+    -f|-family|-N|-netns|-rc|-i|-l) prev="$a" ;;
+    -*) ;;
+    *)
+      if [ -z "$obj" ]; then obj="$a";
+      else
+        case "$a" in
+          set|add|del|delete|flush|replace|change) mutate=1 ;;
+          show|list|lst|help) ;;
+          dev|name) ;;
+          *) specific="$a" ;;
+        esac
+      fi
+      ;;
+  esac
+done
+
+case "$obj" in
+  a|addr|address|link|l)
+    kind=addr; case "$obj" in link|l) kind=link ;; esac
+    if [ "$specific" = "cyber0" ]; then
+      if [ "$brief" = 1 ]; then cyber0 brief "$kind"; else cyber0 "$kind" "$fam"; fi
+      exit 0
+    fi
+    if [ "$machine" = 1 ] || [ "$mutate" = 1 ] || [ -n "$specific" ]; then
+      exec "$REAL" "$@"
+    fi
+    "$REAL" "$@"; rc=$?
+    if [ "$brief" = 1 ]; then cyber0 brief "$kind"; else cyber0 "$kind" "$fam"; fi
+    exit $rc
+    ;;
+  *) exec "$REAL" "$@" ;;
+esac

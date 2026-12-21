@@ -1,0 +1,519 @@
+# Cyber Yousf (OpenCode Linux, Android)
+
+## Permanent rules (owner, standing - every version, every change)
+- Icon: the Anonymous-mask / green-circuit icon chosen 2026-12-16 is
+  PERMANENT. Keep it in every version; never remove or replace it.
+- Signer: same signing key every version (e79da5f8...), installs over
+  the previous version keeping app data.
+- Slim APK: the Claude/FCC bundle is NOT inside the APK (downloaded
+  in-app, resumable + SHA256). build.sh fails if it returns.
+- GitHub + source zip (owner rule 2026-12-21): EVERY Cyber Yousf
+  change is pushed directly to the private GitHub repo
+  (Yusfkarim/cyber-yousf) too, and the source-code zip is delivered
+  together with the APK.
+- No secrets in repo/zip: never include keystore/signing files
+  (.jks/.keystore/key.properties), API keys, tokens, .env values,
+  bundle binaries, APKs or build outputs in the GitHub repo or the
+  source zip. Verify the file listing before upload/push.
+- Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
+  clear font; OpenCode itself stays in original English.
+
+Native Android app: Alpine Linux arm64 inside the app via proot fake-root (`proot -0`),
+opening directly into real OpenCode (`opencode serve` on 127.0.0.1:4096, shown in WebView).
+
+- Bundled in APK assets: Alpine 3.22 minirootfs + Node.js + bash/git/curl/python3/nano
+  + OpenCode (opencode-linux-arm64-musl from npm) as `rootfs.tar.gz`,
+  plus Termux proot/loader/libtalloc/libandroid-shmem host binaries.
+- First launch extracts rootfs to filesDir (no download), then starts OpenCode.
+- Workspace: filesDir/workspace bind-mounted at /root/work (persistent).
+- Config: /root/.config/opencode/opencode.json, provider `ayai`
+  baseURL https://ayai-vpx-complete.vercel.app/v1, apiKey placeholder YOUR_API_KEY,
+  default model ayai/aff-claude-sonnet-4-6-anthropic.
+- Terminal button: proot login shell for full Linux commands (line-based, no PTY).
+- targetSdk 28 on purpose: Android 10+ W^X blocks exec from app data for targetSdk>=29;
+  guest binaries live in filesDir, so target 28 keeps exec allowed. proot also shipped
+  as lib/arm64-v8a/libproot.so. Internet permission only. arm64 only.
+- Fake root is not device root: uid 0 inside proot only, no kernel/device access.
+
+Build on Fly server: `bash build.sh` (aapt2+javac+d8, debug-signed APK in out/).
+
+## Whole-phone host support (v1.1)
+Actions run on the real Android host, separated from proot Linux:
+- Access tab: runtime permissions batch, Shizuku check/request/test, settings intents
+  (all-files, overlay, install unknown apps, write settings, battery, notifications,
+  usage, accessibility, device admin, app/wifi/bluetooth/location).
+- Shizuku (dev.rikka.shizuku api+provider 13.1.5): UserService shell = host shell
+  uid 2000 (root only if Shizuku itself runs as root). Terminal prefix `shizuku:`.
+- Phone bridge HTTP server in app process on 127.0.0.1:4097, token auth
+  (X-Phone-Token, token in workspace PHONE.md). Endpoints: /phone/health /phone/info
+  /phone/shell /phone/apps /phone/apps/launch /phone/settings /phone/settings/open
+  /phone/files[/read|/write] /phone/accessibility /phone/intent /phone/wifi
+  /phone/wifi/scan /phone/bluetooth[/scan|/power|/bond] /phone/network /phone/battery
+  /phone/storage /phone/notifications /phone/clipboard /phone/location.
+  Example "check WiFi": curl -H "X-Phone-Token: T" http://127.0.0.1:4097/phone/wifi/scan
+- /storage/emulated/0 bind-mounted at /sdcard inside proot. QUERY_ALL_PACKAGES declared.
+- Accessibility service (screen text/click/global actions) + optional device admin
+  receiver; both must be enabled manually by user in Settings.
+- Foreground service + wake lock keep OpenCode/bridge alive.
+Limits: sideload-only realistic (Play would reject targetSdk28 + broad permissions +
+all-files/SMS/call-log/accessibility use). No device root from proot/Shizuku-shell.
+WiFi scan needs Location permission + Location services on, scan throttling applies.
+Bluetooth toggle needs Shizuku; connect is per-profile. Clipboard read foreground-only.
+
+## Kali-like tools (core preinstalled in rootfs)
+nmap+nmap-scripts, tcpdump, bind-tools (dig/nslookup/host), net-tools, iproute2 (ip/ss),
+netcat-openbsd, socat, whois, traceroute, mtr, iperf3, hydra, curl, wget, git, python3,
+openssh client, openssl, zip/unzip, tmux, htop, file, jq, nano, bash, Node.js, OpenCode.
+Root shell by default (fake root). apk works: `apk update && apk add <pkg>`.
+Heavy optional (john 32MB, nikto, aircrack-ng, masscan, ripgrep, sqlmap via git):
+run `install-more-tools` in terminal. sqlmap is not an Alpine package.
+Limits: proot fake-root has no CAP_NET_RAW, so nmap SYN/OS scan and tcpdump capture
+usually fail permission-denied inside Linux; connect scans (-sT), UDP/DNS/HTTP tools work.
+For privileged host network actions use Shizuku shell via phone bridge.
+
+## IP / MAC / authority additions
+- Endpoints: /phone/ip, POST /phone/ip/static?ip=&gateway=&dns=&prefix=,
+  /phone/mac, POST /phone/mac/random, POST /phone/mac/custom?address=,
+  /phone/root, /phone/sensors, /phone/nfc, /phone/usb, /phone/notifications/list,
+  POST /phone/sms/send, POST /phone/call, /phone/contacts, POST /phone/camera,
+  POST /phone/vpn?state=prepare|start|stop. Access tab has static-IP/MAC inputs,
+  grouped permission buttons, notification-listener/VPN/root-check buttons.
+- Notification listener service + VPN stub service declared; user grants both manually.
+- Root: detect su/Magisk paths, try `su -c id` with timeout only if present.
+- HONEST LIMITS: static IP and MAC change cannot be forced by app/Shizuku-shell
+  (uid 2000) on stock Android; attempts run and report real output, then Settings
+  fallback opens. Per-network randomized MAC + static IP live in WiFi network settings.
+  Real change needs real root. VPN stub has no routes (no traffic capture/routing).
+
+## v1.3 (versionCode 4)
+- Auto-accept permissions ON by default: opencode.json "permission": "allow"
+  (baked config + template + migration of existing config on app start;
+  one-time WebView localStorage flip if toggle was explicitly OFF).
+  OpenCode web UI seeds General > Auto-accept permissions ON when
+  config.permission == "allow".
+- Kali-like tools preinstalled in rootfs: nmap masscan hydra john nikto
+  sqlmap gobuster ffuf dirsearch enum4linux enum4linux-ng smbclient
+  aircrack-ng tshark (CLI Wireshark) tcpdump nc socat responder impacket
+  (impacket-* wrappers) scapy dnsrecon recon-ng whatweb wafw00f testssl.sh
+  sslscan arp-scan fping ngrep tcpflow tcpreplay snmpwalk ldapsearch kinit
+  proxychains4 hashid + small SecLists wordlists in /usr/share/wordlists/.
+- install-more-tools [list|all|<tool>]: hashcat reaver ettercap bettercap
+  dirb metasploit seclists searchsploit go-tools pip-tools gem-tools
+  misc-build zap (builds/downloads on device; metasploit huge, may fail
+  on musl/arm64; hashcat no GPU/OpenCL in proot).
+- Limits: proot/Android - no monitor mode, no raw sockets/netlink without
+  real root, GUI Wireshark not included (tshark only).
+- Tested on Fly server via qemu-aarch64 chroot into rootfs: 57 tool checks,
+  all PASS except nft (netlink not supported in qemu/proot environment).
+  See test-tools-1.3.log. APK 301,012,146 bytes.
+  GoFile: https://gofile.io/d/n4gILmVl
+
+## v1.4 (versionCode 5) - in-app IP / MAC change (netid)
+Change IP/MAC INSIDE the app (Cyber Yusf Linux identity, interface cyber0):
+- Terminal: `netid show`, `netid set-ip 10.13.37.50`,
+  `netid set-mac 02:11:22:33:44:55`, `netid random-mac`, `netid random-ip`,
+  `netid reset`, `netid public-ip`, `netid proxy socks5://host:port`,
+  `netid proxy http://host:port`, `netid proxy off` (auth: user:pass@host).
+  Invalid IP/MAC/proxy are rejected with an error; random MAC is
+  locally-administered unicast.
+- Access tab: Virtual IP + Virtual MAC fields, Apply virtual IP/MAC,
+  Random virtual MAC/IP, Reset, Proxy field + Apply proxy / Proxy OFF,
+  Show identity + public IP. HOST phone attempt buttons kept below, labelled.
+- Persisted in /root/work/.cyber-netid (workspace, survives restart/upgrade)
+  mirrored to /etc/cyber-netid. Env CYBER_VIRTUAL_IP / CYBER_VIRTUAL_MAC
+  (+ http_proxy/https_proxy/all_proxy when proxy set) is exported to new
+  Terminal/OpenCode sessions (proot env + /etc/profile.d/cyber-netid.sh);
+  restart OpenCode after changing proxy so its own traffic uses it.
+  `ip addr` shows real interfaces plus a clearly labelled VIRTUAL cyber0;
+  `ip addr show cyber0` shows only it; flagged/machine output (-j/-brief/-o)
+  and all other ip commands delegate to real /sbin/ip unchanged.
+- Real public-IP change = proxy: `netid proxy ...` writes proxychains4
+  config (/etc/proxychains/proxychains.conf etc., original kept as
+  .orig-cyber) + proxy env; verify with `netid public-ip` or
+  `proxychains4 curl https://api.ipify.org`.
+- Bridge: GET /phone/netid, POST /phone/netid/ip?address=,
+  /phone/netid/mac?address=|random, /phone/netid/proxy?url=|off,
+  /phone/netid/reset.
+- App installs/refreshes netid + ip wrapper into the existing rootfs on
+  every start (rootfs is not re-extracted on upgrade), and they are also
+  baked into rootfs.tar.gz / build_rootfs.py (source: app/assets/netid,
+  cyber-ip, cyber-netid.sh).
+- HONEST LIMITS: virtual IP/MAC is the app Linux identity only - it does
+  NOT change the phone hardware MAC or the SIM/carrier public IP (mobile
+  data IP is carrier-assigned; only proxy/VPN changes egress IP). Host
+  wlan0 MAC / static IP attempts still run via Shizuku and report real
+  output, but stock Android blocks them without real root; Settings
+  fallback opens. On SIM (no WiFi) there is no wlan0 MAC to change.
+- Tested on Fly server via qemu-aarch64 chroot into rootfs:
+  test-netid-1.4.log, 37 PASS / 0 FAIL (show/set/random/invalid rejection/
+  proxy on-off/proxychains/profile env/ip addr+cyber0/delegation/curl/
+  nmap/public-ip/reset). APK: 302,462,316 bytes,
+  md5 555d37d555246b41169a83c9cfbfee43,
+  sha256 25029982f937105bb733e2d43b54db3728fd9f466d7e805688b419e3892a5c39,
+  signer SHA-256 e79da5f8c407f1bfa0909de14ecefc5ce80e88f0edb92bf47f73f3a896a68249
+  (same as 1.3, installs over it).
+  GoFile: https://gofile.io/d/7i7d2YJ6
+
+## v1.5 (versionCode 6) - permanent icon + free-proxy fetcher
+- PERMANENT ICON (owner-chosen 2026-12-16): Anonymous mask / green circuits.
+  Source: app/icon-source.png (512x512); densities in app/res/mipmap-*/
+  ic_launcher.png (48/72/96/144/192), manifest icon + roundIcon.
+  build_icon.py ONLY resizes app/icon-source.png - it never draws a new icon.
+  OWNER RULE: keep this icon in EVERY version, never remove/replace it.
+- Free proxy fetcher: Terminal `netid proxy-fetch` (socks5 default) or
+  `netid proxy-fetch http`; `netid proxy-list [socks5|http]` lists candidates.
+  Access tab: "Fetch free proxy" button (shows progress + chosen proxy +
+  new public IP; Proxy OFF unchanged). Sources (tested 2026-12-16):
+  monosans/proxy-list, ProxyScrape API, TheSpeedX/SOCKS-List, proxifly
+  free-proxy-list (socks5). Candidates deduped/shuffled, up to 80 tested in
+  parallel (curl through proxy to api.ipify.org, 6s each), fastest working
+  one applied via proxychains4 + proxy env; if none work, previous proxy is
+  left unchanged. Restart OpenCode after fetching. Timeout-bounded (~90s).
+- WARNING: free proxies are UNTRUSTED - the proxy owner can see unencrypted
+  traffic and metadata (HTTPS content stays encrypted). Slow/unreliable.
+  Do NOT use for passwords, banking or private accounts.
+
+- Auto-accept permissions FORCED ON (v1.5 fix): v1.3/v1.4 one-time migration
+  did not work on the owner phone (toggle stayed OFF, could not enable).
+  Root cause from bundled OpenCode bundle: settings store
+  rr("settings.v3", {permissions:{autoApprove:false}}) and permission store
+  serverGlobal(scope,"permission",["permission.v3"]) {autoAccept:{dir:bool}};
+  config "permission":"allow" only seeds autoAccept[dir]=true when undefined.
+  Fix: app/assets/autoaccept.js injected on EVERY WebView page load (no
+  one-time flag) flips all stored autoAccept/autoAcceptEdits/autoApprove to
+  true, patches localStorage.setItem so OFF writes store as ON, sweeps every
+  3s, reloads once per session if it flipped a value. opencode.json
+  permission:"allow" still ensured on every start. User never needs to toggle.
+
+### v1.5 final build (2026-12-16)
+- APK: out/cyber-yusf-1.5.apk, versionName 1.5, versionCode 6, package com.yusf.opencodelinux
+- Size 302614398 bytes, md5 dde123564cbe579543d12f311990dcaf, sha256 97d707f0b3830fefa8aef36091e4a29ac4cc4002eaa7bef74fb340952d3e2b89
+- GoFile: https://gofile.io/d/7Z1FiaJQ (GoFile md5 matches)
+- Signer SHA-256 e79da5f8...a68249, same as 1.4 (installs over 1.4)
+- PERMANENT ICON: owner-chosen Anonymous-mask/green-circuit icon (app/icon-source.png,
+  mipmap mdpi..xxxhdpi, icon+roundIcon). Keep in EVERY version, never remove/replace/regenerate.
+  Verified inside APK: xxxhdpi 192x192, pixel-identical to res (aapt2 PNG crunch only).
+- Free-proxy fetcher: Access tab "Fetch free proxy" + `netid proxy-fetch [socks5|http]`,
+  `netid proxy-list`, `netid proxy off`. WARNING: free proxies UNTRUSTED, owner can see
+  unencrypted traffic/metadata (HTTPS content encrypted); no passwords/banking; slow/unreliable.
+- Auto-accept forced ON every page load (assets/autoaccept.js injected by MainActivity);
+  user does not need to toggle it.
+- Test test-1.5.log (qemu chroot rootfs): PASS=11 FAIL=0. Live proxy-fetch: 4 sources,
+  2804 candidates, 80 tested, 5 working, applied socks5://104.238.176.200:10808,
+  printed new public IP 104.238.176.200 = netid public-ip egress, direct was 209.71.123.166.
+  (Earlier run: printed IP correct but that proxy died before public-ip check; free proxies are flaky.)
+- Phone confirmation pending.
+
+
+## v1.6 (versionCode 7) - proxy/IP identity reaches OpenCode + full Kurdish UI
+- ip wrapper fixed: cyber0 now appears for `ip addr`, `ip -4 addr`,
+  `ip addr show`, `ip a`, `ip link`, `ip -br addr/link` (global options
+  parsed); -j/-json/-o/-oneline machine output and mutating/specific-device
+  commands delegate to real iproute2 untouched.
+- Fetch free proxy AUTO-APPLIES and tells the user to press Restart.
+  OpenCode launch uses proxychains4 (when proxy set; localnet excludes
+  127.0.0.0/8 so 127.0.0.1:4096/4097 stay direct) because Bun/Node may
+  ignore proxy env for provider calls; env also still exported.
+- AGENTS.md (cyber-v16 section): reply in Sorani Kurdish by default; IP/MAC
+  questions -> run netid show + netid public-ip first, report cyber0 +
+  proxy + egress; host IP only when asked, labelled HOST; never print
+  X-Phone-Token. Bridge token rotates on every app start (PHONE.md rewritten).
+- /phone/ip and /phone/network now include virtual identity + proxy +
+  egress pointer (additive).
+- Auto-accept: General toggle is the permission-store autoAccept per
+  directory (container data-action=settings-auto-accept-permissions), not
+  settings.v3 autoApprove; v1.5 storage-only flip could miss the current
+  entry. v1.6 clicks that switch ON via MutationObserver + storage sweep +
+  repeated injection. Phone confirmation pending.
+- Full Sorani Kurdish UI: app tabs/buttons/labels/hints/warnings/status,
+  netid help/output/errors (commands stay English), OpenCode WebView UI
+  chrome via exact-string dictionary + MutationObserver (bundled OpenCode
+  has no Kurdish locale). Remaining English: model/provider names, technical
+  terms (IP/MAC/proxy/OpenCode), log lines, and OpenCode strings not in the
+  dictionary; chat content is not translated (exact short UI strings only,
+  message/code blocks skipped).
+- Permanent owner icon unchanged. Free proxies remain UNTRUSTED.
+
+## v1.6 (versionCode 7) — 2026-12-16
+- GoFile: https://gofile.io/d/lCLOlagt — 302,626,895 bytes, md5 6a16a3eb0eab6b8d18834ccc1da2585c, sha256 6cbdf69e04f22233df51b403e21b7adcaac96745809f09dfbe1ea7cdb26bc8cb, signer same as 1.5 (e79da5f8...a68249), installs over 1.5.
+- Fixes from phone screenshots: cyber-ip wrapper now handles `ip -4 addr`/`ip a`/`ip link` (cyber0 virtual IP/MAC visible in all forms; machine/-br output delegated); Fetch free proxy auto-applies + Restart instruction; OpenCode launched via proxychains4 when proxy set (loopback localnet excluded) so egress IP really changes; AGENTS.md: Sorani replies, `netid show`+`netid public-ip` first for IP/MAC questions, HOST labelled, never print phone token; bridge token rotates each app start; /phone/ip + /phone/network additive virtual-identity fields.
+- Auto-accept: DOM switch clicker for settings-auto-accept-permissions + storage sweep + repeated injection (v1.5 storage-only flip missed permission-store autoAccept). Phone confirmation pending.
+- Full Sorani Kurdish UI: app tabs/buttons/Access/warnings, netid help+messages (commands stay English), OpenCode WebView translation dictionary (bundled OpenCode has no Kurdish locale; model names/technical terms and some bundle strings remain English). Dex contains 425 Kurdish word occurrences / 210 distinct.
+- Permanent owner icon unchanged at all densities, verified in APK; keep in every version, never remove/replace.
+- Compile fix during build: Kurdish translation had corrupted PERMISSION_GRANTED identifier (7 sites) — restored.
+- Tests test-1.6.log (qemu/binfmt chroot rootfs): 15 PASS + proxy-fetch retry PASS = 16 PASS / 0 FAIL final (first fetch flaky, retry egress 163.47.37.190 vs direct 209.71.123.166). ip forms show cyber0 10.13.37.50 / 02:11:22:33:44:55; proxychains loopback localnet present; proxy off/reset pass.
+- Free proxies untrusted/slow: never passwords/banking; fetch again if it stops.
+
+## v1.7 (versionCode 8) - Jarvis Responses adapter
+- Based on v1.6 (Kurdish UI, permanent icon, proxy fix, auto-accept forced ON).
+- Jarvis (jarvisai.to) only supports Responses API stream=true, not Chat
+  Completions. In-app adapter assets/jarvis-adapter.py runs in proot on
+  127.0.0.1:4098, converting OpenCode chat completions (streaming + tools)
+  to Jarvis /v1/responses and back to chat.completion.chunk SSE.
+- Provider jarvis in opencode.json: baseURL http://127.0.0.1:4098/v1,
+  apiKey placeholder JARVIS_KEY_IN_ACCESS, models gpt-6.1-sol, gpt-6-astra.
+- Key: Access tab Jarvis field, stored mode 600 at
+  /root/.config/cyber-yusf/jarvis.key, never logged. Existing direct
+  jarvisai.to provider config is migrated: key imported to private storage,
+  baseURL rewritten to adapter.
+- Adapter respects CYBER_PROXY via proxychains4 like OpenCode.
+- phone helper installed on upgrade too (ensureNetid installAsset phone).
+- Tests: mock Responses SSE -> chat chunks text+tool_calls+usage PASS;
+  adapter /health, /v1/models, missing-key 401 PASS on server.
+  Real Jarvis gpt-6.1-sol/gpt-6-astra Responses+tools verified earlier
+  2026-12-16; phone confirmation pending.
+
+## v1.8 Jarvis ECONNRESET fix
+- Root cause: proxychains tcp_read_time_out 15000 killed idle sockets while Jarvis thinks; adapter also ran via free proxy.
+- Fix: timeouts 600000/30000 all writers; adapter direct/no proxy (ProxyHandler empty, no proxychains); SSE headers+first chunk immediate, keepalive every 5s, upstream retry x4 on reset.
+- Tests: mock 20s-delay upstream first byte 0.0s 4 keepalives PASS; real Jarvis gpt-6.1-sol via adapter 7.5s OK PASS (key transient, not stored).
+- APK 1.8 vc9 302668322 md5 bdeae2a37dd6e600c9b1e18dc1f3f23b https://gofile.io/d/0zKX3Rpc
+
+
+## v1.9 Jarvis dynamic models
+- On startup, Restart, key save and Access refresh button, app fetches https://jarvisai.to/v1/models (browser UA, key from private file, never logged) and rewrites Jarvis provider model list with every available/new model. Adapter /v1/models also proxies upstream list (5-min cache, ?refresh=1 forces). Fetch failure keeps previous list / defaults.
+
+## v2.1 (versionCode 12) - multi-Jarvis-key pool - 2026-12-17
+- GoFile: https://gofile.io/d/s4pOzSwo - 302,688,896 bytes,
+  md5 db529902dd571e328978f2e1e98d613a,
+  sha256 bbfb0532dd44845d3e74f986e3fb70039286f0f173198ede694abded781c8b8c,
+  signer same as 2.0 (e79da5f8...a68249), installs over 2.0.
+  Permanent Anonymous-mask/green-circuit icon unchanged (identical to 2.0
+  at all densities, verified inside APK). Full Sorani UI, Auto-accept ON.
+- Pool file /root/.config/cyber-yusf/jarvis.keys (one key per line, mode
+  600, mirrors Kali ~/.config/cyber-yusf/jarvis.keys) alongside legacy
+  jarvis.key (kept synced to active key; existing single key migrates
+  into the pool automatically). Status/active index persisted in
+  jarvis-status.json keyed by SHA-256 hash (no key values).
+- Access tab: multiline visible field (one key per line, add many at
+  once), saved keys listed VISIBLE in full (owner request, not masked)
+  with per-key status (active/standby/exhausted/invalid/unknown in
+  Sorani) + last HTTP code, manual delete button per key.
+- Adapter rotates to next key on 401/403 (invalid), 402/429 or quota
+  error body (exhausted), 5xx/network (unknown); models fetch rotates
+  too. Exhausted/invalid keys are NEVER deleted automatically: they stay
+  listed marked exhausted/invalid, are skipped while another key works,
+  and are retried only when every other key failed. Only manual delete
+  in the Access tab removes a key.
+- Quota: Jarvis API provides NO rate-limit/quota headers or remaining
+  balance (checked 2026-12-16 with a real key on GET /v1/models and
+  POST /v1/responses, both 200, headers captured; key never printed).
+  UI says so honestly; status comes from last response. Any quota
+  headers that ever appear are captured into jarvis-status.json and shown.
+- Tests: test-2.1-pool.py mock upstream 20 PASS / 0 FAIL (migration,
+  429->401->200 rotation stream+non-stream, status/active persistence
+  across restart, exhausted keys kept, models rotation, no key values
+  in status/logs). Real Jarvis via new adapter: models
+  gpt-6.1-sol/gpt-6-astra/gpt-6.3-astra + chat OK, status active/200.
+- Phone confirmation pending (install over 2.0, add keys, list/status,
+  delete, rotation on a real exhausted key).
+
+## v3.16 (versionCode 37) - OpenCode free models unlocked in Claude + terminal-look UI
+- Claude chat UI is now a Claude Code terminal look (dark bg, orange logo
+  header, model line, > prompt box, "auto mode on" status line), NOT chat
+  bubbles. Big 20px font; Kurdish/Arabic connected RTL via unicode-range
+  @font-face (Noto Naskh Arabic for Arabic script, mono for Latin),
+  letter/word-spacing 0. Ctrl + 4 arrow buttons smaller and fainter
+  (34px, opacity .5).
+- Model picker refreshes from the LOCAL OpenCode server every open:
+  GET 127.0.0.1:4096/config/providers, provider "opencode", free models
+  (cost 0 / -free / big-pickle) are UNLOCKED and selectable. Stale cache
+  (~/.claude-chat-oc-models.json) / zen / fallback only while OpenCode
+  starts, marked stale in Kurdish; UI re-fetches until fresh.
+- Bridge: opencode/<id> turns bypass FCC and go to local OpenCode
+  (POST /session, /session/:id/prompt_async, stream GET /event,
+  CLAUDE.md as system prompt, tool parts shown terminal-style, abort on
+  stop). Tools run inside the OpenCode session (same /root/work + phone
+  bridge rules), not Claude's tool loop. Jarvis models unchanged via FCC.
+- Claude-only mode: bridge auto-starts `opencode serve` headless on 4096;
+  app startOpenCode reuses an already-answering server instead of
+  double-spawning. Separate Claude prompt, mode default OpenCode, slim APK
+  (bundle 3.13-1 download), signer e79da5f8..., permanent icon unchanged.
+- Sim test test-3.16-sim.py ALL PASS (qemu/proot): auto-start, fresh local
+  list (10 free, jev gone vs hardcoded), big-pickle Kurdish reply streamed
+  live, Jarvis mock reply, UI checks. Screenshot work/chat316-shot.png.
+- APK out/cyber-yousf-3.16.apk 302,814,428 bytes
+  md5 46b4ecb87af5bf69c10c87a09403fe2b GoFile https://gofile.io/d/89ot6J9f
+
+## v3.17 (versionCode 38) - nicer fonts + custom providers in Claude UI
+- Fonts: embedded Vazirmatn (UI) + Noto Naskh Arabic (chat body),
+  Google Fonts Arabic-script woff2 subsets, SIL OFL 1.1, base64 inside
+  claude-chat.py (no download, works offline). Latin/code stays mono
+  (terminal look), letter-spacing stays 0 so Kurdish/Arabic letters
+  stay connected, chat 20px with line-height 2.0/2.05, input 1.95.
+  Kurdish letters (ڕ ڵ ە ێ ۆ ڤ) verified in 412x915 screenshot.
+- Custom providers inside Claude UI: ⚙ پڕۆڤایدەرەکان button opens a
+  panel to add a provider manually (name, base URL, API key, type
+  OpenAI-compatible / Anthropic / Responses), delete it, fetch/pull
+  its models (GET /models), and test ALL models quickly in parallel
+  (8 workers) showing ✓/✗ + latency ms + error per model; results
+  persist. Fetched models appear in the model picker as
+  custom:<provider>/<model> and are usable in Claude chat: streaming
+  adapter per type (chat completions / Anthropic messages / Responses)
+  with a bash tool loop (max 6 rounds, /root/work) and history context.
+  Base URL without /v1 is retried with /v1 (Anthropic order reversed).
+- Keys: stored only in /root/.claude-chat-providers.json (mode 600,
+  atomic write), never logged, API/UI only ever shows ••••last4.
+  Deleting the selected provider resets the model to Jarvis default.
+- Kept: slim APK (no claude-fcc bundle), signer, permanent icon,
+  installs over keeping data, OpenCode free-model bridge, Jarvis via
+  FCC, Ctrl+arrows small/faint, mode default OpenCode only, separate
+  Claude prompt.
+- Tested test-3.17-sim.py (mock providers, all 3 types): add/mask/
+  mode-600, fetch models, test-all parallel (3x0.45s in ~0.46s) with
+  ok/bad+latency, picker includes custom, streaming Kurdish chat +
+  bash tool loop per type, persistence across restart, delete.
+  ALL PASS. Screenshot work/chat317-shot.png (412x915, dummy provider).
+  Simulation only - real phone confirmation pending.
+
+## v3.18 (versionCode 39) - live step streaming + revert + stop
+- Streaming of every step live in the Claude terminal UI: thinking
+  (dim, labelled), tool header as soon as the tool starts, tool
+  input streaming in as it forms (bash command / file content),
+  bash output line by line while it runs, file write/edit steps,
+  then the final reply. Previously only text deltas + finished
+  tool call/result showed.
+  - Jarvis/FCC: thinking_delta + tool_use start + input_json_delta
+    parsed from Claude stream-json partial messages. Limit: the
+    Claude CLI only reports tool_result when a tool finishes, so
+    bash stdout inside Claude lands at tool end (command streams).
+  - OpenCode bridge: reasoning parts, message.part.delta, tool
+    input updates and live tool output (metadata.output) stream;
+    patch/retry/compaction/subtask steps shown.
+  - Custom providers (all 3 types): reasoning/thinking deltas,
+    tool-call argument streaming, live bash stdout; new write_file
+    + edit_file tools (workspace-confined) so file steps show too.
+- Revert: ➥ button under every user message, like OpenCode.
+  Confirmation dialog first (app language ku/ar/en via ?lang= from
+  the shell; accidental tap cannot trigger it). Confirming truncates
+  the session to before that message and puts its text back into
+  the writing box for editing/resending. Backends: OpenCode bridge
+  does a true server revert (POST /session/:id/revert, verified
+  against opencode 1.19.5) when the OC message id is known;
+  custom providers are stateless so truncation is exact;
+  Jarvis/FCC (and unknown/old refs) fork locally: fresh session
+  seeded with the kept context. History entries now carry ids +
+  model + OC message refs; old history migrates with fresh ids.
+- Stop: big visible ■ وەستاندن · Stop bar while a turn runs (plus
+  the ■ send button). Actually aborts: kills the Claude/bash
+  process group (Jarvis + custom bash), shuts down the custom
+  provider upstream socket mid-stream, POSTs OpenCode abort.
+- Kept: Vazirmatn+Naskh fonts, providers panel, slim APK (no
+  claude-fcc bundle), signer e79da5f8..., permanent icon identical
+  at all densities, installs over keeping data, Ctrl+arrows
+  small/faint, mode default OpenCode only, separate Claude prompt.
+- Tested test-3.18-sim.py ALL PASS (35 checks, mocks for all 3
+  provider types + mock OpenCode + mock Claude bin): think/tool
+  input chunk streaming, bash line1 ~1s before line2 (live),
+  write_file, revert truncate+text-back+exact custom context,
+  true OC revert call, Jarvis seed fork (kept context, removed
+  text absent, no --continue), stop aborts custom stream / bash
+  tool (marker never created) / bridge (abort called) / Jarvis
+  proc, all quickly. Screenshots work/chat318-shot.png (streaming
+  + revert buttons + stop bar, 412x915), chat318-revert.png
+  (confirm dialog), chat318-after-revert.png (text back in input).
+  Simulation only - real phone confirmation pending.
+- APK out/cyber-yousf-3.18.apk 303,330,676 bytes
+  md5 9dbbe1e09c197e5bf0540f97ab6a2668
+  GoFile https://gofile.io/d/ZpnyiiH3
+
+## v3.19 (versionCode 40)
+- Wide red stop bar removed; small round side stop button (46px,
+  right side, only while running, same real /stop abort).
+- Ctrl + up/down/left/right moved into a compact row above the
+  input box (where the stop bar was), plus a compact / button.
+- / button opens a compact touch-scrollable slash-command menu
+  overlay (34 commands, max-height 46vh); tapping runs the
+  command (/help /clear /model handled locally, /add-dir inserts
+  for typing the argument, others sent to Claude).
+- Chat/input font slightly smaller: 20px -> 18.5px, steps
+  17px -> 16px; Kurdish connected RTL kept (Vazirmatn+Naskh).
+- Beautiful live step cards: thinking card with pulsing label,
+  tool cards colored by kind (bash green, write orange, read
+  blue, search purple) with icon, name, live elapsed pill
+  (running -> check/cross + seconds), command in green box,
+  output inside the same card, auto-scroll.
+- Kept: slim APK (no claude-fcc bundle), signer e79da5f8...,
+  permanent icon identical to 3.18, installs over keeping data,
+  providers panel, revert, model picker, mode choice.
+- Tested test-3.19-sim.py ALL PASS (36 checks) + screenshots
+  work/chat319-shot.png, chat319-slashmenu.png (412x915).
+  Simulation only - real phone confirmation pending.
+- APK out/cyber-yousf-3.19.apk 303,687,188 bytes
+  md5 52a306d06735b87017a5f836f6e144d5
+  GoFile https://gofile.io/d/V2eXYmD4
+
+## v3.20 (versionCode 41)
+- Ctrl + arrow buttons row and the / button removed completely.
+- Typing / at the start of the Claude input box opens the slash
+  command menu (34 commands): touch-scrollable, tap to run,
+  filters while typing, ArrowUp/ArrowDown + Enter/Tab select,
+  Escape closes. /add-dir inserts for typing its argument.
+- Professional live step cards redesigned: inline SVG icons
+  (thinking spark, bash terminal, write pen, read book, search,
+  tool wrench), animated progress bar, spinning timer pill ->
+  check/cross + seconds, terminal window dots, Kurdish kind
+  labels, output box inside the card, streaming caret, smooth
+  slide/fade animations (reduced-motion respected).
+- Font stays 18.5px chat/input, Kurdish joined RTL kept.
+- Kept: providers panel, revert + confirm, small side stop
+  button, free OpenCode models bridge, Jarvis/FCC, slim APK
+  (no claude-fcc bundle), signer e79da5f8..., permanent icon
+  identical to 3.19, installs over 3.19 keeping data.
+- Tested test-3.20-sim.py ALL PASS (35 checks) + screenshots
+  work/chat320-slashmenu.png, chat320-steps-live.png,
+  chat320-steps-done.png (412x915, typed slash + filter +
+  arrows + escape + touch tap verified in headless Chrome).
+  Simulation only - real phone confirmation pending.
+- APK out/cyber-yousf-3.20.apk 303,867,488 bytes
+  md5 875630d1354d2ac3368f021112334722
+  GoFile https://gofile.io/d/8BknDzBD
+
+## v3.21 (versionCode 42)
+- Floating stop button under/over the messages REMOVED completely.
+  Stopping is only via the button beside the input box: the send
+  button becomes a red stop button (SVG square, pulsing ring) while
+  a turn runs; tapping it does the same real abort as before
+  (Claude/bash process kill, provider socket close, OpenCode abort).
+  While stopping it shows a spinner; after stop/finish it returns
+  to the send arrow.
+- Revert button (SVG + revert arrow + Kurdish label) now appears
+  under the user message only AFTER the turn stops/finishes (hidden
+  while running); confirmation modal + message text back into the
+  input box kept. History messages keep their revert button.
+- Claude models back in the model picker as their own section
+  (optgroup "Claude - Opus / Sonnet / Haiku (FCC)"):
+  claude-opus-4-5, claude-sonnet-4-5, claude-haiku-4-5, plus any
+  live claude* ids FCC reports. Routed via FCC (Claude CLI
+  --model <id>); needs a Claude/Anthropic provider + key set up in
+  FCC Admin, otherwise FCC returns its own error honestly.
+  Picker sections: Claude (FCC) / Jarvis / FCC / OpenCode free /
+  custom providers / AYAI.
+- Design polish: gradient prompt box + orange SVG send button,
+  nicer user-message cards, revert pill, model/provider rows,
+  auto-mode pill, smooth animations (reduced-motion respected),
+  Kurdish joined RTL 18.5px kept, terminal look kept.
+- Kept: slim APK (no claude-fcc bundle), signer e79da5f8...,
+  permanent icon identical to 3.20, installs over 3.20 keeping
+  data (versionCode 42; 3.20 was 41), providers panel, typed-/
+  slash menu, free OpenCode models bridge, Jarvis/FCC, mode
+  choice, separate Claude prompt, auto-accept on.
+- Tested test-3.21-sim.py ALL PASS (40 checks: streaming steps,
+  stop aborts for custom/bash/bridge/Jarvis, revert, Claude
+  section + opus selection routed via FCC mock) + screenshots
+  work/chat321-*.png (412x915: running send-as-stop with no
+  floating stop and revert hidden, stopped with revert shown,
+  revert modal, slash menu). Simulation only - real phone
+  confirmation pending; Claude models need FCC provider/key on
+  the phone to answer for real.
+- APK out/cyber-yousf-3.21.apk 304,047,788 bytes
+  md5 4cd3bf9b101a1a21d00aa5039264f135
+  GoFile https://gofile.io/d/rWFS4jNn
+- Source zip delivered with the APK (63 files, no keystore/
+  secrets/binaries; listing verified before upload).
+- GitHub: private repo Yusfkarim/cyber-yousf is the standing
+  target (see Permanent rules). 2026-12-21 the Muse GitHub App
+  could not create it (403 Resource not accessible by
+  integration) and the repo did not exist yet (404); owner must
+  create it private and select it in the Muse GitHub App
+  installation, then the source snapshot can be pushed.

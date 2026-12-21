@@ -1,0 +1,381 @@
+#!/bin/sh
+# Cyber Yusf netid - in-app (virtual) network identity + real proxy egress.
+# Virtual IP/MAC = identity of this app Linux (cyber0), seen by OpenCode/tools
+# via CYBER_VIRTUAL_IP / CYBER_VIRTUAL_MAC env, /etc/cyber-netid and `ip addr`.
+# It does NOT change the phone hardware MAC or the SIM/carrier public IP.
+# Real public-IP change: netid proxy socks5://host:port  (or http://host:port)
+# then verify with: netid public-ip
+set -u
+
+CFG_WORK=/root/work/.cyber-netid
+CFG_ETC=/etc/cyber-netid
+DEF_IP=10.13.37.2
+DEF_MAC=02:13:37:00:00:02
+CYBER_VIRTUAL_IP=$DEF_IP
+CYBER_VIRTUAL_MAC=$DEF_MAC
+CYBER_PROXY=
+
+load_cfg() {
+  f=
+  [ -f "$CFG_WORK" ] && f=$CFG_WORK
+  [ -z "$f" ] && [ -f "$CFG_ETC" ] && f=$CFG_ETC
+  [ -z "$f" ] && return 0
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    case "$k" in
+      CYBER_VIRTUAL_IP) [ -n "$v" ] && CYBER_VIRTUAL_IP=$v ;;
+      CYBER_VIRTUAL_MAC) [ -n "$v" ] && CYBER_VIRTUAL_MAC=$v ;;
+      CYBER_PROXY) CYBER_PROXY=$v ;;
+    esac
+  done < "$f"
+}
+
+save_cfg() {
+  for f in "$CFG_WORK" "$CFG_ETC"; do
+    d=$(dirname "$f")
+    mkdir -p "$d" 2>/dev/null || continue
+    {
+      echo "# Cyber Yusf virtual network identity (netid). Virtual = app Linux only."
+      echo "CYBER_VIRTUAL_IP=$CYBER_VIRTUAL_IP"
+      echo "CYBER_VIRTUAL_MAC=$CYBER_VIRTUAL_MAC"
+      echo "CYBER_PROXY=$CYBER_PROXY"
+    } > "$f" 2>/dev/null || true
+  done
+}
+
+valid_ip() {
+  ip=$1
+  case "$ip" in *[!0-9.]*|'') return 1 ;; esac
+  oldIFS=$IFS; IFS=.; set -- $ip; IFS=$oldIFS
+  [ $# -eq 4 ] || return 1
+  for o in "$@"; do
+    case "$o" in ''|*[!0-9]*) return 1 ;; esac
+    [ ${#o} -le 3 ] || return 1
+    # reject leading zeros like 010 (ambiguous), allow single 0
+    case "$o" in 0?*) return 1 ;; esac
+    [ "$o" -le 255 ] 2>/dev/null || return 1
+  done
+  [ "$ip" = "0.0.0.0" ] && return 1
+  [ "$ip" = "255.255.255.255" ] && return 1
+  return 0
+}
+
+valid_mac() {
+  mac=$(echo "$1" | tr 'A-F' 'a-f')
+  case "$mac" in
+    [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+    *) return 1 ;;
+  esac
+  [ "$mac" = "00:00:00:00:00:00" ] && return 1
+  [ "$mac" = "ff:ff:ff:ff:ff:ff" ] && return 1
+  # first octet must be unicast (even)
+  first=$(echo "$mac" | cut -d: -f1)
+  dec=$(printf '%d' "0x$first" 2>/dev/null) || return 1
+  [ $((dec % 2)) -eq 0 ] || return 1
+  return 0
+}
+
+rand_hex() {
+  # $1 = byte count; prints 2*$1 hex chars from one urandom read
+  if [ -r /dev/urandom ]; then
+    od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'
+  else
+    awk -v n="$1" 'BEGIN{srand(); for(i=0;i<n;i++) printf "%02x", int(rand()*256)}'
+  fi
+}
+
+random_mac() {
+  h=$(rand_hex 6)
+  b1=$(( ($(printf '%d' "0x$(echo "$h" | cut -c1-2)") & 252) | 2 ))
+  printf '%02x:%s:%s:%s:%s:%s' "$b1" "$(echo "$h" | cut -c3-4)" \
+    "$(echo "$h" | cut -c5-6)" "$(echo "$h" | cut -c7-8)" \
+    "$(echo "$h" | cut -c9-10)" "$(echo "$h" | cut -c11-12)"
+}
+
+random_ip() {
+  h=$(rand_hex 3)
+  printf '10.%s.%s.%s' "$(printf '%d' "0x$(echo "$h" | cut -c1-2)")" \
+    "$(printf '%d' "0x$(echo "$h" | cut -c3-4)")" \
+    "$(( $(printf '%d' "0x$(echo "$h" | cut -c5-6)") % 253 + 2 ))"
+}
+
+# parse proxy url -> sets P_TYPE P_HOST P_PORT P_USER P_PASS ; return 1 if bad
+parse_proxy() {
+  url=$1
+  case "$url" in
+    socks5://*) P_TYPE=socks5; rest=${url#socks5://} ;;
+    socks4://*) P_TYPE=socks4; rest=${url#socks4://} ;;
+    http://*) P_TYPE=http; rest=${url#http://} ;;
+    https://*) P_TYPE=http; rest=${url#https://} ;;
+    *) return 1 ;;
+  esac
+  rest=${rest%/}
+  case "$rest" in */*|*' '*|'') return 1 ;; esac
+  P_USER=; P_PASS=
+  case "$rest" in
+    *@*)
+      cred=${rest%@*}; rest=${rest##*@}
+      case "$cred" in
+        *:*) P_USER=${cred%%:*}; P_PASS=${cred#*:} ;;
+        *) P_USER=$cred ;;
+      esac
+      case "$P_USER$P_PASS" in *' '*|'') return 1 ;; esac
+      ;;
+  esac
+  case "$rest" in *:*) ;; *) return 1 ;; esac
+  P_HOST=${rest%:*}; P_PORT=${rest##*:}
+  case "$P_HOST" in ''|*' '*|*:*) return 1 ;; esac
+  case "$P_PORT" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$P_PORT" -ge 1 ] && [ "$P_PORT" -le 65535 ] || return 1
+  return 0
+}
+
+write_proxychains() {
+  # $1 = proxy url or empty for off (restore placeholder, no active proxy)
+  for conf in /etc/proxychains/proxychains.conf /etc/proxychains.conf /root/.proxychains/proxychains.conf; do
+    d=$(dirname "$conf"); mkdir -p "$d" 2>/dev/null || continue
+    if [ -f "$conf" ] && [ ! -f "$conf.orig-cyber" ]; then
+      cp "$conf" "$conf.orig-cyber" 2>/dev/null || true
+    fi
+    {
+      echo "# Written by Cyber Yusf netid. Original: $conf.orig-cyber"
+      echo "strict_chain"
+      echo "localnet 127.0.0.0/255.0.0.0"
+      echo "proxy_dns"
+      echo "remote_dns_subnet 224"
+      echo "tcp_read_time_out 600000"
+      echo "tcp_connect_time_out 30000"
+      echo "[ProxyList]"
+      if [ -n "$1" ]; then
+        if [ -n "$P_USER" ]; then
+          echo "$P_TYPE $P_HOST $P_PORT $P_USER $P_PASS"
+        else
+          echo "$P_TYPE $P_HOST $P_PORT"
+        fi
+      else
+        echo "# proxy OFF (netid proxy socks5://host:port to enable)"
+      fi
+    } > "$conf" 2>/dev/null || true
+  done
+}
+
+show_id() {
+  echo "ناسنامەی تۆڕی Cyber Yusf (لەناو ئەپەکە)"
+  echo "  IPـی گریمانەیی (cyber0): $CYBER_VIRTUAL_IP"
+  echo "  MACـی گریمانەیی (cyber0): $CYBER_VIRTUAL_MAC"
+  if [ -n "$CYBER_PROXY" ]; then
+    echo "  پرۆکسی (دەرچوونی ڕاستەقینە): $CYBER_PROXY"
+  else
+    echo "  پرۆکسی (دەرچوونی ڕاستەقینە): کوژاوە (IPـی ڕاستەوخۆی SIM/WiFi)"
+  fi
+  echo "  ڕێکخستن: $CFG_WORK and $CFG_ETC"
+  echo "  env بۆ شێڵ/OpenCodeـی نوێ: CYBER_VIRTUAL_IP=$CYBER_VIRTUAL_IP CYBER_VIRTUAL_MAC=$CYBER_VIRTUAL_MAC"
+  echo "تێبینی: IP/MACـی گریمانەیی ناسنامەی لینوکسەکەی ئەم ئەپەیە. MACـی هاردوێری مۆبایل و"
+  echo "IPـی گشتیی SIM پێی ناگۆڕێن. بۆ IPـی گشتیی نوێی ڕاستەقینە پرۆکسی بەکاربهێنە:"
+  echo "  netid proxy socks5://HOST:PORT   then   netid public-ip"
+}
+
+public_ip() {
+  echo -n "IPـی گشتی (دەرچوون): "
+  out=
+  for u in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+    if [ -n "$CYBER_PROXY" ]; then
+      p=$CYBER_PROXY
+      case "$p" in socks5://*) p="socks5h://${p#socks5://}" ;; esac
+      out=$(curl -s --max-time 20 --proxy "$p" "$u" 2>/dev/null | tr -d ' \n\r')
+    else
+      out=$(curl -s --max-time 20 "$u" 2>/dev/null | tr -d ' \n\r')
+    fi
+    [ -n "$out" ] && break
+  done
+  if [ -n "$out" ]; then echo "$out"; else
+    echo "سەرکەوتوو نەبوو (ئینتەرنێت نییە یان پرۆکسییەکە ناگات)"
+    return 1
+  fi
+  if [ -n "$CYBER_PROXY" ]; then echo "بە پرۆکسی: $CYBER_PROXY"; else echo "ڕاستەوخۆ (SIM/WiFi، کۆمپانیا داویەتی)"; fi
+}
+
+# ---- free proxy fetching (v1.5) ----
+# WARNING: free proxies are UNTRUSTED. The proxy owner can see unencrypted
+# traffic and metadata; HTTPS content stays encrypted. Slow/unreliable.
+# Do NOT use for passwords, banking or private accounts.
+proxy_sources() {
+  # $1 = socks5|http ; prints one URL per line (tested working 2026-12-16)
+  if [ "$1" = "http" ]; then
+    echo "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt"
+    echo "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/http.txt"
+    echo "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all"
+  else
+    echo "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"
+    echo "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=10000&country=all"
+    echo "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt"
+    echo "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt"
+  fi
+}
+
+fetch_candidates() {
+  # $1 = type, $2 = output file (normalized ip:port, deduped, shuffled, capped)
+  : > "$2.raw"
+  ok=0
+  for u in $(proxy_sources "$1"); do
+    if curl -sL --proxy "" --max-time 15 "$u" 2>/dev/null | head -n 1500 >> "$2.raw"; then
+      ok=$((ok+1))
+    fi
+  done
+  sed -e 's/\r//g' -e 's/^[a-z0-9]*:\/\///' -e 's/[[:space:]]//g' "$2.raw" \
+    | grep -E '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}:[0-9]{1,5}$' \
+    | sort -u > "$2.all"
+  # shuffle so we do not always test the same head of list
+  if command -v shuf >/dev/null 2>&1; then
+    shuf "$2.all" | head -n 80 > "$2"
+  else
+    awk 'BEGIN{srand()} {print rand()"\t"$0}' "$2.all" | sort -n | cut -f2 | head -n 80 > "$2"
+  fi
+  echo "$ok"
+}
+
+proxy_fetch() {
+  ptype=${1:-socks5}
+  case "$ptype" in socks5|http) ;; *)
+    echo "هەڵە: بەکارهێنان: netid proxy-fetch [socks5|http]" >&2; return 1 ;; esac
+  echo "پرۆکسی فریی $ptype دەهێنرێت (لیستە گشتییەکان)..."
+  echo "ئاگاداری: پرۆکسی فری جێی متمانە نییە - خاوەنەکەی ترافیکی نەپارێزراو دەبینێت"
+  echo "و زانیارییەکان (ناوەڕۆکی HTTPS پارێزراو دەمێنێتەوە). بۆ پاسۆرد بەکاری مەهێنە"
+  echo "یان بانک. خاوە و جێی متمانە نییە؛ ئەگەر وەستا دووبارە بهێنە."
+  tmpd=$(mktemp -d 2>/dev/null || echo /tmp/netid-proxy.$$)
+  mkdir -p "$tmpd"
+  nsrc=$(fetch_candidates "$ptype" "$tmpd/cand")
+  total=$(wc -l < "$tmpd/cand.all" | tr -d ' ')
+  ncand=$(wc -l < "$tmpd/cand" | tr -d ' ')
+  echo "سەرچاوەکان باشن: $nsrc، هەڵبژاردەکان: $total، تاقی دەکرێنەوە: $ncand (بەیەکەوە، هەریەکە 6 چرکە)..."
+  if [ "$ncand" -eq 0 ]; then
+    echo "هەڵە: هیچ هەڵبژاردەیەک نەهات (ئینتەرنێت نییە یان لیستەکان وەستاون). پرۆکسیی پێشوو وەک خۆی مایەوە: ${CYBER_PROXY:-OFF}" >&2
+    rm -rf "$tmpd"; return 1
+  fi
+  export NETID_PTYPE="$ptype"
+  # test each candidate through the proxy; output: seconds candidate egress-ip
+  xargs -P 20 -n 1 sh -c '
+    cand=$1
+    if [ "$NETID_PTYPE" = "http" ]; then
+      out=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u LD_PRELOAD curl -s --max-time 6 --proxy "http://$cand" https://api.ipify.org -w "\n%{time_total}" 2>/dev/null)
+    else
+      out=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u LD_PRELOAD curl -s --max-time 6 --proxy "socks5h://$cand" https://api.ipify.org -w "\n%{time_total}" 2>/dev/null)
+    fi
+    ip=$(echo "$out" | head -n 1 | tr -d " \r")
+    t=$(echo "$out" | tail -n 1)
+    case "$ip" in
+      [0-9]*.[0-9]*.[0-9]*.[0-9]*) echo "$t $cand $ip" ;;
+    esac
+  ' _ < "$tmpd/cand" > "$tmpd/results" 2>/dev/null
+  nwork=$(wc -l < "$tmpd/results" | tr -d ' ')
+  echo "پرۆکسی کارا دۆزرایەوە: $nwork / $ncand تاقی کرایەوە"
+  if [ "$nwork" -eq 0 ]; then
+    echo "هەڵە: ئەمجارە پرۆکسی فریی کارا نەدۆزرایەوە. پرۆکسیی پێشوو وەک خۆی مایەوە: ${CYBER_PROXY:-OFF}" >&2
+    echo "دووبارە هەوڵ بدە (لیستەکان دەگۆڕێن)، یان: netid proxy-fetch http" >&2
+    rm -rf "$tmpd"; return 1
+  fi
+  best=$(sort -n "$tmpd/results" | head -n 1)
+  btime=$(echo "$best" | cut -d" " -f1)
+  bcand=$(echo "$best" | cut -d" " -f2)
+  bip=$(echo "$best" | cut -d" " -f3)
+  rm -rf "$tmpd"
+  url="$ptype://$bcand"
+  parse_proxy "$url" || { echo "هەڵە: پرۆکسیی هەڵبژێردراو هەڵەیە: $url" >&2; return 1; }
+  CYBER_PROXY=$url; save_cfg; write_proxychains "$url"
+  echo "پرۆکسی فری دانرا: $url  (وەڵام ${btime} چرکە)"
+  vproxy=$url
+  case "$vproxy" in socks5://*) vproxy="socks5h://${vproxy#socks5://}" ;; esac
+  vip=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u LD_PRELOAD curl -s --max-time 15 --proxy "$vproxy" https://api.ipify.org 2>/dev/null | tr -d ' \n\r')
+  case "$vip" in
+    [0-9]*.[0-9]*.[0-9]*.[0-9]*) echo "IPـی گشتیی نوێ (دەرچوون): $vip" ;;
+    *) echo "IPـی گشتیی نوێ (دەرچوون): $bip (from proxy test; verify with: netid public-ip)" ;;
+  esac
+  echo "proxychains4 و proxy env نووسران. OpenCode ڕیستارت بکە تا ترافیکەکەی پرۆکسییەکە بەکاربهێنێت."
+  echo "دڵنیابوون: netid public-ip    کوژاندنەوە: netid proxy off    یەکێکی تر: netid proxy-fetch"
+  show_id
+}
+
+proxy_list() {
+  ptype=${1:-socks5}
+  case "$ptype" in socks5|http) ;; *)
+    echo "هەڵە: بەکارهێنان: netid proxy-list [socks5|http]" >&2; return 1 ;; esac
+  tmpd=$(mktemp -d 2>/dev/null || echo /tmp/netid-proxy.$$)
+  mkdir -p "$tmpd"
+  nsrc=$(fetch_candidates "$ptype" "$tmpd/cand")
+  total=$(wc -l < "$tmpd/cand.all" | tr -d ' ')
+  echo "پرۆکسی فریی $ptype: سەرچاوەکان $nsrc، هەڵبژاردەکان $total (50 پیشان دەدرێت، تاقی نەکراونەتەوە و دانەنراون)"
+  head -n 50 "$tmpd/cand.all"
+  echo "یەکێکی تاقیکراوە خۆکار دابنێ: netid proxy-fetch $ptype"
+  rm -rf "$tmpd"
+}
+
+usage() {
+  cat <<'EOF'
+بەکارهێنان: netid <فەرمان>
+  netid show                    IP/MACـی گریمانەیی و پرۆکسی پیشان بدە
+  netid set-ip <ipv4>           IPـی گریمانەیی دابنێ، نموونە: netid set-ip 10.13.37.50
+  netid set-mac <mac>           MACـی گریمانەیی دابنێ، نموونە: netid set-mac 02:11:22:33:44:55
+  netid random-mac              MACـی هەڕەمەکی
+  netid random-ip               IPـی گریمانەیی هەڕەمەکی (10.x.x.x)
+  netid proxy <url>             دەرچوونی ڕاستەقینە بە پرۆکسی: socks5://host:port or http://host:port
+                                (auth: socks5://user:pass@host:port)
+  netid proxy off               پرۆکسی بکوژێنەوە (پەیوەندی ڕاستەوخۆ)
+  netid proxy-fetch [socks5|http]  پرۆکسی فری بهێنە و تاقی بکەرەوە، خێراترین کارا دابنێ
+  netid proxy-list [socks5|http]   لیستی پرۆکسی فری پیشان بدە (دانانرێت)
+  netid public-ip               IPـی گشتیی ڕاستەقینە پیشان بدە (دڵنیابوون لە گۆڕینی پرۆکسی)
+  netid reset                   IP/MACـی بنەڕەتی، پرۆکسی کوژاوە
+دانیشتنە نوێکانی تێرمیناڵ/OpenCode خۆکار env وەردەگرن؛ OpenCode ڕیستارت بکە
+دوای گۆڕینی پرۆکسی تا ترافیکەکەی بەکاری بهێنێت. ئامێرەکانیش دەتوانن:
+  proxychains4 curl https://api.ipify.org
+EOF
+}
+
+load_cfg
+cmd=${1:-show}
+case "$cmd" in
+  show|'') show_id ;;
+  set-ip)
+    [ $# -ge 2 ] || { echo "هەڵە: بەکارهێنان: netid set-ip <ipv4>" >&2; exit 1; }
+    valid_ip "$2" || { echo "هەڵە: ناونیشانی IPv4 هەڵەیە: $2 (نموونە: 10.13.37.50)" >&2; exit 1; }
+    CYBER_VIRTUAL_IP=$2; save_cfg
+    echo "IPـی گریمانەیی دانرا: $CYBER_VIRTUAL_IP (cyber0، ناسنامەی لینوکسەکەی ئەپەکە)"
+    show_id ;;
+  set-mac)
+    [ $# -ge 2 ] || { echo "هەڵە: بەکارهێنان: netid set-mac <aa:bb:cc:dd:ee:ff>" >&2; exit 1; }
+    mac=$(echo "$2" | tr 'A-F' 'a-f')
+    valid_mac "$mac" || { echo "هەڵە: MAC هەڵەیە: $2 (دەبێت aa:bb:cc:dd:ee:ff بێت، نموونە 02:11:22:33:44:55)" >&2; exit 1; }
+    CYBER_VIRTUAL_MAC=$mac; save_cfg
+    echo "MACـی گریمانەیی دانرا: $CYBER_VIRTUAL_MAC (cyber0، ناسنامەی لینوکسەکەی ئەپەکە)"
+    show_id ;;
+  random-mac)
+    CYBER_VIRTUAL_MAC=$(random_mac); save_cfg
+    echo "MACـی گریمانەیی دانرا (هەڕەمەکی): $CYBER_VIRTUAL_MAC"
+    show_id ;;
+  random-ip)
+    CYBER_VIRTUAL_IP=$(random_ip); save_cfg
+    echo "IPـی گریمانەیی دانرا (هەڕەمەکی): $CYBER_VIRTUAL_IP"
+    show_id ;;
+  proxy)
+    [ $# -ge 2 ] || { echo "هەڵە: بەکارهێنان: netid proxy socks5://host:port | http://host:port | off" >&2; exit 1; }
+    if [ "$2" = "off" ]; then
+      CYBER_PROXY=; save_cfg; write_proxychains ""
+      echo "پرۆکسی کوژایەوە - پەیوەندی ڕاستەوخۆ (IPـی گشتیی SIM/WiFi)"
+      echo "OpenCode/تێرمیناڵ ڕیستارت بکە بۆ گۆڕینی env. دڵنیابوون: netid public-ip"
+    else
+      parse_proxy "$2" || { echo "هەڵە: پرۆکسی هەڵەیە: $2 (نموونە socks5://1.2.3.4:1080 یان http://1.2.3.4:8080)" >&2; exit 1; }
+      CYBER_PROXY=$2; save_cfg; write_proxychains "$2"
+      echo "پرۆکسی دانرا: $CYBER_PROXY"
+      echo "ڕێکخستنی proxychains4 نووسرا؛ proxy env بۆ شێڵ/OpenCodeـی نوێیە (OpenCode ڕیستارت بکە)."
+      echo "دڵنیا ببەرەوە لە IPـی گشتیی نوێ: netid public-ip"
+    fi
+    show_id ;;
+  proxy-fetch) proxy_fetch "${2:-socks5}" ;;
+  proxy-list) proxy_list "${2:-socks5}" ;;
+  public-ip) public_ip ;;
+  reset)
+    CYBER_VIRTUAL_IP=$DEF_IP; CYBER_VIRTUAL_MAC=$DEF_MAC; CYBER_PROXY=
+    save_cfg; write_proxychains ""
+    echo "ناسنامە گەڕایەوە بۆ بنەڕەتی، پرۆکسی کوژایەوە"
+    show_id ;;
+  help|-h|--help) usage ;;
+  *) echo "هەڵە: فەرمانەکە نەناسراوە: $cmd" >&2; usage >&2; exit 1 ;;
+esac
