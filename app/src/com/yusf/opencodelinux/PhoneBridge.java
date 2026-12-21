@@ -810,6 +810,172 @@ public class PhoneBridge {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 return "share chooser opened on phone\n";
             }
+
+
+            case "/phone/fast/mode": {
+                String m = q.getOrDefault("m", body.trim()).toLowerCase();
+                if (!m.equals("dry")&&!m.equals("background")&&!m.equals("drive")&&!m.equals("guide"))
+                    return "usage: POST /phone/fast/mode?m=dry|background|drive|guide\n";
+                PhoneAccessibilityService.mode = m;
+                return "mode=" + m + "\n";
+            }
+            case "/phone/tool/desktop_observe": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                long t0 = System.currentTimeMillis();
+                String snap = svc.snapshot();
+                return snap + "bytes=" + snap.length() + " ms="
+                    + (System.currentTimeMillis()-t0) + " mode="
+                    + PhoneAccessibilityService.mode + "\n";
+            }
+            case "/phone/tool/overlay_annotate": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                return svc.annotate(q.getOrDefault("text", body.trim())) + "\n";
+            }
+            case "/phone/tool/session_status":
+                return "mode=" + PhoneAccessibilityService.mode + " stopped="
+                    + PhoneAccessibilityService.stopped + " a11y="
+                    + (PhoneAccessibilityService.instance!=null) + "\n";
+            case "/phone/tool/session_stop":
+                PhoneAccessibilityService.stopped = true;
+                return "STOPPED (execution halts between steps)\n";
+            case "/phone/tool/session_resume":
+                PhoneAccessibilityService.stopped = false;
+                return "RESUMED mode=" + PhoneAccessibilityService.mode + "\n";
+            case "/phone/fast/do": {
+                // Instant no-model commands: scroll down/up, back, home,
+                // open <pkg>, tap <text>
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                long t0 = System.currentTimeMillis();
+                String cmd = q.getOrDefault("cmd", body.trim()).trim();
+                String low = cmd.toLowerCase(); String r;
+                if (low.equals("scroll down")) r = svc.scrollDir(true);
+                else if (low.equals("scroll up")) r = svc.scrollDir(false);
+                else if (low.equals("back")) r = "back -> " + svc.global("back");
+                else if (low.equals("home")) r = "home -> " + svc.global("home");
+                else if (low.startsWith("open ")) r = launchApp(cmd.substring(5).trim()).trim();
+                else if (low.startsWith("tap ")) r = svc.clickTarget(cmd.substring(4).trim());
+                else r = "usage: scroll down|scroll up|back|home|open <pkg>|tap <text>";
+                return r + " ms=" + (System.currentTimeMillis()-t0) + "\n";
+            }
+
+            case "/phone/fast/shellbatch": {
+                // Many shell commands, ONE call, compact capped output each.
+                long t0 = System.currentTimeMillis();
+                StringBuilder out = new StringBuilder(); int i = 0;
+                for (String line : body.split("\n")) {
+                    String c = line.trim(); if (c.isEmpty()) continue;
+                    i++;
+                    String r = host.hostShell(c, true);
+                    if (r.length() > 600) r = r.substring(0,600) + "...[capped]\n";
+                    out.append("== ").append(i).append(": ").append(c).append("\n").append(r);
+                }
+                return out.toString() + "ms=" + (System.currentTimeMillis()-t0) + "\n";
+            }
+            case "/phone/fast/snapshot": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                long t0 = System.currentTimeMillis();
+                String snap = svc.snapshot();
+                return snap + "ms=" + (System.currentTimeMillis()-t0) + "\n";
+            }
+            case "/phone/fast/click": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                long t0 = System.currentTimeMillis();
+                java.util.Set<String> before = svc.signatures();
+                String r = q.containsKey("id")
+                    ? svc.clickId(clampInt(q.get("id"),0,1000,-1))
+                    : svc.clickTarget(q.getOrDefault("text", body.trim()));
+                sleepMs(200);
+                return r + " window=" + svc.windowPackage() + " " + svc.diff(before)
+                    + " ms=" + (System.currentTimeMillis()-t0) + "\n";
+            }
+            case "/phone/fast/type": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                return svc.typeFocused(body) + "\n";
+            }
+            case "/phone/fast/back":
+            case "/phone/fast/home": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                String a = path.endsWith("back") ? "back" : "home";
+                java.util.Set<String> before = svc.signatures();
+                boolean ok = svc.global(a); sleepMs(200);
+                return a + " -> " + ok + " window=" + svc.windowPackage()
+                    + " " + svc.diff(before) + "\n";
+            }
+            case "/phone/fast/scroll": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                java.util.Set<String> before = svc.signatures();
+                String r = svc.scrollDir(!"up".equals(q.getOrDefault("dir","down")));
+                sleepMs(200);
+                return r + " " + svc.diff(before) + "\n";
+            }
+            case "/phone/fast/open": {
+                String pkg = q.getOrDefault("package", body.trim());
+                return launchApp(pkg);
+            }
+            case "/phone/fast/wait": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                String text = q.getOrDefault("text", body.trim());
+                int secs = clampInt(q.getOrDefault("seconds","10"),1,60,10);
+                long t0 = System.currentTimeMillis();
+                boolean found = svc.waitNode(text, secs);
+                return "wait \"" + text + "\" -> " + found + " ms="
+                    + (System.currentTimeMillis()-t0) + " window="
+                    + svc.windowPackage() + "\n";
+            }
+            case "/phone/tool/desktop_act":
+            case "/phone/fast/batch": {
+                // One call, many steps: click:OK / id:3 / wait:Text:5 /
+                // type:hello / back / home / scroll:down / open:com.pkg
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                long t0 = System.currentTimeMillis();
+                java.util.Set<String> before = svc.signatures();
+                StringBuilder out = new StringBuilder();
+                int step = 0;
+                for (String line : body.split("\n")) {
+                    String s2 = line.trim(); if (s2.isEmpty()) continue;
+                    step++;
+                    if (PhoneAccessibilityService.stopped) { out.append("STOPPED at step ").append(step).append("\n"); break; }
+                    if (PhoneAccessibilityService.mode.equals("dry")) { out.append(step).append(". PLAN ").append(s2).append("\n"); continue; }
+                    String r;
+                    try {
+                        if (s2.startsWith("click:")) r = PhoneAccessibilityService.mode.equals("guide") ? svc.annotate(s2.substring(6)) : svc.clickTarget(s2.substring(6));
+                        else if (s2.startsWith("id:"))
+                            r = svc.clickId(Integer.parseInt(s2.substring(3).trim()));
+                        else if (s2.startsWith("wait:")) {
+                            String rest = s2.substring(5);
+                            int ci = rest.lastIndexOf(':');
+                            int secs = 10; String txt = rest;
+                            if (ci > 0) { try { secs = Integer.parseInt(rest.substring(ci+1));
+                                txt = rest.substring(0, ci); } catch (Exception e) {} }
+                            r = "wait " + txt + " -> " + svc.waitNode(txt, secs);
+                        }
+                        else if (s2.startsWith("type:")) r = svc.typeFocused(s2.substring(5));
+                        else if (s2.equals("back")) r = "back -> " + svc.global("back");
+                        else if (s2.equals("home")) r = "home -> " + svc.global("home");
+                        else if (s2.startsWith("scroll:"))
+                            r = svc.scrollDir(!s2.endsWith("up"));
+                        else if (s2.startsWith("open:"))
+                            r = launchApp(s2.substring(5).trim()).trim();
+                        else r = "FAIL unknown-step: " + s2;
+                    } catch (Exception e) { r = "FAIL " + e.getMessage(); }
+                    out.append(step).append(". ").append(r).append('\n');
+                    if (r.startsWith("FAIL") || r.startsWith("AMBIGUOUS")
+                            || r.contains("-> false")) break;
+                    sleepMs(150);
+                }
+                return out.toString() + "window=" + svc.windowPackage() + " "
+                    + svc.diff(before) + " ms=" + (System.currentTimeMillis()-t0) + "\n";
+            }
             case "/phone/ui/text": {
                 PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
                 if (svc == null) return a11yOff();
@@ -1423,6 +1589,7 @@ public class PhoneBridge {
         }
     }
 
+    private void sleepMs(long ms){ try{Thread.sleep(ms);}catch(InterruptedException ignored){} }
     private String a11yOff() {
         return "accessibility service NOT enabled. Open Settings > Accessibility > "
                 + "OpenCode Linux and enable it (Access tab), or POST "

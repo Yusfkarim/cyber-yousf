@@ -705,3 +705,17 @@ pruning (opencode-context-compress), meter/cheap resume
 
 ## 3.30
 - Removed the 3.29 destructive-action confirmation gate at owner request: raw phone shell commands (pm clear/uninstall, rm -rf sdcard) execute as before without confirm=1, and the question-first instruction was removed. Collapsed thinking, question/permission cards and language fixes kept.
+
+## 3.31
+- Fast screen control (techniques from Freefall/DeskDive-style agents, implemented
+  natively for Android; those desktop projects cannot run on Android):
+  /phone/fast/snapshot compact accessibility tree with #ids, /phone/fast/click
+  by text/#id via ACTION_CLICK with fuzzy match + ambiguity list + retry-once,
+  /phone/fast/batch one-call sequences, /phone/fast/wait wait-for-condition,
+  type/back/home/scroll/open fast endpoints, verify diff (changed nodes only).
+  Model instructions: shortest path first, batch easy tasks, no screenshot when
+  snapshot suffices.
+- Four modes dry/background/drive/guide, MCP-style tools desktop_observe/
+  desktop_act/overlay_annotate/session_status/session_resume/session_stop,
+  instant /phone/fast/do commands, /phone/fast/shellbatch for all work,
+  password fields masked and typing paused, cached tree (250ms).

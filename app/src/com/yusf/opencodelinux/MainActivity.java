@@ -2687,7 +2687,7 @@ public class MainActivity extends Activity {
                     + "Task manager: /phone/processes, /phone/tasks/top, am kill/kill-all(confirm), activity-top.\n"
                     + "Terminals/rish: /phone/shell is the rish-style Shizuku shell session (60s timeout, header says which uid ran it).\n"
                     + "STRONGEST PATH FIRST: dedicated validated endpoint > /phone/batch read-only checks > /phone/shell raw. "
-                    + "For vision use POST /phone/screen/snapshot (screenshot+UI dump together). Long output: POST /phone/shell?full=1 saves full output to Download. "
+                    + "FAST SCREEN CONTROL v3.31 (shortest path first): for screen tasks use ONE call: POST /phone/fast/batch with lines click:Text / wait:Text:5 / type:hello / back / home / scroll:down / open:com.pkg / id:3 - it runs the whole easy sequence in-app and returns step results + diff. Observe with GET /phone/fast/snapshot (compact #id list, no screenshot). Click by text or #id (ACTION_CLICK, fuzzy, retry-once built in). Wait with /phone/fast/wait, never sleep. Screenshot ONLY when snapshot cannot answer. Do not over-plan easy tasks: batch them in one call. Modes: POST /phone/fast/mode?m=dry|background|drive|guide (default background). Tools: /phone/tool/desktop_observe, desktop_act, overlay_annotate, session_status/resume/stop. Instant: POST /phone/fast/do cmd=scroll down|back|home|open <pkg>|tap <text>. ALL work heavy or easy: shortest path, parallelise independent steps, batch shell via /phone/fast/shellbatch (many commands one call, compact output), batch reads /phone/batch, compact outputs, no repeated checks, verify once at end. For vision fallback use POST /phone/screen/snapshot (screenshot+UI dump together). Long output: POST /phone/shell?full=1 saves full output to Download. "
                     + "Audit: GET /phone/audit. Storage suggestions: GET /phone/storage/cleanup (never auto-delete). Usage: GET /phone/usage. "
                     + "Sessions are crash-safe (atomic write + .bak recovery); export/search via Claude chat /sessions/export and /sessions/search.\n"
                     + "Audio DSP/EQ, patching, Android Auto/TV, vendor-specific tweaks: not in 3.23 (need audio-policy/hooking/vendor APIs shell uid cannot legitimately provide, or out of scope).\n"
@@ -2870,9 +2870,9 @@ public class MainActivity extends Activity {
                         }
                     } catch (Exception ignored2) { }
                 }
-                if (agents.exists() && !readText(agents).contains("cyber-v322-fast")) {
-                    String extra = "\n<!-- cyber-v322-fast -->\n"
-                            + "FAST + NO MISTAKES (owner, v3.22): execute phone commands fast: reuse the bridge "
+                if (agents.exists() && !readText(agents).contains("cyber-v331-fast")) {
+                    String extra = "\n<!-- cyber-v331-fast -->\n"
+                            + "FAST SCREEN v3.31: batch easy screen sequences in ONE POST /phone/fast/batch call (click:/wait:/type:/back/home/scroll:/open:/id: lines); observe via GET /phone/fast/snapshot compact #id list, screenshot only as fallback; click by text/#id; wait via /phone/fast/wait never sleep; do not over-plan easy tasks. Also: "
                             + "(persistent Shizuku shell + keep-alive), batch read-only checks in parallel with "
                             + "POST /phone/batch, use /phone/ui/wait?text= instead of sleeping, click via "
                             + "/phone/ui/click or clickxy. After EVERY action VERIFY the result (window/text/state "
@@ -2888,7 +2888,7 @@ public class MainActivity extends Activity {
                         gdir.mkdirs();
                         File gag = new File(gdir, "AGENTS.md");
                         String cur = gag.exists() ? readText(gag) : "";
-                        if (!cur.contains("cyber-v322-fast")) {
+                        if (!cur.contains("cyber-v331-fast")) {
                             try (OutputStream os = new FileOutputStream(gag, true)) {
                                 os.write(extra.getBytes(StandardCharsets.UTF_8));
                             }
@@ -5329,8 +5329,8 @@ public class MainActivity extends Activity {
                     }
                 }
             }
-            String extraFast = "\n<!-- cyber-v322-fast -->\n"
-                    + "FAST + NO MISTAKES (owner, v3.22): execute phone commands fast: batch read-only checks "
+            String extraFast = "\n<!-- cyber-v331-fast -->\n"
+                    + "FAST SCREEN v3.31: batch easy screen sequences in ONE POST /phone/fast/batch call (click:/wait:/type:/back/home/scroll:/open:/id: lines); observe via GET /phone/fast/snapshot, screenshot only as fallback; do not over-plan easy tasks. Also batch read-only checks "
                     + "with POST /phone/batch, use /phone/ui/wait?text= instead of sleeping, click via "
                     + "/phone/ui/click or clickxy. After EVERY action VERIFY the result before claiming done. "
                     + "Retry ONLY safe/idempotent actions; NEVER blind-retry destructive actions (delete, "
@@ -5338,7 +5338,7 @@ public class MainActivity extends Activity {
                     + "exact error and fix the cause; do not loop.\n";
             for (File f : targets) {
                 String cur = f.exists() ? readText(f) : "";
-                if (!cur.contains("cyber-v322-fast")) {
+                if (!cur.contains("cyber-v331-fast")) {
                     try (OutputStream os = new FileOutputStream(f, true)) {
                         os.write(extraFast.getBytes(StandardCharsets.UTF_8));
                     }
