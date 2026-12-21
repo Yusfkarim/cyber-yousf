@@ -1282,8 +1282,12 @@ def bridge_turn(text, model_id, state, emit):
     tool_in_seen = {}   # partID -> input JSON already shown
     tool_done = set()
     step_seen = set()
-    def emit_part_text(pid):
-        mid, full, kind = part_full.get(pid, (None, "", "text"))
+    def emit_part_text(pid, force=False):
+        mid, full, kind, known = part_full.get(
+            pid, (None, "", "text", True))
+        if not known and not force:
+            return  # 3.29: delta arrived before part type known;
+            # hold it so reasoning never leaks as a chat message
         if roles.get(mid) != "assistant":
             return
         prev = seen_parts.get(pid, "")
@@ -1296,6 +1300,8 @@ def bridge_turn(text, model_id, state, emit):
                 result["text"] += chunk
                 emit({"t": "delta", "text": chunk})
     def handle_tool(part):
+        if (part.get("tool") or "") in ("question", "AskUserQuestion"):
+            return  # 3.29: rendered as tappable question card
         pid = part.get("id")
         st = part.get("state") or {}
         status = st.get("status") or ""
@@ -1353,7 +1359,7 @@ def bridge_turn(text, model_id, state, emit):
                 return
             cur = part_full.get(pid)
             if cur is None:
-                part_full[pid] = [mid, props["delta"], "text"]
+                part_full[pid] = [mid, props["delta"], "text", False]
             else:
                 cur[1] += props["delta"]
             emit_part_text(pid)
@@ -1369,8 +1375,11 @@ def bridge_turn(text, model_id, state, emit):
                         result["oc_user_msg_id"] = part.get("messageID")
                     return
                 kind = "reasoning" if ptype == "reasoning" else "text"
-                part_full[pid] = [part.get("messageID"),
-                                  part.get("text") or "", kind]
+                prev = part_full.get(pid)
+                full = part.get("text") or ""
+                if prev and len(prev[1]) > len(full):
+                    full = prev[1]
+                part_full[pid] = [part.get("messageID"), full, kind, True]
                 emit_part_text(pid)
             elif ptype == "tool":
                 if roles.get(part.get("messageID")) == "user":
@@ -1403,8 +1412,26 @@ def bridge_turn(text, model_id, state, emit):
                 msg = (err.get("data") or {}).get("message") or err.get("name") or "OpenCode error"
                 result["error"] = redact(str(msg))[:1000]
                 done.set()
+        elif typ in ("question.asked", "question.v2.asked"):
+            if props.get("sessionID") in (None, sid):
+                emit({"t": "question",
+                      "id": props.get("id") or props.get("requestID"),
+                      "questions": props.get("questions") or []})
+        elif typ in ("question.replied", "question.rejected",
+                     "question.v2.replied", "question.v2.rejected"):
+            emit({"t": "question_done",
+                  "id": props.get("id") or props.get("requestID")})
+        elif typ in ("permission.asked", "permission.v2.asked"):
+            if props.get("sessionID") in (None, sid):
+                emit({"t": "permission",
+                      "id": props.get("id") or props.get("requestID"),
+                      "permission": props.get("permission") or "",
+                      "patterns": props.get("patterns") or [],
+                      "metadata": props.get("metadata") or {}})
         elif typ == "session.idle":
             if props.get("sessionID") == sid:
+                for pid in list(part_full):
+                    emit_part_text(pid, force=True)
                 done.set()
     def event_loop():
         try:
@@ -2004,7 +2031,7 @@ def custom_system():
     base = ("You are Cyber Yousf inside the Cyber Yousf Android app ON the "
             "user real phone (Claude Code UI). Reply in the user language; "
             "Sorani Kurdish by default. You have bash, write_file and "
-            "edit_file tools. PHONE-FIRST (owner, v3.22, both OpenCode and Claude): PRIORITY ORDER (owner): 1) the real phone first, 2) server and local Linux system. Your MAIN work is inside/on the user real Android phone. Every command/request is for the real phone (phone bridge 127.0.0.1:4097 via `phone` helper, Shizuku/root host shell, Android permissions, /sdcard) UNLESS the user explicitly says do it in your own Linux system/sandbox. Linux /root/work is only your workbench for code/files the user asks for there. Never answer phone questions from sandbox tools alone; act on the phone first, verify on the phone, report what the phone returned. "
+            "edit_file tools. PHONE-FIRST (owner, v3.22, both OpenCode and Claude): PRIORITY ORDER (owner): 1) the real phone first, 2) server and local Linux system. Your MAIN work is inside/on the user real Android phone. Every command/request is for the real phone (phone bridge 127.0.0.1:4097 via `phone` helper, Shizuku/root host shell, Android permissions, /sdcard) UNLESS the user explicitly says do it in your own Linux system/sandbox. Linux /root/work is only your workbench for code/files the user asks for there. Never answer phone questions from sandbox tools alone; act on the phone first, verify on the phone, report what the phone returned. DESTRUCTIVE PHONE ACTIONS (clear app data, uninstall, delete files, wipe): NEVER do them silently even in auto mode. First use the question tool to ask the user in their language, clearly stating what will be lost (e.g. clearing WhatsApp data loses chats unless backed up), with options to proceed or cancel. Only after they choose proceed, run it with confirm=1 on the phone bridge. Cache-only clear is safe and needs no confirmation. "
             "Keep answers clear and concise.")
     extra = claude_system_prompt()
     return base + ("\n\n" + extra if extra else "")
@@ -2435,6 +2462,36 @@ body{display:flex;flex-direction:column;background:#0c0c0c;color:#f3ede4;
 .think .mark{color:#d97757;opacity:.75}
 .think .body{color:#c9bda9;font-size:16px;line-height:1.8}
 .think .tlabel{color:#d97757;font-size:13.5px;opacity:.85}
+.think .ttext{display:none;white-space:pre-wrap;word-break:break-word;
+ font-size:14px;line-height:1.75;color:#b8a98f;margin-top:6px;
+ max-height:38vh;overflow-y:auto}
+.think.open .ttext{display:block}
+.think .thead{cursor:pointer;display:flex;align-items:center;gap:6px}
+.think .tchev{margin-inline-start:auto;opacity:.7;transition:transform .2s}
+.think.open .tchev{transform:rotate(180deg)}
+.qcard .body{background:linear-gradient(180deg,#1d1813,#1a1714);
+ border:1px solid #5a3524;border-inline-start:3px solid #d97757;
+ border-radius:14px;padding:12px;box-shadow:0 3px 14px rgba(0,0,0,.35)}
+.qhead{color:#e8a184;font-size:13px;font-weight:700;margin-bottom:6px}
+.qtext{color:#f3ede4;font-size:16.5px;line-height:1.8;margin-bottom:10px}
+.qopts{display:flex;flex-direction:column;gap:8px}
+.qopt{text-align:start;background:#26221f;color:#f3ede4;
+ border:1px solid #453e38;border-radius:10px;padding:11px 13px;
+ font-size:15.5px;font-family:inherit;cursor:pointer;line-height:1.6}
+.qopt small{display:block;color:#a89c8d;font-size:13px}
+.qopt.sel{background:#2a1c16;border-color:#d97757;color:#fff}
+.qopt:active{border-color:#d97757}
+.qcustom{width:100%;box-sizing:border-box;margin-top:8px;background:#141210;
+ color:#f3ede4;border:1px solid #453e38;border-radius:10px;
+ padding:10px 12px;font-size:15.5px;font-family:inherit}
+.qsend{margin-top:10px;width:100%;background:#d97757;color:#fff;border:0;
+ border-radius:10px;padding:12px;font-size:16px;font-weight:700;
+ font-family:inherit;cursor:pointer}
+.qsend:disabled{opacity:.45}
+.qdone{color:#7fb069;font-size:14.5px;margin-top:8px}
+.dwarn{background:#2b1712;border:1px solid #8c2f28;color:#f0b8a8;
+ border-radius:10px;padding:9px 11px;font-size:14.5px;line-height:1.7;
+ margin-bottom:8px}
 .tool .thead{color:#f3ede4;display:block;direction:ltr;text-align:left}
 .tool .thead .targ{color:#9a9a9a;direction:ltr;unicode-bidi:embed;
  font-size:14.5px;word-break:break-all}
@@ -3140,14 +3197,14 @@ const ICON={
 const toolBlocks={};
 function toolKind(name){const n=String(name||'').toLowerCase();
  if(/bash|shell|exec|command|terminal/.test(n))
-  return['bash','تێرمیناڵ · Terminal','$ command'];
+  return['bash','تێرمیناڵ','$ command'];
  if(/write|edit|create|patch|apply/.test(n))
-  return['write','نووسینی فایل · Writing','writing'];
+  return['write','نووسینی فایل','writing'];
  if(/read|view|open|cat/.test(n))
-  return['read','خوێندنەوە · Reading','reading'];
+  return['read','خوێندنەوە','reading'];
  if(/search|grep|find|glob/.test(n))
-  return['search','گەڕان · Search','search'];
- return['tool','ئامراز · Tool','input']}
+  return['search','گەڕان','search'];
+ return['tool','ئامراز','تێخستن']}
 function toolBlock(id,name,input){
  id=id||('t'+Math.random());
  if(toolBlocks[id])return toolBlocks[id];
@@ -3189,9 +3246,20 @@ function unescU(t){return String(t).replace(/\\u([0-9a-fA-F]{4})/g,
  (m,h)=>String.fromCharCode(parseInt(h,16)))}
 function toolInput(id,text,replace){
  const tb=toolBlocks[id]||toolBlock(id,'tool','');
+ if(/question/i.test(tb.name)){
+  try{const o=JSON.parse(replace?text:tb.raw+text);
+   if(o&&o.questions&&!tb._qcard){tb._qcard=1;
+    if(tb.body._wrap)tb.body._wrap.style.display='none';
+    questionCard(null,o.questions,'claude')}}catch(e){}
+  return}
  if(replace)tb.raw=text;else tb.raw+=text;
  const clean=cleanToolInput(tb.name,tb.raw);
  tb.pre.textContent=clean;
+ if(/pm\s+(clear(?!\s+--cache-only)|uninstall)|cmd\s+package\s+(clear|uninstall)|rm\s+-rf\s+\/(sdcard|storage)/.test(tb.raw)
+    &&!tb._dwarn){tb._dwarn=1;
+  const w=document.createElement('div');w.className='dwarn';
+  w.textContent=QL.dwarn;tb.detail.prepend(w);
+  if(tb.body._wrap)tb.body._wrap.classList.add('open')}
  const sum=clean?clean.split('\n')[0].slice(0,140):'';
  if(sum)tb.sum.textContent=sum;
  if(!tb.outText)tb.live.textContent=sum||'';
@@ -3201,7 +3269,7 @@ function toolOutput(id,text,err){
  if(!tb.out){const w=document.createElement('div');
   w.className='treswrap'+(err?' err':'');
   w.innerHTML='<div class="treslabel">'+ICON.out+
-   '<span>output · دەرچوون</span></div><pre class="tres"></pre>';
+   '<span>دەرچوون</span></div><pre class="tres"></pre>';
   tb.detail.appendChild(w);tb.out=w.querySelector('pre');tb.outWrap=w}
  if(err&&tb.outWrap)tb.outWrap.classList.add('err');
  if(text){tb.outText+=text;tb.out.textContent=tb.outText;
@@ -3221,17 +3289,117 @@ let thinkBody=null,thinkText='';
 function thinkDelta(text){
  if(!thinkBody){thinkBody=line('think','','');thinkText='';
   thinkBody.innerHTML='<span class="tprog"></span>'+
-   '<span class="thead"><span class="ticon">'+ICON.think+'</span>'+
-   '<span class="tlabel">'+esc(L.think||'Thinking')+
-   '<span class="tdots2"><i></i><i></i><i></i></span></span></span>'+
-   '<div class="ttext" dir="auto"></div>'}
+   '<span class="thead" role="button" aria-expanded="false">'+
+   '<span class="ticon">'+ICON.think+'</span>'+
+   '<span class="tlabel">'+esc(L.think||'بیرکردنەوە')+
+   '<span class="tdots2"><i></i><i></i><i></i></span></span>'+
+   '<span class="tchev">'+ICON.chev+'</span></span>'+
+   '<div class="ttext" dir="auto"></div>';
+  const tb=thinkBody;
+  tb.querySelector('.thead').onclick=()=>{
+   const open=tb._wrap.classList.toggle('open');
+   tb.querySelector('.thead').setAttribute('aria-expanded',open)}}
  thinkText+=text;
- thinkBody.querySelector('.ttext').textContent=thinkText+' ▌';
+ thinkBody.querySelector('.ttext').textContent=thinkText;
  scrollEnd()}
 function thinkDone(){if(thinkBody){
  thinkBody.querySelector('.ttext').textContent=thinkText;
  if(thinkBody._wrap)thinkBody._wrap.classList.add('done');
  thinkBody=null;thinkText=''}}
+
+const QL={ku:{q:'پرسیار',send:'وەڵام بنێرە',custom:'وەڵامی خۆت بنووسە…',
+  sent:'وەڵامەکە نێردرا ✓',cancel:'هەڵوەشاندنەوە',
+  perm:'ڕێگەدان پێویستە',allow:'ڕێگە بدە',deny:'ڕێگە مەدە',
+  dwarn:'ئاگاداری: ئەمە کردارێکی سڕینەوەیە — داتا لەدەست دەچێت. بەبێ پشتڕاستکردنەوەی تۆ جێبەجێ ناکرێت.'},
+ ar:{q:'سؤال',send:'إرسال الجواب',custom:'اكتب جوابك…',
+  sent:'تم إرسال الجواب ✓',cancel:'إلغاء',perm:'يلزم إذن',
+  allow:'سماح',deny:'رفض',
+  dwarn:'تحذير: هذا إجراء حذف — ستفقد البيانات. لن ينفذ دون تأكيدك.'},
+ en:{q:'Question',send:'Send answer',custom:'Write your answer…',
+  sent:'Answer sent ✓',cancel:'Cancel',perm:'Permission needed',
+  allow:'Allow',deny:'Deny',
+  dwarn:'Warning: destructive action — data will be lost. It will not run without your confirmation.'}}[LANG]||
+ {q:'پرسیار',send:'وەڵام بنێرە',custom:'وەڵامی خۆت بنووسە…',sent:'وەڵامەکە نێردرا ✓',
+  cancel:'هەڵوەشاندنەوە',perm:'ڕێگەدان پێویستە',allow:'ڕێگە بدە',deny:'ڕێگە مەدە',
+  dwarn:'ئاگاداری: ئەمە کردارێکی سڕینەوەیە.'};
+let pendingAnswer=null;
+function questionCard(id,questions,source){
+ questions=(questions||[]).filter(q=>q&&(q.question||q.header));
+ const b=line('qcard','','');
+ if(!questions.length){
+  b.innerHTML='<div class="qhead">'+esc(QL.q)+'</div>'+
+   '<div class="qtext" dir="auto"></div>';
+  b.querySelector('.qtext').textContent=
+   LANG==='en'?'The model asked a question — write your answer below.':
+   LANG==='ar'?'سأل النموذج سؤالاً — اكتب جوابك في الأسفل.':
+   'مۆدێلەکە پرسیارێکی کرد — وەڵامەکەت لە خوارەوە بنووسە.';
+  scrollEnd();return b}
+ const chosen=questions.map(()=>new Set());
+ let html='<div class="qhead">'+esc(QL.q)+'</div>';
+ questions.forEach((q,qi)=>{
+  html+='<div class="qtext" dir="auto">'+esc(q.question||q.header||'')+
+   '</div><div class="qopts" data-qi="'+qi+'">'+
+   (q.options||[]).map(o=>'<button class="qopt" dir="auto">'+
+    esc(o.label||o)+
+    (o.description?'<small>'+esc(o.description)+'</small>':'')+
+    '</button>').join('')+'</div>'+
+   '<input class="qcustom" data-qi="'+qi+'" dir="auto" placeholder="'+
+   esc(QL.custom)+'">'});
+ html+='<button class="qsend">'+esc(QL.send)+'</button>'+
+  '<div class="qdone" style="display:none"></div>';
+ b.innerHTML=html;
+ b.querySelectorAll('.qopts').forEach(box=>{
+  const qi=+box.dataset.qi;
+  box.querySelectorAll('.qopt').forEach((btn,oi)=>{
+   btn.onclick=()=>{
+    const label=(questions[qi].options[oi]||{}).label||
+     questions[qi].options[oi];
+    if(questions[qi].multiple){
+     chosen[qi].has(label)?chosen[qi].delete(label):chosen[qi].add(label);
+     btn.classList.toggle('sel',chosen[qi].has(label))}
+    else{chosen[qi]=new Set([label]);
+     box.querySelectorAll('.qopt').forEach(x=>x.classList.remove('sel'));
+     btn.classList.add('sel')}}})});
+ const sendBtn=b.querySelector('.qsend');
+ sendBtn.onclick=async()=>{
+  const answers=questions.map((q,qi)=>{
+   const custom=b.querySelector('.qcustom[data-qi="'+qi+'"]').value.trim();
+   const arr=[...chosen[qi]];if(custom)arr.push(custom);return arr});
+  if(answers.some(a=>!a.length))return;
+  sendBtn.disabled=true;
+  const done=b.querySelector('.qdone');
+  try{
+   if(source==='oc'&&id){
+    const r=await fetch('/question-answer',{method:'POST',
+     headers:{'Content-Type':'application/json'},
+     body:JSON.stringify({id:id,answers:answers})});
+    if(!r.ok)throw new Error(await r.text())}
+   else{
+    const txt=answers.map(a=>a.join('، ')).join('\n');
+    if(busy){pendingAnswer=txt}
+    else{inp.value=txt;go()}}
+   done.textContent=QL.sent;done.style.display='block';
+   sendBtn.style.display='none'}
+  catch(e){sendBtn.disabled=false;
+   done.textContent='هەڵە: '+e.message;done.style.display='block'}};
+ scrollEnd();return b}
+function permissionCard(ev){
+ const b=line('qcard','','');
+ const what=[ev.permission].concat(ev.patterns||[]).filter(Boolean).join(' ');
+ b.innerHTML='<div class="qhead">'+esc(QL.perm)+'</div>'+
+  '<div class="dwarn" dir="auto"></div>'+
+  '<div class="qopts"><button class="qopt" data-r="once">'+
+  esc(QL.allow)+'</button><button class="qopt" data-r="reject">'+
+  esc(QL.deny)+'</button></div><div class="qdone" style="display:none"></div>';
+ b.querySelector('.dwarn').textContent=QL.dwarn+' '+what;
+ b.querySelectorAll('.qopt').forEach(btn=>{btn.onclick=async()=>{
+  b.querySelectorAll('.qopt').forEach(x=>x.disabled=true);
+  try{await fetch('/permission-answer',{method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({id:ev.id,reply:btn.dataset.r})});
+   const d=b.querySelector('.qdone');d.textContent=QL.sent;
+   d.style.display='block'}catch(e){}}});
+ scrollEnd();return b}
 function startSpin(){const frames=['✻','✽','✶','✳','✢'];let i=0;
  spin.style.display='block';
  const tick=()=>{spin.textContent=frames[i++%frames.length]+' بیر دەکاتەوە…'};
@@ -3314,6 +3482,10 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
      if(ev.text)toolOutput(ev.id,ev.text,ev.is_error);
      else if(ev.is_error)toolOutput(ev.id,'',true);
      toolDone(ev.id,ev.is_error);cur=null;acc=''}
+    else if(ev.t==='question'){thinkDone();
+     questionCard(ev.id,ev.questions,'oc');cur=null;acc=''}
+    else if(ev.t==='permission'){thinkDone();permissionCard(ev)}
+    else if(ev.t==='question_done'){}
     else if(ev.t==='step'){if(ev.text)line('step','','',
      '<span class="stepic">'+ICON.info+'</span><span dir="auto">'+
      esc(ev.text)+'</span>')}
@@ -3328,6 +3500,8 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
   thinkDone();if(cur){cur.innerHTML=fmt(acc);if(cur._wrap)cur._wrap.classList.remove('streaming')}}
  catch(e){thinkDone();line('err','●','هەڵە: '+e)}
  setBusy(false);stopSpin();
+ if(pendingAnswer){const t=pendingAnswer;pendingAnswer=null;
+  inp.value=t;go()}
  if(revBtn.parentElement)revBtn.parentElement.classList.add('show');
  scrollEnd();
  status.textContent='ئامادەیە ✓';kbEndTurn()}
@@ -3989,6 +4163,33 @@ class H(BaseHTTPRequestHandler):
             else:
                 _code, _obj = session_action(_sm.group(2), _payload)
             self._send(_code, json.dumps(_obj, ensure_ascii=False))
+            return
+        if self.path in ("/question-answer", "/permission-answer"):
+            try:
+                d = json.loads(raw or b"{}")
+            except Exception:
+                d = {}
+            rid = str(d.get("id") or "").strip()
+            if not rid:
+                self._send(400, '{"error":"id required"}'); return
+            try:
+                if self.path == "/question-answer":
+                    if d.get("reject"):
+                        oc_request("/question/%s/reject" % rid, {},
+                                   timeout=20)
+                    else:
+                        oc_request("/question/%s/reply" % rid,
+                                   {"answers": d.get("answers") or []},
+                                   timeout=20)
+                else:
+                    oc_request("/permission/%s/reply" % rid,
+                               {"reply": d.get("reply") or "reject"},
+                               timeout=20)
+                self._send(200, '{"ok":true}')
+            except Exception as e:
+                self._send(502, json.dumps(
+                    {"error": redact(str(e))[:300]},
+                    ensure_ascii=False))
             return
         if self.path == "/new":
             st = load_state()

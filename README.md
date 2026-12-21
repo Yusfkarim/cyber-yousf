@@ -697,3 +697,8 @@ FAILED (handoff-claude-plugin), standing request + verbatim + masked
 secrets (segue), summary+recent (OpenCode compaction), zero-model-call
 pruning (opencode-context-compress), meter/cheap resume
 (context-handoff).
+
+## 3.29
+- Thinking/reasoning collapsed small step card (tap to expand), never raw English message; OpenCode reasoning deltas held until part type known.
+- Question tool renders tappable options (single/multi/custom), answers via /question/{id}/reply; permission.asked card allow/deny.
+- Destructive phone actions (pm clear/uninstall, rm -rf sdcard) refused without confirm=1; model must ask via question tool stating data loss first.

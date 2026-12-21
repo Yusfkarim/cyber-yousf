@@ -248,6 +248,16 @@ public class PhoneBridge {
                 if (q.containsKey("cmd")) cmd = q.get("cmd");
                 if ("app".equals(q.get("via"))) preferShizuku = false;
                 if (cmd.isEmpty()) return "usage: POST /phone/shell body=<host shell command>[&full=1]\n";
+                // 3.29: destructive phone actions never run silently,
+                // even in auto mode: require confirm=1 after the user
+                // explicitly chose proceed in the question card.
+                if (!"1".equals(q.get("confirm"))
+                        && cmd.matches("(?s).*\\b(pm\\s+(clear(?!\\s+--cache-only)|uninstall)|cmd\\s+package\\s+(clear|uninstall)|rm\\s+-rf\\s+/(sdcard|storage)).*"))
+                    return "refused: destructive action - ask the user first "
+                        + "with the question tool, stating what data will "
+                        + "be lost (e.g. clearing WhatsApp data loses chats "
+                        + "unless backed up); only after they choose proceed "
+                        + "retry with confirm=1\n";
                 if ("1".equals(q.get("full"))) {
                     String out = "/storage/emulated/0/Download/cyber-shell-"
                             + System.currentTimeMillis() + ".txt";
