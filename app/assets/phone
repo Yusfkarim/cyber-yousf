@@ -10,7 +10,17 @@ unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 export no_proxy="127.0.0.1,localhost" NO_PROXY="127.0.0.1,localhost"
 cmd="$1"; shift 2>/dev/null
 case "$cmd" in
-  info|battery|network|ip|storage|location|health|wifi|bluetooth|settings|notifications|clipboard)
+  capabilities) cmd="capabilities" ;;
+  owner) exec curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/device-owner"; echo ;;
+  owner-grant) exec curl -s -X POST -H "X-Phone-Token: $TOKEN" "$BASE/phone/device-owner/grant"; echo ;;
+  torch) exec curl -s -X POST -H "X-Phone-Token: $TOKEN" "$BASE/phone/torch?state=${1:-on}"; echo ;;
+  sensors) exec curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/sensors/read?seconds=${1:-2}"; echo ;;
+  telephony) exec curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/telephony"; echo ;;
+  processes) exec curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/processes"; echo ;;
+  logcat) exec curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/logcat?lines=${1:-100}"; echo ;;
+esac
+case "$cmd" in
+  info|battery|network|ip|storage|location|health|wifi|bluetooth|settings|notifications|clipboard|capabilities|telephony|processes|logcat|sensors)
     curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/$cmd"; echo ;;
   wifi-scan) curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/wifi/scan"; echo ;;
   bluetooth-scan) curl -s -H "X-Phone-Token: $TOKEN" "$BASE/phone/bluetooth/scan"; echo ;;

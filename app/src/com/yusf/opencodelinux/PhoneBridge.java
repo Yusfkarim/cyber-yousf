@@ -87,10 +87,13 @@ public class PhoneBridge {
         running = true;
         new Thread(() -> {
             try {
-                server = new ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"));
+                server = new ServerSocket(PORT, 32, InetAddress.getByName("127.0.0.1"));
+                java.util.concurrent.ExecutorService pool =
+                        java.util.concurrent.Executors.newFixedThreadPool(8);
                 while (running) {
                     Socket s = server.accept();
-                    new Thread(() -> handle(s)).start();
+                    try { s.setTcpNoDelay(true); } catch (Exception ignored) { }
+                    pool.execute(() -> handle(s));
                 }
             } catch (IOException ignored) { }
         }, "phone-bridge").start();
@@ -102,9 +105,15 @@ public class PhoneBridge {
     }
 
     private void handle(Socket s) {
+        // v3.22 SPEED: HTTP keep-alive (reuse one connection for many
+        // commands) + buffered reads. 5s idle timeout frees the thread.
         try (Socket sock = s) {
+            sock.setSoTimeout(5000);
             BufferedReader in = new BufferedReader(
-                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8),
+                    16384);
+            while (true) {
+            long t0 = System.nanoTime();
             String requestLine = in.readLine();
             if (requestLine == null) return;
             String[] parts = requestLine.split(" ");
@@ -125,10 +134,13 @@ public class PhoneBridge {
                 }
             }
             StringBuilder body = new StringBuilder();
-            for (int i = 0; i < contentLength; i++) {
-                int c = in.read();
-                if (c < 0) break;
-                body.append((char) c);
+            char[] buf = new char[8192];
+            int remaining = contentLength;
+            while (remaining > 0) {
+                int n = in.read(buf, 0, Math.min(buf.length, remaining));
+                if (n < 0) break;
+                body.append(buf, 0, n);
+                remaining -= n;
             }
 
             String path = rawPath;
@@ -158,13 +170,20 @@ public class PhoneBridge {
                     result = "ERROR: " + e + "\n";
                 }
             }
+            long ms = (System.nanoTime() - t0) / 1_000_000;
             byte[] bytes = result.getBytes(StandardCharsets.UTF_8);
             OutputStream out = sock.getOutputStream();
+            boolean close = "close".equalsIgnoreCase(
+                    headers.getOrDefault("connection", ""));
             out.write(("HTTP/1.1 " + code + " OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                    + "Content-Length: " + bytes.length + "\r\nConnection: close\r\n\r\n")
-                    .getBytes(StandardCharsets.UTF_8));
+                    + "Content-Length: " + bytes.length
+                    + "\r\nX-Bridge-Ms: " + ms
+                    + "\r\nConnection: " + (close ? "close" : "keep-alive")
+                    + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
             out.write(bytes);
             out.flush();
+            if (close) return;
+            }
         } catch (IOException ignored) { }
     }
 
@@ -480,6 +499,331 @@ public class PhoneBridge {
                 context.startActivity(i);
                 return "intent started: " + i + "\n";
             }
+            case "/phone/capabilities":
+                return capabilities();
+            case "/phone/device-owner":
+                return deviceOwnerStatus();
+            case "/phone/device-owner/grant":
+                return grantAuthority();
+            case "/phone/device-owner/revoke": {
+                if (!"1".equals(q.get("confirm")))
+                    return "refused: add confirm=1 to revoke owner authority"
+                            + " (device-admin/device-owner removal attempt via Shizuku)\n";
+                return revokeAuthority("1".equals(q.get("full")));
+            }
+            case "/phone/apps/info": {
+                String pkg = q.getOrDefault("package", body.trim());
+                if (!validPkg(pkg)) return "usage: GET /phone/apps/info?package=com.example\n";
+                return host.hostShell("dumpsys package " + pkg
+                        + " | head -n 80; cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " + pkg, true);
+            }
+            case "/phone/apps/force-stop": {
+                String pkg = q.getOrDefault("package", body.trim());
+                if (!validPkg(pkg)) return "usage: POST /phone/apps/force-stop?package=com.example\n";
+                if (pkg.equals(context.getPackageName()))
+                    return "refused: will not force-stop Cyber Yousf itself\n";
+                return host.hostShell("am force-stop " + pkg + "; echo force-stopped " + pkg, true);
+            }
+            case "/phone/apps/clear-cache": {
+                String pkg = q.getOrDefault("package", body.trim());
+                if (!validPkg(pkg)) return "usage: POST /phone/apps/clear-cache?package=com.example\n";
+                return host.hostShell("pm clear --cache-only " + pkg
+                        + " || cmd package clear-cache " + pkg
+                        + "; echo cache-clear attempted " + pkg, true);
+            }
+            case "/phone/apps/install": {
+                // NEVER silent: opens the system installer UI; user taps Install.
+                String p = q.getOrDefault("path", body.trim());
+                File f = new File(p);
+                if (!f.isFile() || !p.toLowerCase().endsWith(".apk"))
+                    return "usage: POST /phone/apps/install?path=/storage/emulated/0/app.apk"
+                            + " (opens installer UI; user must tap Install - never silent)\n";
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(Uri.fromFile(f),
+                        "application/vnd.android.package-archive");
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                context.startActivity(i);
+                return "installer UI opened for " + p
+                        + " - tap Install on the phone to confirm (never silent)\n";
+            }
+            case "/phone/settings/get": {
+                String ns = q.getOrDefault("ns", "system");
+                String key = q.getOrDefault("key", "");
+                if (!validNs(ns) || !validKey(key))
+                    return "usage: GET /phone/settings/get?ns=system|secure|global&key=screen_brightness\n";
+                return host.hostShell("settings get " + ns + " " + key, true);
+            }
+            case "/phone/settings/set": {
+                String ns = q.getOrDefault("ns", "system");
+                String key = q.getOrDefault("key", "");
+                String value = q.getOrDefault("value", body.trim());
+                if (!validNs(ns) || !validKey(key) || !validValue(value))
+                    return "usage: POST /phone/settings/set?ns=system|secure|global&key=screen_brightness&value=128"
+                            + " (secure/global need Shizuku/root)\n";
+                return host.hostShell("settings put " + ns + " " + key + " " + value
+                        + "; settings get " + ns + " " + key, true);
+            }
+            case "/phone/display": {
+                StringBuilder sb = new StringBuilder();
+                if (q.containsKey("brightness")) {
+                    int b = clampInt(q.get("brightness"), 0, 255, -1);
+                    if (b < 0) return "usage: POST /phone/display?brightness=0..255&timeout=ms&rotation=0..3\n";
+                    sb.append(host.hostShell("settings put system screen_brightness_mode 0;"
+                            + " settings put system screen_brightness " + b
+                            + "; settings get system screen_brightness", true));
+                }
+                if (q.containsKey("timeout")) {
+                    int t = clampInt(q.get("timeout"), 5000, 1800000, -1);
+                    if (t < 0) return "timeout must be 5000..1800000 ms\n";
+                    sb.append(host.hostShell("settings put system screen_off_timeout " + t
+                            + "; settings get system screen_off_timeout", true));
+                }
+                if (q.containsKey("rotation")) {
+                    int r = clampInt(q.get("rotation"), 0, 3, -1);
+                    if (r < 0) return "rotation must be 0..3\n";
+                    sb.append(host.hostShell("settings put system accelerometer_rotation 0;"
+                            + " settings put system user_rotation " + r
+                            + "; settings get system user_rotation", true));
+                }
+                if (sb.length() == 0)
+                    return "usage: POST /phone/display?brightness=0..255&timeout=ms&rotation=0..3\n";
+                return sb.toString();
+            }
+            case "/phone/volume": {
+                android.media.AudioManager am = (android.media.AudioManager)
+                        context.getSystemService(Context.AUDIO_SERVICE);
+                if (am == null) return "no AudioManager\n";
+                String stream = q.getOrDefault("stream", "music");
+                int st = stream.equals("ring") ? android.media.AudioManager.STREAM_RING
+                        : stream.equals("alarm") ? android.media.AudioManager.STREAM_ALARM
+                        : stream.equals("notification") ? android.media.AudioManager.STREAM_NOTIFICATION
+                        : android.media.AudioManager.STREAM_MUSIC;
+                if (q.containsKey("level")) {
+                    int lvl = clampInt(q.get("level"), 0, am.getStreamMaxVolume(st), -1);
+                    if (lvl < 0) return "level must be 0.." + am.getStreamMaxVolume(st) + "\n";
+                    am.setStreamVolume(st, lvl, 0);
+                }
+                return "stream=" + stream + " level=" + am.getStreamVolume(st)
+                        + " max=" + am.getStreamMaxVolume(st) + "\n";
+            }
+            case "/phone/torch": {
+                String state = q.getOrDefault("state", body.trim());
+                if (!state.equals("on") && !state.equals("off"))
+                    return "usage: POST /phone/torch?state=on|off\n";
+                android.hardware.camera2.CameraManager cm =
+                        (android.hardware.camera2.CameraManager)
+                                context.getSystemService(Context.CAMERA_SERVICE);
+                if (cm == null) return "no CameraManager\n";
+                for (String id : cm.getCameraIdList()) {
+                    android.hardware.camera2.CameraCharacteristics ch =
+                            cm.getCameraCharacteristics(id);
+                    Boolean flash = ch.get(android.hardware.camera2
+                            .CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                    if (flash != null && flash) {
+                        cm.setTorchMode(id, state.equals("on"));
+                        return "torch " + state + " (camera " + id + ")\n";
+                    }
+                }
+                return "no flash unit found\n";
+            }
+            case "/phone/vibrate": {
+                int ms = clampInt(q.getOrDefault("ms", "300"), 1, 5000, 300);
+                android.os.Vibrator vib = (android.os.Vibrator)
+                        context.getSystemService(Context.VIBRATOR_SERVICE);
+                if (vib == null) return "no vibrator\n";
+                if (Build.VERSION.SDK_INT >= 26) {
+                    vib.vibrate(android.os.VibrationEffect.createOneShot(ms,
+                            android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                } else {
+                    vib.vibrate(ms);
+                }
+                return "vibrated " + ms + "ms\n";
+            }
+            case "/phone/wallpaper": {
+                String p = q.getOrDefault("path", body.trim());
+                File f = new File(p);
+                if (!f.isFile()) return "usage: POST /phone/wallpaper?path=/storage/emulated/0/pic.jpg\n";
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    android.app.WallpaperManager.getInstance(context).setStream(fis);
+                }
+                return "wallpaper set from " + p + "\n";
+            }
+            case "/phone/sensors/read":
+                return sensorsRead(clampInt(q.getOrDefault("seconds", "2"), 1, 5, 2));
+            case "/phone/telephony":
+                return telephonyInfo();
+            case "/phone/processes":
+                return host.hostShell("ps -A -o PID,PPID,USER,NAME 2>/dev/null | head -n 60"
+                        + " || ps | head -n 60", true);
+            case "/phone/logcat": {
+                int lines = clampInt(q.getOrDefault("lines", "100"), 1, 500, 100);
+                return host.hostShell("logcat -d -t " + lines, true);
+            }
+            case "/phone/files/mkdir": {
+                String p = q.getOrDefault("path", body.trim());
+                File f = sdcardFile(p);
+                if (f == null) return "path must be under /storage/emulated/0\n";
+                return "mkdir " + p + " -> " + (f.isDirectory() || f.mkdirs()) + "\n";
+            }
+            case "/phone/files/move": {
+                File from = sdcardFile(q.getOrDefault("from", ""));
+                File to = sdcardFile(q.getOrDefault("to", ""));
+                if (from == null || to == null || !from.exists())
+                    return "usage: POST /phone/files/move?from=/storage/emulated/0/a&to=/storage/emulated/0/b (both under sdcard)\n";
+                if (to.getParentFile() != null) to.getParentFile().mkdirs();
+                return "move -> " + from.renameTo(to) + " " + to.getPath() + "\n";
+            }
+            case "/phone/files/delete": {
+                File f = sdcardFile(q.getOrDefault("path", body.trim()));
+                if (f == null || !f.exists())
+                    return "usage: POST /phone/files/delete?path=/storage/emulated/0/x&confirm=1 (sdcard only)\n";
+                if (!"1".equals(q.get("confirm")))
+                    return "refused: add confirm=1 to delete " + f.getPath() + "\n";
+                return "deleted " + f.getPath() + " -> " + deleteTree(f) + "\n";
+            }
+            case "/phone/media": {
+                String kind = q.getOrDefault("kind", "images");
+                int limit = clampInt(q.getOrDefault("limit", "30"), 1, 200, 30);
+                return mediaList(kind, limit);
+            }
+            case "/phone/sms/list":
+                return smsList(clampInt(q.getOrDefault("limit", "30"), 1, 200, 30));
+            case "/phone/calls":
+                return callsList(clampInt(q.getOrDefault("limit", "30"), 1, 200, 30));
+            case "/phone/calendar":
+                return calendarList(clampInt(q.getOrDefault("limit", "30"), 1, 200, 30));
+            case "/phone/alarm": {
+                int hour = clampInt(q.getOrDefault("hour", "-1"), 0, 23, -1);
+                int minute = clampInt(q.getOrDefault("minute", "0"), 0, 59, -1);
+                if (hour < 0 || minute < 0)
+                    return "usage: POST /phone/alarm?hour=7&minute=30&label=wake\n";
+                Intent i = new Intent(android.provider.AlarmClock.ACTION_SET_ALARM)
+                        .putExtra(android.provider.AlarmClock.EXTRA_HOUR, hour)
+                        .putExtra(android.provider.AlarmClock.EXTRA_MINUTES, minute)
+                        .putExtra(android.provider.AlarmClock.EXTRA_MESSAGE,
+                                q.getOrDefault("label", "Cyber Yousf"))
+                        .putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, false)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(i);
+                return "alarm UI opened " + hour + ":" + minute + " (confirm on phone)\n";
+            }
+            case "/phone/timer": {
+                int secs = clampInt(q.getOrDefault("seconds", "-1"), 1, 86400, -1);
+                if (secs < 0) return "usage: POST /phone/timer?seconds=300&label=tea\n";
+                Intent i = new Intent(android.provider.AlarmClock.ACTION_SET_TIMER)
+                        .putExtra(android.provider.AlarmClock.EXTRA_LENGTH, secs)
+                        .putExtra(android.provider.AlarmClock.EXTRA_MESSAGE,
+                                q.getOrDefault("label", "Cyber Yousf"))
+                        .putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, false)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(i);
+                return "timer UI opened " + secs + "s (confirm on phone)\n";
+            }
+            case "/phone/open-url": {
+                String url = q.getOrDefault("url", body.trim());
+                if (!url.startsWith("http://") && !url.startsWith("https://"))
+                    return "usage: POST /phone/open-url?url=https://example.com\n";
+                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(i);
+                return "opened " + url + "\n";
+            }
+            case "/phone/share": {
+                String text = q.getOrDefault("text", body);
+                if (text.isEmpty()) return "usage: POST /phone/share body=text\n";
+                Intent i = new Intent(Intent.ACTION_SEND)
+                        .setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, text)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(Intent.createChooser(i, "Share")
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return "share chooser opened on phone\n";
+            }
+            case "/phone/ui/text": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                return "window=" + svc.windowPackage() + "\n" + svc.dumpText();
+            }
+            case "/phone/ui/click": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                String text = q.getOrDefault("text", body.trim());
+                if (text.isEmpty()) return "usage: POST /phone/ui/click?text=OK\n";
+                String before = svc.windowPackage();
+                boolean ok = svc.clickTextFast(text);
+                // verify after execution (fast, no blind retry)
+                try { Thread.sleep(250); } catch (InterruptedException ignored) { }
+                return "click \"" + text + "\" -> " + ok
+                        + " windowBefore=" + before
+                        + " windowAfter=" + svc.windowPackage()
+                        + " stillVisible=" + svc.hasText(text) + "\n";
+            }
+            case "/phone/ui/clickxy": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                int x = clampInt(q.getOrDefault("x", "-1"), 0, 10000, -1);
+                int y = clampInt(q.getOrDefault("y", "-1"), 0, 10000, -1);
+                if (x < 0 || y < 0)
+                    return "usage: POST /phone/ui/clickxy?x=540&y=1200[&long=1]\n";
+                boolean ok = svc.clickXy(x, y, "1".equals(q.get("long")));
+                try { Thread.sleep(250); } catch (InterruptedException ignored) { }
+                return "clickxy " + x + "," + y + " -> " + ok
+                        + " windowAfter=" + svc.windowPackage() + "\n";
+            }
+            case "/phone/ui/swipe": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                int x1 = clampInt(q.getOrDefault("x1", "-1"), 0, 10000, -1);
+                int y1 = clampInt(q.getOrDefault("y1", "-1"), 0, 10000, -1);
+                int x2 = clampInt(q.getOrDefault("x2", "-1"), 0, 10000, -1);
+                int y2 = clampInt(q.getOrDefault("y2", "-1"), 0, 10000, -1);
+                int ms = clampInt(q.getOrDefault("ms", "300"), 50, 2000, 300);
+                if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0)
+                    return "usage: POST /phone/ui/swipe?x1=&y1=&x2=&y2=&ms=300\n";
+                return "swipe -> " + svc.swipe(x1, y1, x2, y2, ms)
+                        + " windowAfter=" + svc.windowPackage() + "\n";
+            }
+            case "/phone/ui/wait": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                String text = q.getOrDefault("text", "");
+                int secs = clampInt(q.getOrDefault("seconds", "10"), 1, 60, 10);
+                if (text.isEmpty()) return "usage: GET /phone/ui/wait?text=OK&seconds=10\n";
+                long t0 = System.currentTimeMillis();
+                boolean found = svc.waitText(text, secs);
+                return "wait \"" + text + "\" -> " + found + " in "
+                        + (System.currentTimeMillis() - t0) + "ms window="
+                        + svc.windowPackage() + "\n";
+            }
+            case "/phone/batch": {
+                // Parallel READ-ONLY batch: body lines are GET paths.
+                // Writes/destructive actions are refused here (run singly,
+                // verify each). Safe parallelism only.
+                String[] lines = body.split("\n");
+                java.util.List<java.util.concurrent.Future<String>> futs =
+                        new java.util.ArrayList<>();
+                java.util.concurrent.ExecutorService pool =
+                        java.util.concurrent.Executors.newFixedThreadPool(4);
+                for (String rawLine : lines) {
+                    final String p = rawLine.trim();
+                    if (p.isEmpty()) continue;
+                    futs.add(pool.submit(() -> {
+                        try { return "== " + p + " ==\n" + batchOne(p); }
+                        catch (Exception e) { return "== " + p + " ==\nERROR " + e + "\n"; }
+                    }));
+                }
+                StringBuilder sb = new StringBuilder();
+                for (java.util.concurrent.Future<String> f : futs) {
+                    try { sb.append(f.get(30, TimeUnit.SECONDS)); }
+                    catch (Exception e) { sb.append("batch item timeout/error: ")
+                            .append(e).append('\n'); }
+                }
+                pool.shutdownNow();
+                return sb.length() == 0
+                        ? "usage: POST /phone/batch body=one read-only GET path per line\n"
+                        : sb.toString();
+            }
             default:
                 return "Phone bridge (HOST Android, not proot). Endpoints:\n"
                         + "GET  /phone/health\nGET  /phone/info\n"
@@ -514,9 +858,55 @@ public class PhoneBridge {
                         + "GET  /phone/sensors /phone/nfc /phone/usb /phone/notifications/list\n"
                         + "POST /phone/sms/send?to=&text=  POST /phone/call?number=  GET /phone/contacts?filter=\n"
                         + "POST /phone/camera  POST /phone/vpn?state=prepare|start|stop\n"
+                        + "v3.22 authority: GET /phone/capabilities /phone/device-owner  POST /phone/device-owner/grant (Shizuku pm grant+appops+a11y+listener+admin+owner attempt)  POST /phone/device-owner/revoke?confirm=1[&full=1]\n"
+                        + "GET /phone/apps/info?package=  POST /phone/apps/force-stop?package= /phone/apps/clear-cache?package= /phone/apps/install?path= (installer UI, never silent)\n"
+                        + "GET /phone/settings/get?ns=&key=  POST /phone/settings/set?ns=&key=&value= /phone/display?brightness=&timeout=&rotation= /phone/volume?stream=&level=\n"
+                        + "POST /phone/torch?state=on|off /phone/vibrate?ms= /phone/wallpaper?path=  GET /phone/sensors/read?seconds= /phone/telephony /phone/processes /phone/logcat?lines=\n"
+                        + "POST /phone/files/mkdir|move|delete?confirm=1 (sdcard only)  GET /phone/media?kind=images|video|audio /phone/sms/list /phone/calls /phone/calendar\n"
+                        + "FAST UI: GET /phone/ui/text /phone/ui/wait?text=&seconds=  POST /phone/ui/click?text= /phone/ui/clickxy?x=&y= /phone/ui/swipe?x1=&y1=&x2=&y2= (verified after)\n"
+                        + "POST /phone/batch body=read-only GET paths, one per line (parallel, writes refused)\n"
+                        + "POST /phone/alarm?hour=&minute= /phone/timer?seconds= /phone/open-url?url= /phone/share body=text\n"
                         + "Auth: header X-Phone-Token (token in /root/work/PHONE.md)\n";
         }
     }
+
+    private String a11yOff() {
+        return "accessibility service NOT enabled. Open Settings > Accessibility > "
+                + "OpenCode Linux and enable it (Access tab), or POST "
+                + "/phone/device-owner/grant via Shizuku.\n";
+    }
+
+    private static final java.util.Set<String> BATCH_OK =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "/phone/health", "/phone/info", "/phone/capabilities",
+                    "/phone/battery", "/phone/storage", "/phone/network",
+                    "/phone/wifi", "/phone/bluetooth", "/phone/settings",
+                    "/phone/apps", "/phone/location", "/phone/sensors",
+                    "/phone/telephony", "/phone/processes", "/phone/ui/text"));
+
+    private String batchOne(String p) throws Exception {
+        String path = p;
+        Map<String, String> q = new HashMap<>();
+        int qi = p.indexOf('?');
+        if (qi >= 0) {
+            path = p.substring(0, qi);
+            for (String pair : p.substring(qi + 1).split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq > 0) q.put(URLDecoder.decode(pair.substring(0, eq), "UTF-8"),
+                        URLDecoder.decode(pair.substring(eq + 1), "UTF-8"));
+            }
+        }
+        if (!BATCH_OK.contains(path)) {
+            return "refused in batch (read-only allowlist only; run writes "
+                    + "singly and verify): " + path + "\n";
+        }
+        return route("GET", path, q, "");
+    }
+
+    // short-TTL cache for expensive read-only lists (speed, still fresh)
+    private volatile String appsCacheKey = "";
+    private volatile String appsCacheVal = "";
+    private volatile long appsCacheTs = 0;
 
     private String info() {
         StringBuilder sb = new StringBuilder();
@@ -531,6 +921,11 @@ public class PhoneBridge {
     }
 
     private String listApps(String filter) {
+        long now = System.currentTimeMillis();
+        if (filter.equals(appsCacheKey) && now - appsCacheTs < 5000
+                && !appsCacheVal.isEmpty()) {
+            return appsCacheVal;
+        }
         PackageManager pm = context.getPackageManager();
         List<ApplicationInfo> apps = pm.getInstalledApplications(0);
         StringBuilder sb = new StringBuilder();
@@ -543,7 +938,10 @@ public class PhoneBridge {
                     .append((a.flags & ApplicationInfo.FLAG_SYSTEM) != 0 ? "\t[system]" : "")
                     .append('\n');
         }
-        return sb.toString();
+        appsCacheKey = filter;
+        appsCacheVal = sb.toString();
+        appsCacheTs = System.currentTimeMillis();
+        return appsCacheVal;
     }
 
     private String launchApp(String pkg) {
@@ -971,6 +1369,390 @@ public class PhoneBridge {
     }
 
 
+
+
+    // ---- v3.22: much more Android authority (permissions/Shizuku/root) ----
+    private static boolean validPkg(String p) {
+        return p != null && p.matches("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+");
+    }
+    private static boolean validNs(String ns) {
+        return "system".equals(ns) || "secure".equals(ns) || "global".equals(ns);
+    }
+    private static boolean validKey(String k) {
+        return k != null && k.matches("[a-zA-Z0-9_.-]{1,80}");
+    }
+    private static boolean validValue(String v) {
+        return v != null && v.matches("[a-zA-Z0-9_.,:+-]{1,120}");
+    }
+    private static int clampInt(String s, int lo, int hi, int dflt) {
+        try {
+            int v = Integer.parseInt(String.valueOf(s).trim());
+            return (v < lo || v > hi) ? dflt : v;
+        } catch (Exception e) { return dflt; }
+    }
+    private File sdcardFile(String p) {
+        try {
+            if (p == null || p.isEmpty()) return null;
+            File base = new File("/storage/emulated/0").getCanonicalFile();
+            File f = new File(p).getCanonicalFile();
+            String bp = base.getPath(), fp = f.getPath();
+            if (fp.equals(bp)) return null; // never the sdcard root itself
+            return fp.startsWith(bp + "/") ? f : null;
+        } catch (Exception e) { return null; }
+    }
+    private boolean deleteTree(File f) {
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteTree(k);
+        }
+        return f.delete();
+    }
+
+    public String capabilities() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Cyber Yousf Android authority (v3.22)\n");
+        sb.append("shizuku: ").append(host.shizukuStatus()).append('\n');
+        sb.append(deviceOwnerStatus());
+        sb.append("accessibility: ").append(PhoneAccessibilityService.instance != null
+                ? "enabled" : "not enabled").append('\n');
+        sb.append("notificationListener: ")
+                .append(PhoneNotificationListener.instance != null
+                        ? "enabled" : "not enabled").append('\n');
+        sb.append("canDrawOverlays=").append(Settings.canDrawOverlays(context)).append('\n');
+        sb.append("canWriteSettings=").append(Settings.System.canWrite(context)).append('\n');
+        if (Build.VERSION.SDK_INT >= 26) {
+            sb.append("canRequestPackageInstalls=")
+                    .append(context.getPackageManager().canRequestPackageInstalls())
+                    .append(" (installer UI only, never silent)\n");
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            sb.append("allFilesAccess=")
+                    .append(Environment.isExternalStorageManager()).append('\n');
+        }
+        sb.append("permissions:\n").append(host.permissionsStatus());
+        sb.append("Grant more: POST /phone/device-owner/grant (Shizuku pm grant + appops"
+                + " + accessibility/notification listener + device-admin + device-owner attempt)\n");
+        sb.append("Limits: no silent install/open without user tap, no bypassing Android"
+                + " security, fake root (proot) is not device root.\n");
+        return sb.toString();
+    }
+
+    public String deviceOwnerStatus() {
+        String pkg = context.getPackageName();
+        StringBuilder sb = new StringBuilder();
+        try {
+            android.app.admin.DevicePolicyManager dpm =
+                    (android.app.admin.DevicePolicyManager)
+                            context.getSystemService(Context.DEVICE_POLICY_SERVICE);
+            ComponentName admin = new ComponentName(context, AdminReceiver.class);
+            if (dpm != null) {
+                sb.append("deviceOwner=").append(dpm.isDeviceOwnerApp(pkg)).append('\n');
+                sb.append("profileOwner=").append(dpm.isProfileOwnerApp(pkg)).append('\n');
+                sb.append("deviceAdminActive=").append(dpm.isAdminActive(admin)).append('\n');
+            }
+        } catch (Exception e) {
+            sb.append("deviceOwner check error: ").append(e).append('\n');
+        }
+        sb.append(host.hostShell("dpm list-owners; echo ---; id", true));
+        return sb.toString();
+    }
+
+    /**
+     * Grant everything Shizuku shell (uid 2000) / root can grant, then
+     * ATTEMPT dpm set-device-owner and report the exact result.
+     * Honest limit: Android normally blocks set-device-owner on an
+     * already-set-up phone with accounts (provisioning is a setup-time
+     * flow). No security bypass / factory-reset tricks are used.
+     */
+    public String grantAuthority() {
+        String pkg = context.getPackageName();
+        String admin = pkg + "/com.yusf.opencodelinux.AdminReceiver";
+        String a11y = pkg + "/com.yusf.opencodelinux.PhoneAccessibilityService";
+        String listener = pkg + "/com.yusf.opencodelinux.PhoneNotificationListener";
+        // merge accessibility services instead of overwriting others
+        String cur = Settings.Secure.getString(context.getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        String merged = (cur == null || cur.isEmpty()) ? a11y
+                : (cur.contains(a11y) ? cur : cur + ":" + a11y);
+        String[] perms = {
+                "android.permission.ACCESS_FINE_LOCATION",
+                "android.permission.ACCESS_COARSE_LOCATION",
+                "android.permission.ACCESS_BACKGROUND_LOCATION",
+                "android.permission.CAMERA",
+                "android.permission.RECORD_AUDIO",
+                "android.permission.READ_CONTACTS",
+                "android.permission.WRITE_CONTACTS",
+                "android.permission.READ_CALENDAR",
+                "android.permission.WRITE_CALENDAR",
+                "android.permission.READ_SMS",
+                "android.permission.SEND_SMS",
+                "android.permission.RECEIVE_SMS",
+                "android.permission.READ_PHONE_STATE",
+                "android.permission.READ_PHONE_NUMBERS",
+                "android.permission.CALL_PHONE",
+                "android.permission.READ_CALL_LOG",
+                "android.permission.ANSWER_PHONE_CALLS",
+                "android.permission.BODY_SENSORS",
+                "android.permission.ACTIVITY_RECOGNITION",
+                "android.permission.POST_NOTIFICATIONS",
+                "android.permission.NEARBY_WIFI_DEVICES",
+                "android.permission.BLUETOOTH_CONNECT",
+                "android.permission.BLUETOOTH_SCAN",
+                "android.permission.BLUETOOTH_ADVERTISE",
+                "android.permission.READ_MEDIA_IMAGES",
+                "android.permission.READ_MEDIA_VIDEO",
+                "android.permission.READ_MEDIA_AUDIO",
+                "android.permission.ACCESS_MEDIA_LOCATION",
+                "android.permission.GET_ACCOUNTS",
+        };
+        StringBuilder cmd = new StringBuilder();
+        cmd.append("echo == whoami ==; id; ");
+        cmd.append("echo == pm grant runtime permissions ==; ");
+        for (String p : perms) {
+            cmd.append("pm grant ").append(pkg).append(' ').append(p)
+                    .append(" 2>&1 | head -n 1; ");
+        }
+        cmd.append("echo == appops allow ==; ");
+        String[] ops = {"MANAGE_EXTERNAL_STORAGE", "SYSTEM_ALERT_WINDOW",
+                "WRITE_SETTINGS", "GET_USAGE_STATS", "REQUEST_INSTALL_PACKAGES",
+                "ACCESS_NOTIFICATIONS", "SCHEDULE_EXACT_ALARM",
+                "MANAGE_MEDIA", "ACCESS_RESTRICTED_SETTINGS"};
+        for (String op : ops) {
+            cmd.append("cmd appops set ").append(pkg).append(' ').append(op)
+                    .append(" allow 2>&1 | head -n 1; ");
+        }
+        cmd.append("echo == accessibility + notification listener ==; ");
+        cmd.append("settings put secure enabled_accessibility_services ")
+                .append(merged).append("; ");
+        cmd.append("settings put secure accessibility_enabled 1; ");
+        cmd.append("cmd notification allow_listener ").append(listener)
+                .append(" 2>&1 | head -n 2; ");
+        cmd.append("echo == device admin ==; ");
+        cmd.append("dpm set-active-admin ").append(admin).append(" 2>&1; ");
+        cmd.append("echo == device owner attempt ==; ");
+        cmd.append("dpm set-device-owner ").append(admin).append(" 2>&1; ");
+        cmd.append("echo == owners after ==; dpm list-owners; ");
+        String out = host.hostShell(cmd.toString(), true);
+        return "Grant authority via Shizuku/root (v3.22)\n" + out
+                + "\n" + deviceOwnerStatus()
+                + "HONEST LIMIT: device-owner provisioning is normally only allowed"
+                + " during first setup / on a phone with no accounts; Android blocks"
+                + " dpm set-device-owner on an already-set-up phone (exact error above"
+                + " if so). Cyber Yousf does not bypass Android security and does not"
+                + " use factory-reset tricks. Everything Shizuku can grant (permissions,"
+                + " appops, accessibility, notification listener, device-admin) was"
+                + " attempted above with its exact result.\n";
+    }
+
+    /**
+     * Revoke owner authority via Shizuku/root: remove device-admin and
+     * attempt to clear device-owner, exact results reported. Android may
+     * refuse clearing a real device owner outside provisioning rules;
+     * no security bypass is used. full=true also resets appops and
+     * removes our accessibility/notification-listener entries.
+     */
+    public String revokeAuthority(boolean full) {
+        String pkg = context.getPackageName();
+        String admin = pkg + "/com.yusf.opencodelinux.AdminReceiver";
+        String a11y = pkg + "/com.yusf.opencodelinux.PhoneAccessibilityService";
+        String listener = pkg + "/com.yusf.opencodelinux.PhoneNotificationListener";
+        StringBuilder cmd = new StringBuilder();
+        cmd.append("echo == owners before ==; dpm list-owners; ");
+        cmd.append("echo == remove device admin ==; ");
+        cmd.append("dpm remove-active-admin ").append(admin).append(" 2>&1; ");
+        cmd.append("echo == clear device owner attempts ==; ");
+        cmd.append("dpm clear-device-owner 2>&1; ");
+        cmd.append("cmd device_policy clear-device-owner 2>&1 | head -n 3; ");
+        if (full) {
+            cmd.append("echo == appops reset + listener/a11y remove ==; ");
+            cmd.append("cmd appops reset ").append(pkg).append(" 2>&1 | head -n 2; ");
+            cmd.append("cmd notification disallow_listener ").append(listener)
+                    .append(" 2>&1 | head -n 2; ");
+            String cur = Settings.Secure.getString(context.getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (cur != null && cur.contains(a11y)) {
+                String cleaned = cur.replace(a11y, "").replace("::", ":");
+                if (cleaned.startsWith(":")) cleaned = cleaned.substring(1);
+                if (cleaned.endsWith(":"))
+                    cleaned = cleaned.substring(0, cleaned.length() - 1);
+                cmd.append("settings put secure enabled_accessibility_services ")
+                        .append(cleaned.isEmpty() ? "null" : cleaned).append("; ");
+            }
+        }
+        cmd.append("echo == owners after ==; dpm list-owners; ");
+        String out = host.hostShell(cmd.toString(), true);
+        return "Revoke owner authority via Shizuku/root (v3.22, full=" + full + ")\n"
+                + out + "\n" + deviceOwnerStatus()
+                + "Note: if Android refuses to clear a real device owner, the exact"
+                + " error is above; removal then needs the normal Settings/device-owner"
+                + " flow. No security bypass is used.\n";
+    }
+
+    private String sensorsRead(int seconds) throws Exception {
+        android.hardware.SensorManager sm = (android.hardware.SensorManager)
+                context.getSystemService(Context.SENSOR_SERVICE);
+        if (sm == null) return "no SensorManager\n";
+        final java.util.Map<String, String> latest =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        android.hardware.SensorEventListener listener =
+                new android.hardware.SensorEventListener() {
+                    @Override public void onSensorChanged(
+                            android.hardware.SensorEvent e) {
+                        StringBuilder v = new StringBuilder();
+                        for (int i = 0; i < Math.min(3, e.values.length); i++) {
+                            if (i > 0) v.append(',');
+                            v.append(String.format(java.util.Locale.US,
+                                    "%.3f", e.values[i]));
+                        }
+                        latest.put(e.sensor.getName(), v.toString());
+                    }
+                    @Override public void onAccuracyChanged(
+                            android.hardware.Sensor s, int a) { }
+                };
+        int[] types = {android.hardware.Sensor.TYPE_ACCELEROMETER,
+                android.hardware.Sensor.TYPE_GYROSCOPE,
+                android.hardware.Sensor.TYPE_LIGHT,
+                android.hardware.Sensor.TYPE_PROXIMITY,
+                android.hardware.Sensor.TYPE_MAGNETIC_FIELD,
+                android.hardware.Sensor.TYPE_PRESSURE,
+                android.hardware.Sensor.TYPE_STEP_COUNTER};
+        int registered = 0;
+        for (int t : types) {
+            android.hardware.Sensor s = sm.getDefaultSensor(t);
+            if (s != null && sm.registerListener(listener, s,
+                    android.hardware.SensorManager.SENSOR_DELAY_NORMAL)) {
+                registered++;
+            }
+        }
+        Thread.sleep(seconds * 1000L);
+        sm.unregisterListener(listener);
+        StringBuilder sb = new StringBuilder();
+        sb.append("sensorsRegistered=").append(registered)
+                .append(" sampledSeconds=").append(seconds).append('\n');
+        for (java.util.Map.Entry<String, String> e : latest.entrySet()) {
+            sb.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+        }
+        if (latest.isEmpty()) sb.append("no samples (sensor permission / hardware?)\n");
+        return sb.toString();
+    }
+
+    private String telephonyInfo() {
+        StringBuilder sb = new StringBuilder();
+        TelephonyManager tm = (TelephonyManager)
+                context.getSystemService(Context.TELEPHONY_SERVICE);
+        if (tm != null) {
+            sb.append("operator=").append(tm.getNetworkOperatorName()).append('\n');
+            sb.append("simOperator=").append(tm.getSimOperatorName()).append('\n');
+            sb.append("simState=").append(tm.getSimState()).append('\n');
+            sb.append("phoneType=").append(tm.getPhoneType()).append('\n');
+            sb.append("dataState=").append(tm.getDataState()).append('\n');
+            sb.append("networkRoaming=").append(tm.isNetworkRoaming()).append('\n');
+            try {
+                sb.append("dataNetworkType=").append(tm.getDataNetworkType()).append('\n');
+            } catch (Exception ignored) { }
+        }
+        sb.append(host.hostShell(
+                "getprop gsm.operator.alpha; getprop gsm.network.type;"
+                + " getprop gsm.sim.state; dumpsys telephony.registry"
+                + " | grep -m 5 -i signal", true));
+        return sb.toString();
+    }
+
+    private String mediaList(String kind, int limit) {
+        android.net.Uri uri;
+        if (kind.equals("video")) uri = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+        else if (kind.equals("audio")) uri = android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+        else uri = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+        StringBuilder sb = new StringBuilder();
+        android.database.Cursor c = context.getContentResolver().query(uri,
+                new String[]{android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                        android.provider.MediaStore.MediaColumns.DATA,
+                        android.provider.MediaStore.MediaColumns.SIZE},
+                null, null, android.provider.MediaStore.MediaColumns.DATE_ADDED + " DESC");
+        if (c != null) {
+            int n = 0;
+            while (c.moveToNext() && n < limit) {
+                sb.append(c.getString(0)).append('\t').append(c.getLong(2))
+                        .append('\t').append(c.getString(1)).append('\n');
+                n++;
+            }
+            c.close();
+        }
+        return sb.length() == 0
+                ? "no media found (grant media permission / all-files in Access)\n"
+                : sb.toString();
+    }
+
+    private String smsList(int limit) {
+        if (!hasPerm(Manifest.permission.READ_SMS))
+            return "READ_SMS not granted (Access tab, or POST /phone/device-owner/grant via Shizuku)\n";
+        StringBuilder sb = new StringBuilder();
+        android.database.Cursor c = context.getContentResolver().query(
+                Uri.parse("content://sms/inbox"),
+                new String[]{"address", "body", "date"}, null, null, "date DESC");
+        if (c != null) {
+            int n = 0;
+            while (c.moveToNext() && n < limit) {
+                String body = c.getString(1);
+                if (body != null && body.length() > 200) body = body.substring(0, 200);
+                sb.append(new java.util.Date(c.getLong(2))).append('\t')
+                        .append(c.getString(0)).append('\t').append(body).append('\n');
+                n++;
+            }
+            c.close();
+        }
+        return sb.length() == 0 ? "no SMS in inbox\n" : sb.toString();
+    }
+
+    private String callsList(int limit) {
+        if (!hasPerm(Manifest.permission.READ_CALL_LOG))
+            return "READ_CALL_LOG not granted (Access tab, or POST /phone/device-owner/grant via Shizuku)\n";
+        StringBuilder sb = new StringBuilder();
+        android.database.Cursor c = context.getContentResolver().query(
+                android.provider.CallLog.Calls.CONTENT_URI,
+                new String[]{android.provider.CallLog.Calls.NUMBER,
+                        android.provider.CallLog.Calls.TYPE,
+                        android.provider.CallLog.Calls.DATE,
+                        android.provider.CallLog.Calls.DURATION},
+                null, null, android.provider.CallLog.Calls.DATE + " DESC");
+        if (c != null) {
+            int n = 0;
+            while (c.moveToNext() && n < limit) {
+                sb.append(new java.util.Date(c.getLong(2))).append('\t')
+                        .append(c.getString(0)).append("\ttype=").append(c.getInt(1))
+                        .append("\tdur=").append(c.getLong(3)).append("s\n");
+                n++;
+            }
+            c.close();
+        }
+        return sb.length() == 0 ? "no call log entries\n" : sb.toString();
+    }
+
+    private String calendarList(int limit) {
+        if (!hasPerm(Manifest.permission.READ_CALENDAR))
+            return "READ_CALENDAR not granted (Access tab, or POST /phone/device-owner/grant via Shizuku)\n";
+        StringBuilder sb = new StringBuilder();
+        long now = System.currentTimeMillis();
+        android.database.Cursor c = context.getContentResolver().query(
+                android.provider.CalendarContract.Events.CONTENT_URI,
+                new String[]{android.provider.CalendarContract.Events.TITLE,
+                        android.provider.CalendarContract.Events.DTSTART,
+                        android.provider.CalendarContract.Events.EVENT_LOCATION},
+                android.provider.CalendarContract.Events.DTSTART + " >= ?",
+                new String[]{String.valueOf(now)},
+                android.provider.CalendarContract.Events.DTSTART + " ASC");
+        if (c != null) {
+            int n = 0;
+            while (c.moveToNext() && n < limit) {
+                sb.append(new java.util.Date(c.getLong(1))).append('\t')
+                        .append(c.getString(0)).append('\t')
+                        .append(c.getString(2)).append('\n');
+                n++;
+            }
+            c.close();
+        }
+        return sb.length() == 0 ? "no upcoming calendar events\n" : sb.toString();
+    }
 
     // ---- Cyber Yousf netid (v1.4): in-app virtual identity + proxy ----
     private static boolean validIpB(String ip) {

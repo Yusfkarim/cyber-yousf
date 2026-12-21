@@ -118,6 +118,7 @@ public class MainActivity extends Activity {
     private TextView accessView;
     private EditText virtMacInput, jarvisKeyInput;
     private TextView macCurrentView, macStatusView, shizukuStatusView, mtStatusView;
+    private TextView ownerStatusView;
     private EditText mtTokenInput;
     private ScrollView promptScroll;
     private EditText promptInput;
@@ -193,6 +194,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // v3.22 keyboard rule: soft keyboard opens ONLY when the user
+        // himself taps an input. Never force focus or show the keyboard here.
+        getWindow().setSoftInputMode(
+                android.view.WindowManager.LayoutParams
+                        .SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                | android.view.WindowManager.LayoutParams
+                        .SOFT_INPUT_ADJUST_RESIZE);
         filesDir = getFilesDir();
         rootfsDir = new File(filesDir, "rootfs");
         workspaceDir = new File(filesDir, "workspace");
@@ -1013,6 +1021,34 @@ public class MainActivity extends Activity {
                 {"\u0645\u06c6\u06b5\u06d5\u062a: \u0647\u06d5\u0633\u062a\u06d5\u0648\u06d5\u0631\u06d5\u06a9\u0627\u0646/\u0626\u0627\u06af\u0627\u062f\u0627\u0631\u06cc\u06cc\u06d5\u06a9\u0627\u0646", "perms-sensors"},
         };
         addAccessButtons(permCard, groupButtons);
+
+
+        // ---- Device owner / authority card (v3.22, via Shizuku) ----
+        LinearLayout ownerCard = accessCard(accessCol, "ic_shield",
+                "خاوەنی ئامێر · Device owner");
+        cardSubtitle(ownerCard,
+                "بە Shizuku هەموو مۆڵەت و appops و دەستگەیشتن دەدرێت و هەوڵی device owner دەدرێت. "
+                + "ئەندرۆید بەزۆری لە مۆبایلێکی ئامادەکراودا بە هەژمارەوە ڕێگری دەکات لە device owner؛ "
+                + "ئەنجامە ڕاستەکە پیشان دەدرێت، هیچ تێپەڕاندنی ئاسایش نییە.");
+        ownerStatusView = monoText();
+        ownerStatusView.setTextColor(C_MUTED);
+        ownerStatusView.setTextSize(13);
+        ownerStatusView.setPadding(0, dp(8), 0, 0);
+        ownerStatusView.setTextIsSelectable(true);
+        ownerStatusView.setText("Device owner: پشکنین بکە بۆ بینینی دۆخەکە.");
+        ownerCard.addView(ownerStatusView);
+        Button ownerGrantBtn = styledButton(ownerCard,
+                "هەموو دەسەڵات بدە بە Shizuku (device owner)", true,
+                v -> accessAction("owner-grant"));
+        btnIcon(ownerGrantBtn, "ic_shield", 19, C_ON_GREEN);
+        Button ownerCheckBtn = styledButton(ownerCard,
+                "دۆخی device owner بپشکنە", false,
+                v -> accessAction("owner-check"));
+        btnIcon(ownerCheckBtn, "ic_pulse", 18, C_ACCENT);
+        Button ownerRevokeBtn = styledButton(ownerCard,
+                "دەسەڵاتی خاوەن لاببە بە Shizuku (revoke)", false,
+                v -> accessAction("owner-revoke"));
+        btnIcon(ownerRevokeBtn, "ic_lock", 18, C_ACCENT);
 
         // ---- Status card ----
         LinearLayout statusCard = accessCard(accessCol, "ic_pulse", "\u062f\u06c6\u062e");
@@ -2316,7 +2352,27 @@ public class MainActivity extends Activity {
                     + "# MT Manager MCP\n"
                     + "Remote MCP server mt-manager = http://127.0.0.1:8787/mcp (MT Manager Tools > MCP Service > Start). "
                     + "Use mt_file_*/mt_apk_*/mt_zip_* tools when available; if absent, ask user to start MCP Service and restart OpenCode.\n"
-                    + "Limits: virtual MAC does not change the phone hardware MAC or SIM/carrier public IP.\n";
+                    + "Limits: virtual MAC does not change the phone hardware MAC or SIM/carrier public IP.\n"
+                    + "# v3.22 much more Android authority\n"
+                    + "GET /phone/capabilities  GET /phone/device-owner  POST /phone/device-owner/grant  POST /phone/device-owner/revoke?confirm=1&full=1 "
+                    + "(Shizuku: pm grant all runtime perms + appops allow + accessibility + notification "
+                    + "listener + device-admin + dpm set-device-owner attempt with exact result; Android "
+                    + "normally blocks device-owner on an already-set-up phone with accounts - no bypass)\n"
+                    + "Apps: GET /phone/apps/info?package= POST /phone/apps/force-stop?package= "
+                    + "/phone/apps/clear-cache?package= /phone/apps/install?path= (installer UI, user taps, never silent)\n"
+                    + "Settings/display: GET /phone/settings/get?ns=system|secure|global&key= "
+                    + "POST /phone/settings/set?ns=&key=&value= /phone/display?brightness=0..255&timeout=ms&rotation=0..3 "
+                    + "/phone/volume?stream=music|ring|alarm|notification&level=\n"
+                    + "Device: POST /phone/torch?state=on|off /phone/vibrate?ms= /phone/wallpaper?path= "
+                    + "GET /phone/sensors/read?seconds=2 /phone/telephony /phone/processes /phone/logcat?lines=100\n"
+                    + "Files/media/data: POST /phone/files/mkdir?path= /phone/files/move?from=&to= "
+                    + "/phone/files/delete?path=&confirm=1 (sdcard only) GET /phone/media?kind=images|video|audio "
+                    + "/phone/sms/list /phone/calls /phone/calendar\n"
+                    + "Intents: POST /phone/alarm?hour=&minute=&label= /phone/timer?seconds= "
+                    + "/phone/open-url?url=https://.. /phone/share body=text\n"
+                    + "RE/web: apk-audit app.apk | web-audit https://site | install-re-tools android|web (authorized only)\n"
+                    + "phone helper shortcuts: phone capabilities | phone owner | phone owner-grant | "
+                    + "phone torch on | phone sensors | phone telephony | phone processes | phone logcat\n";
             try (OutputStream os = new FileOutputStream(new File(workspaceDir, "PHONE.md"))) {
                 os.write(phone.getBytes(StandardCharsets.UTF_8));
             }
@@ -2439,6 +2495,109 @@ public class MainActivity extends Activity {
                         File gag = new File(gdir, "AGENTS.md");
                         String cur = gag.exists() ? readText(gag) : "";
                         if (!cur.contains("cyber-v37")) {
+                            try (OutputStream os = new FileOutputStream(gag, true)) {
+                                os.write(extra.getBytes(StandardCharsets.UTF_8));
+                            }
+                        }
+                    } catch (Exception ignored2) { }
+                }
+                if (agents.exists() && !readText(agents).contains("cyber-v322")) {
+                    String extra = "\n<!-- cyber-v322 -->\n"
+                            + "v3.22 AUTHORITY: you have much more control over the real Android phone. "
+                            + "First check: phone capabilities (Shizuku/root/accessibility/device-admin/device-owner). "
+                            + "To grant everything Shizuku can: phone owner-grant (pm grant + appops + accessibility + "
+                            + "notification listener + device-admin + dpm set-device-owner attempt). Device-owner is "
+                            + "normally blocked by Android on an already-set-up phone with accounts; report the exact "
+                            + "result, never claim success without proof, never bypass security. New bridge commands "
+                            + "(see PHONE.md): apps info/force-stop/clear-cache/install (installer UI only, user taps, "
+                            + "NEVER silent install/open), settings get/set, display brightness/timeout/rotation, volume, "
+                            + "torch, vibrate, wallpaper, sensors/read, telephony, processes, logcat, files mkdir/move/"
+                            + "delete (sdcard, confirm=1), media, sms/list, calls, calendar, alarm, timer, open-url, share. "
+                            + "Use them on the real phone by default. Fake root (proot) is not device root.\n";
+                    try (OutputStream os = new FileOutputStream(agents, true)) {
+                        os.write(extra.getBytes(StandardCharsets.UTF_8));
+                    }
+                    try {
+                        File gdir = new File(rootfsDir, "root/.config/opencode");
+                        gdir.mkdirs();
+                        File gag = new File(gdir, "AGENTS.md");
+                        String cur = gag.exists() ? readText(gag) : "";
+                        if (!cur.contains("cyber-v322")) {
+                            try (OutputStream os = new FileOutputStream(gag, true)) {
+                                os.write(extra.getBytes(StandardCharsets.UTF_8));
+                            }
+                        }
+                    } catch (Exception ignored2) { }
+                }
+                if (agents.exists() && !readText(agents).contains("cyber-v322-phonefirst")) {
+                    String extra = "\n<!-- cyber-v322-phonefirst -->\n"
+                            + "PHONE-FIRST (owner, v3.22): PRIORITY ORDER (owner): 1) the real phone first, 2) server and local Linux system. Your MAIN work is inside/on the user real Android phone. "
+                            + "Every command/request is for the real phone (phone bridge via `phone` helper, Shizuku/root "
+                            + "host shell, Android permissions, /sdcard) UNLESS the user explicitly says do it in your "
+                            + "own Linux system/sandbox. Linux /root/work is only your workbench for code/files asked "
+                            + "for there. Act on the phone first, verify on the phone, report what the phone returned.\n";
+                    try (OutputStream os = new FileOutputStream(agents, true)) {
+                        os.write(extra.getBytes(StandardCharsets.UTF_8));
+                    }
+                    try {
+                        File gdir = new File(rootfsDir, "root/.config/opencode");
+                        gdir.mkdirs();
+                        File gag = new File(gdir, "AGENTS.md");
+                        String cur = gag.exists() ? readText(gag) : "";
+                        if (!cur.contains("cyber-v322-phonefirst")) {
+                            try (OutputStream os = new FileOutputStream(gag, true)) {
+                                os.write(extra.getBytes(StandardCharsets.UTF_8));
+                            }
+                        }
+                    } catch (Exception ignored2) { }
+                }
+                if (agents.exists() && !readText(agents).contains("cyber-v322-fast")) {
+                    String extra = "\n<!-- cyber-v322-fast -->\n"
+                            + "FAST + NO MISTAKES (owner, v3.22): execute phone commands fast: reuse the bridge "
+                            + "(persistent Shizuku shell + keep-alive), batch read-only checks in parallel with "
+                            + "POST /phone/batch, use /phone/ui/wait?text= instead of sleeping, click via "
+                            + "/phone/ui/click or clickxy. After EVERY action VERIFY the result (window/text/state "
+                            + "returned by the bridge, or re-read it) before claiming done. Retry ONLY safe/idempotent "
+                            + "actions (reads, wait, click-not-performed); NEVER blind-retry destructive actions "
+                            + "(delete, force-stop, revoke, install, settings writes) - verify state first, then decide. "
+                            + "On error, read the exact error, fix the cause, do not loop.\n";
+                    try (OutputStream os = new FileOutputStream(agents, true)) {
+                        os.write(extra.getBytes(StandardCharsets.UTF_8));
+                    }
+                    try {
+                        File gdir = new File(rootfsDir, "root/.config/opencode");
+                        gdir.mkdirs();
+                        File gag = new File(gdir, "AGENTS.md");
+                        String cur = gag.exists() ? readText(gag) : "";
+                        if (!cur.contains("cyber-v322-fast")) {
+                            try (OutputStream os = new FileOutputStream(gag, true)) {
+                                os.write(extra.getBytes(StandardCharsets.UTF_8));
+                            }
+                        }
+                    } catch (Exception ignored2) { }
+                }
+                if (agents.exists() && !readText(agents).contains("cyber-v322-re")) {
+                    String extra = "\n<!-- cyber-v322-re -->\n"
+                            + "MAIN WORK (owner, v3.22): Android app reverse engineering + vulnerability analysis "
+                            + "and authorized web app/website security testing are core work, very strong. "
+                            + "Android workflow: apk-audit app.apk first (manifest/permissions/exported hints/secrets/"
+                            + "endpoints report), then jadx decompile + apktool manifest/smali + androguard/apkleaks/"
+                            + "gitleaks, MT Manager MCP mt_apk_* on the phone, frida/objection dynamic on authorized "
+                            + "device/app only. install-re-tools android installs jadx/apktool/androguard/apkleaks/"
+                            + "frida/objection/gitleaks/rizin (open-source). Web workflow: web-audit URL first (headers/"
+                            + "cookies/TLS/exposed paths), then httpx/subfinder, nuclei, ffuf/gobuster, nikto, sqlmap "
+                            + "carefully, ZAP-style manual checks. install-re-tools web. AUTHORIZED TARGETS ONLY: own "
+                            + "apps/sites or written permission; no malware/exploit kits, no autonomous attack system, "
+                            + "no brute force/DoS. Report template: finding, evidence (file/class/URL), impact, fix, retest.\n";
+                    try (OutputStream os = new FileOutputStream(agents, true)) {
+                        os.write(extra.getBytes(StandardCharsets.UTF_8));
+                    }
+                    try {
+                        File gdir = new File(rootfsDir, "root/.config/opencode");
+                        gdir.mkdirs();
+                        File gag = new File(gdir, "AGENTS.md");
+                        String cur = gag.exists() ? readText(gag) : "";
+                        if (!cur.contains("cyber-v322-re")) {
                             try (OutputStream os = new FileOutputStream(gag, true)) {
                                 os.write(extra.getBytes(StandardCharsets.UTF_8));
                             }
@@ -3166,6 +3325,9 @@ public class MainActivity extends Activity {
      *  re-extracted on upgrade), keep identity persisted in workspace. */
     private void ensureNetid() {
         installAsset("phone", new File(rootfsDir, "usr/local/bin/phone"), 0755);
+        installAsset("apk-audit.py", new File(rootfsDir, "usr/local/bin/apk-audit"), 0755);
+        installAsset("web-audit.py", new File(rootfsDir, "usr/local/bin/web-audit"), 0755);
+        installAsset("install-re-tools.sh", new File(rootfsDir, "usr/local/bin/install-re-tools"), 0755);
         installAsset("netid", new File(rootfsDir, "usr/local/bin/netid"), 0755);
         installAsset("cyber-ip", new File(rootfsDir, "usr/local/bin/ip"), 0755);
         installAsset("cyber-netid.sh", new File(rootfsDir, "etc/profile.d/cyber-netid.sh"), 0644);
@@ -3478,6 +3640,46 @@ public class MainActivity extends Activity {
                     }
                     break;
                 }
+                case "owner-check":
+                    new Thread(() -> {
+                        String out = bridge != null ? bridge.deviceOwnerStatus()
+                                : "bridge not started yet";
+                        accessLog(out);
+                        ui.post(() -> { if (ownerStatusView != null)
+                            ownerStatusView.setText(out); });
+                    }).start();
+                    break;
+                case "owner-grant":
+                    accessLog("Granting authority via Shizuku (permissions/appops/"
+                            + "accessibility/listener/device-admin/device-owner attempt)...");
+                    new Thread(() -> {
+                        String out = bridge != null ? bridge.grantAuthority()
+                                : "bridge not started yet";
+                        accessLog(out);
+                        ui.post(() -> { if (ownerStatusView != null)
+                            ownerStatusView.setText(out); refreshAccess(); });
+                    }).start();
+                    break;
+                case "owner-revoke":
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle("دەسەڵاتی خاوەن لاببە؟")
+                            .setMessage("Device admin / device owner بە Shizuku لادەبرێت "
+                                    + "(هەوڵ دەدرێت و ئەنجامە ڕاستەکە پیشان دەدرێت). "
+                                    + "دڵنیایت؟")
+                            .setNegativeButton("هەڵوەشاندنەوە", null)
+                            .setPositiveButton("بەڵێ، لاببە", (d, w) -> {
+                                accessLog("Revoking owner authority via Shizuku...");
+                                new Thread(() -> {
+                                    String out = bridge != null
+                                            ? bridge.revokeAuthority(true)
+                                            : "bridge not started yet";
+                                    accessLog(out);
+                                    ui.post(() -> { if (ownerStatusView != null)
+                                        ownerStatusView.setText(out); refreshAccess(); });
+                                }).start();
+                            })
+                            .show();
+                    break;
                 case "rootcheck":
                     new Thread(() -> accessLog(rootCheck())).start();
                     break;
@@ -4759,6 +4961,54 @@ public class MainActivity extends Activity {
                             os.write("# Claude Code instructions\n"
                                     .getBytes(StandardCharsets.UTF_8));
                         os.write(extra.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            }
+            String extra322 = "\n<!-- cyber-v322-phonefirst -->\n"
+                    + "PHONE-FIRST (owner, v3.22): PRIORITY ORDER (owner): 1) the real phone first, 2) server and local Linux system. Your MAIN work is inside/on the user real Android phone. "
+                    + "Every command/request is for the real phone (phone bridge via `phone` helper, Shizuku/root "
+                    + "host shell, Android permissions, /sdcard) UNLESS the user explicitly says do it in your "
+                    + "own Linux system/sandbox. Linux /root/work is only your workbench for code/files asked "
+                    + "for there. Act on the phone first, verify on the phone, report what the phone returned. "
+                    + "New v3.22 authority commands are in PHONE.md (capabilities, device-owner grant/revoke, "
+                    + "apps, settings, display, torch, sensors, media, sms/calls/calendar, alarm/timer).\n";
+            for (File f : targets) {
+                if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                String cur = f.exists() ? readText(f) : "# Claude Code instructions\n";
+                if (!cur.contains("cyber-v322-phonefirst")) {
+                    try (OutputStream os = new FileOutputStream(f, true)) {
+                        os.write(extra322.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            }
+            String extraFast = "\n<!-- cyber-v322-fast -->\n"
+                    + "FAST + NO MISTAKES (owner, v3.22): execute phone commands fast: batch read-only checks "
+                    + "with POST /phone/batch, use /phone/ui/wait?text= instead of sleeping, click via "
+                    + "/phone/ui/click or clickxy. After EVERY action VERIFY the result before claiming done. "
+                    + "Retry ONLY safe/idempotent actions; NEVER blind-retry destructive actions (delete, "
+                    + "force-stop, revoke, install, settings writes) - verify state first. On error read the "
+                    + "exact error and fix the cause; do not loop.\n";
+            for (File f : targets) {
+                String cur = f.exists() ? readText(f) : "";
+                if (!cur.contains("cyber-v322-fast")) {
+                    try (OutputStream os = new FileOutputStream(f, true)) {
+                        os.write(extraFast.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            }
+            String extraRe = "\n<!-- cyber-v322-re -->\n"
+                    + "MAIN WORK (owner, v3.22): Android app reverse engineering + vulnerability analysis and "
+                    + "authorized web security testing are core work. Android: apk-audit first, jadx + apktool + "
+                    + "androguard/apkleaks/gitleaks, MT Manager MCP mt_apk_*, frida/objection dynamic authorized "
+                    + "only; install-re-tools android. Web: web-audit first, httpx/subfinder, nuclei, ffuf/gobuster, "
+                    + "nikto, sqlmap carefully, ZAP-style manual; install-re-tools web. AUTHORIZED TARGETS ONLY; "
+                    + "no malware/exploit kits, no autonomous attack, no brute force/DoS. Report: finding, "
+                    + "evidence, impact, fix, retest.\n";
+            for (File f : targets) {
+                String cur = f.exists() ? readText(f) : "";
+                if (!cur.contains("cyber-v322-re")) {
+                    try (OutputStream os = new FileOutputStream(f, true)) {
+                        os.write(extraRe.getBytes(StandardCharsets.UTF_8));
                     }
                 }
             }

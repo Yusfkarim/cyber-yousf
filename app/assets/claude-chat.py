@@ -277,9 +277,7 @@ def oc_models(refresh):
     return models, source, stale
 
 JARVIS_MODELS = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.3-astra"]
-AYAI_MODELS = ["aff-claude-sonnet-4-6-anthropic", "aff-gpt-5-4",
- "aff-gpt-5-4-mini", "aff-claude-sonnet-5-5", "aff-claude-opus-4-8-anthropic",
- "aff-deepseek-v4-flash-openrouter"]
+# 3.22: AYAI models removed from the picker completely (owner order).
 def fcc_models():
     try:
         with urllib.request.urlopen(
@@ -347,10 +345,8 @@ def model_list(current, refresh=True):
                         "label": mid + " (" + p.get("name", "custom") + ")",
                         "group": "custom", "available": True,
                         "note": PROVIDER_TYPE_LABELS.get(p.get("type"), "")})
-    for mid in AYAI_MODELS:
-        out.append({"id": "ayai/" + mid, "label": mid + " (AYAI)",
-                    "group": "ayai", "available": False,
-                    "note": "AYAI \u0626\u06ce\u0633\u062a\u0627 \u0648\u06d5\u0633\u062a\u0627\u0648\u06d5 (deployment disabled)"})
+    if (current or "").startswith("ayai/"):
+        current = "gpt-6.1-sol"  # 3.22: ayai gone, fall back safely
     return {"current": current or "gpt-6.1-sol", "models": out,
             "source": source, "stale": stale, "opencode": oc_health(1.5)}
 
@@ -958,9 +954,11 @@ def provider_test_all(p):
         providers_save(lst)
     return results
 
-BASH_TOOL_DESC = ("Run a bash command in /root/work inside Cyber Yousf "
-                  "Linux and return stdout+stderr. Use for files, code, "
-                  "and phone-bridge curl calls described in CLAUDE.md.")
+BASH_TOOL_DESC = ("Run a command for the REAL PHONE first: use the `phone` "
+                  "helper / phone bridge (127.0.0.1:4097, see CLAUDE.md + "
+                  "PHONE.md) and Shizuku host shell for anything about the "
+                  "phone. /root/work Linux is only the workbench for code/"
+                  "files, or when the user explicitly says own Linux system.")
 def run_bash_tool(command, emit, tool_id=None, announced=False):
     """Bash with LIVE output: stdout+stderr stream to the UI as the
     command produces them (3.18), not only at the end."""
@@ -1128,11 +1126,11 @@ CUSTOM_TOOLS = [
 ]
 
 def custom_system():
-    base = ("You are the coding assistant inside Cyber Yousf (Claude Code "
-            "UI). Reply in the user language; Sorani Kurdish by default. "
-            "You have bash, write_file and edit_file tools in /root/work. "
-            "Keep answers "
-            "clear and concise.")
+    base = ("You are Cyber Yousf inside the Cyber Yousf Android app ON the "
+            "user real phone (Claude Code UI). Reply in the user language; "
+            "Sorani Kurdish by default. You have bash, write_file and "
+            "edit_file tools. PHONE-FIRST (owner, v3.22, both OpenCode and Claude): PRIORITY ORDER (owner): 1) the real phone first, 2) server and local Linux system. Your MAIN work is inside/on the user real Android phone. Every command/request is for the real phone (phone bridge 127.0.0.1:4097 via `phone` helper, Shizuku/root host shell, Android permissions, /sdcard) UNLESS the user explicitly says do it in your own Linux system/sandbox. Linux /root/work is only your workbench for code/files the user asks for there. Never answer phone questions from sandbox tools alone; act on the phone first, verify on the phone, report what the phone returned. "
+            "Keep answers clear and concise.")
     extra = claude_system_prompt()
     return base + ("\n\n" + extra if extra else "")
 
@@ -1829,12 +1827,84 @@ body{background:radial-gradient(130% 55% at 50% -8%,#20150e 0%,#0c0c0c 58%)}
 #spin{border-radius:999px}
 @media (prefers-reduced-motion:reduce){.revrow.show{animation:none}
  #send.stopmode,#send.stopping svg{animation:none}}
+
+/* ===== 3.22: collapsed tool cards + nicer overall design ===== */
+body{background:
+ radial-gradient(120% 46% at 50% -6%,rgba(217,119,87,.16) 0%,transparent 60%),
+ radial-gradient(90% 40% at 90% 110%,rgba(78,201,162,.07) 0%,transparent 55%),
+ linear-gradient(180deg,#100d0b 0%,#0a0a0a 40%,#080808 100%)}
+#term{padding:16px 14px 12px}
+.hdr{background:linear-gradient(180deg,rgba(255,255,255,.045),rgba(255,255,255,.015));
+ border:1px solid #2b2119;border-radius:18px;padding:13px 15px;
+ box-shadow:0 10px 30px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.05)}
+.hdr .meta b{font-size:17px;letter-spacing:.2px}
+#modelrow{margin-top:12px}
+#modelsel,#refreshb,#newb{min-height:42px}
+#provb{min-height:44px;border-radius:13px}
+.asst .body{background:linear-gradient(180deg,rgba(255,255,255,.03),rgba(255,255,255,.008));
+ border:1px solid rgba(255,255,255,.055);border-radius:16px;
+ padding:10px 14px;box-shadow:0 6px 20px rgba(0,0,0,.32)}
+.sys .body{background:rgba(255,255,255,.025);border:1px dashed #33302c;
+ border-radius:13px;padding:7px 12px}
+.line{margin:11px 0}
+/* collapsed tool card: compact one-line header */
+.tool .body{padding:9px 11px;border-radius:15px}
+.tool .thead{cursor:pointer;-webkit-tap-highlight-color:transparent;
+ user-select:none;-webkit-user-select:none;padding:1px 0}
+.tool .thead:active{opacity:.82}
+.tool .ticon{width:32px;height:32px;border-radius:10px}
+.tool .ticon svg{width:18px;height:18px}
+.tool .tmeta{gap:0}
+.tool .tname{font-size:15.5px;line-height:1.3}
+.tool .tsum{display:block;direction:ltr;text-align:left;color:#9db3a8;
+ font-size:13px;line-height:1.4;white-space:nowrap;overflow:hidden;
+ text-overflow:ellipsis;font-family:CyberTerm,ui-monospace,monospace}
+.tool .tsum:empty{display:none}
+.tool .tkind{display:none}
+.tool .tchev{flex:none;width:26px;height:26px;display:inline-flex;
+ align-items:center;justify-content:center;color:#a79c92;
+ transition:transform .28s cubic-bezier(.2,.8,.3,1)}
+.tool .tchev svg{width:18px;height:18px}
+.tool.open .tchev{transform:rotate(180deg);color:#f2b894}
+.tool .tlive{display:none;direction:ltr;text-align:left;margin-top:7px;
+ color:#8fa398;font-size:13px;line-height:1.5;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis;
+ font-family:CyberTerm,ui-monospace,monospace;
+ background:rgba(78,201,162,.06);border:1px solid rgba(78,201,162,.14);
+ border-radius:9px;padding:4px 10px}
+.tool:not(.open):not(.done):not(.errd) .tlive:not(:empty){display:block}
+.tool .tdetail{display:grid;grid-template-rows:0fr;opacity:0;
+ transition:grid-template-rows .32s cubic-bezier(.2,.8,.3,1),opacity .25s ease}
+.tool .tdetail-in{overflow:hidden;min-height:0}
+.tool.open .tdetail{grid-template-rows:1fr;opacity:1}
+.tool.open .body{padding-bottom:12px}
+.tool .tprewrap{margin-top:10px}
+.tool pre{font-size:13.5px}
+.think .body{padding:10px 13px;border-radius:15px}
+#promptbox{border-radius:20px}
+#statusline{padding-top:6px}
+@media (prefers-reduced-motion:reduce){.tool .tdetail,.tool .tchev{transition:none}}
+
+/* 3.22 owner: writing a bit smaller overall */
+#term{font-size:17px;line-height:1.82}
+.body{line-height:1.85}
+#inp{font-size:17px;line-height:1.7}
+.hdr .meta{font-size:14.5px}
+#modelrow{font-size:14.5px}
+#modelsel{font-size:14.5px}
+.mbtn{font-size:14.5px}
+#provb{font-size:15.5px}
+.sys .body{font-size:14.5px}
+.think .ttext{font-size:15px;line-height:1.75}
+.tool .body{font-size:15px}
+#statusline{font-size:14px}
+#spin{font-size:15.5px}
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo"> ▐▛███▜▌
 ▝▜█████▛▘
   ▘▘ ▝▝</div>
- <div class="meta"><b>Claude Code</b> <span class="dim">v3.21 · Cyber Yousf</span><br>
+ <div class="meta"><b>Claude Code</b> <span class="dim">v3.22 · Cyber Yousf</span><br>
  <span id="hdr-model" class="dim">…</span><br>
  <span class="dim">/root/work</span></div></div>
  <div id="modelrow"><span>model:</span><select id="modelsel"></select>
@@ -1913,6 +1983,21 @@ function fmt(s){let h=esc(s);
  h=h.replace(/`([^`\n]+)`/g,'<code>$1</code>');
  h=h.replace(/\*\*([^\n*]+)\*\*/g,'<b>$1</b>');return h}
 function scrollEnd(){term.scrollTop=term.scrollHeight}
+/* 3.22 keyboard rule: the soft keyboard opens ONLY when yusf himself
+   taps the input box. No programmatic focus anywhere; blur on send;
+   at turn end blur only if he did not tap the box during the turn;
+   tapping elsewhere in the chat closes it. */
+let kbUserTap=false;
+inp.addEventListener('pointerdown',()=>{kbUserTap=true});
+inp.addEventListener('touchstart',()=>{kbUserTap=true},{passive:true});
+inp.addEventListener('blur',()=>{kbUserTap=false});
+function kbBlur(){kbUserTap=false;if(document.activeElement===inp)inp.blur()}
+function kbEndTurn(){if(!kbUserTap&&document.activeElement===inp)inp.blur()}
+document.addEventListener('pointerdown',e=>{
+ const t=e.target;
+ if(t===inp||t.closest('#promptbox'))return;
+ if(t.closest('input,select,textarea'))return;
+ if(document.activeElement===inp)inp.blur()});
 function line(cls,mark,text,html){
  const d=document.createElement('div');d.className='line '+cls;
  const mk=document.createElement('span');mk.className='mark';mk.textContent=mark;
@@ -1950,13 +2035,38 @@ document.getElementById('revok').onclick=async()=>{
  try{const j=await pj('/revert',{id:id});
   renderHist(j.history||[]);
   inp.value=j.text||'';inp.dispatchEvent(new Event('input'));
-  status.textContent=(j.note||L.revDone);inp.focus();scrollEnd();
+  status.textContent=(j.note||L.revDone);scrollEnd();/*3.22: no auto keyboard; yusf taps the box himself*/
  }catch(e){line('err','●','هەڵە: '+e.message)}};
 function toolSummary(name,input){
- try{const o=JSON.parse(input);
-  const v=o.command||o.file_path||o.path||o.pattern||o.url||
-   o.description||o.query||o.prompt||'';
-  return String(v).split('\n')[0].slice(0,120)}catch(e){return ''}}
+ const c=cleanToolInput(name,input);
+ return c?c.split('\n')[0].slice(0,140):''}
+function cleanToolInput(name,input){
+ /* 3.22: expanded view shows the clean command/content only,
+    never the raw JSON envelope. Partial (still streaming) JSON is
+    unwrapped best-effort; if nothing clean yet, show nothing. */
+ const raw=unescU(String(input||'')).trim();
+ if(!raw)return '';
+ try{const o=JSON.parse(raw);
+  if(o&&typeof o==='object'){
+   if(o.command)return String(o.command);
+   const head=o.file_path||o.path||o.url||o.pattern||o.query||'';
+   const parts=[];
+   if(head)parts.push(String(head));
+   if(o.description&&o.description!==head)parts.push(String(o.description));
+   if(o.content)parts.push(String(o.content));
+   if(o.old_string)parts.push('- '+String(o.old_string));
+   if(o.new_string)parts.push('+ '+String(o.new_string));
+   if(o.prompt&&!parts.length)parts.push(String(o.prompt));
+   if(parts.length)return parts.join('\n');
+   const vals=Object.keys(o).filter(k=>typeof o[k]==='string')
+    .map(k=>o[k]);
+   return vals.join('\n')}}
+ catch(e){}
+ if(raw[0]==='{'){
+  const m=raw.match(/"(?:command|file_path|path|pattern|url|query|description)"\s*:\s*"((?:[^"\\]|\\.)*)/);
+  if(m){try{return JSON.parse('"'+m[1]+'"')}catch(e){return m[1]}}
+  return ''}
+ return raw}
 
 const _svg=p=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '+
  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" '+
@@ -1976,6 +2086,7 @@ const ICON={
  slash:_svg('<path d="M16 4L8 20"/>'),
  send:_svg('<path d="M12 19V5"/><path d="M5 12l7-7 7 7"/>'),
  stop:'<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'+'<rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>',
+ chev:_svg('<path d="M6 9l6 6 6-6"/>'),
  revert:_svg('<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>')};
 const toolBlocks={};
 function toolKind(name){const n=String(name||'').toLowerCase();
@@ -1993,52 +2104,69 @@ function toolBlock(id,name,input){
  if(toolBlocks[id])return toolBlocks[id];
  const k=toolKind(name);
  const b=line('tool tool-'+k[0],'','');
- b.innerHTML='<span class="tprog"></span><span class="thead">'+
+ /* 3.22: COLLAPSED by default like OpenCode: one short header line
+    (icon, name, brief summary, status/time, chevron). Tap header to
+    expand/collapse. Detail (clean command + output) starts hidden. */
+ b.innerHTML='<span class="tprog"></span>'+
+  '<span class="thead" role="button" tabindex="-1" aria-expanded="false">'+
   '<span class="ticon">'+ICON[k[0]]+'</span>'+
   '<span class="tmeta"><span class="tname">'+esc(name)+'</span>'+
-  '<span class="tkind">'+esc(k[1])+'</span></span>'+
-  '<span class="tstate run"></span></span>'+
-  '<span class="targ"></span>'+
+  '<span class="tsum"></span></span>'+
+  '<span class="tstate run"></span>'+
+  '<span class="tchev">'+ICON.chev+'</span></span>'+
+  '<div class="tlive"></div>'+
+  '<div class="tdetail"><div class="tdetail-in">'+
   '<div class="tprewrap"><div class="tprehead">'+
   '<span class="tdots"><i></i><i></i><i></i></span>'+
   '<span class="tprelabel">'+esc(k[2])+'</span></div>'+
-  '<pre class="tin"></pre></div>';
- const tb={body:b,name:name,raw:'',start:Date.now(),timer:null,
-  arg:b.querySelector('.targ'),state:b.querySelector('.tstate'),
+  '<pre class="tin"></pre></div>'+
+  '</div></div>';
+ const tb={body:b,name:name,raw:'',start:Date.now(),timer:null,open:false,
+  sum:b.querySelector('.tsum'),state:b.querySelector('.tstate'),
+  head:b.querySelector('.thead'),live:b.querySelector('.tlive'),
+  detail:b.querySelector('.tdetail-in'),
   pre:b.querySelector('.tin'),out:null,outText:''};
+ tb.head.onclick=()=>{tb.open=!tb.open;
+  b._wrap.classList.toggle('open',tb.open);
+  tb.head.setAttribute('aria-expanded',tb.open?'true':'false');
+  if(tb.open&&tb.out)tb.out.scrollTop=tb.out.scrollHeight};
  const tick=()=>{tb.state.innerHTML=ICON.spin+'<span>'+
   Math.max(0,Math.round((Date.now()-tb.start)/1000))+'s</span>'};
  tick();tb.timer=setInterval(tick,1000);
  toolBlocks[id]=tb;
- if(input){tb.raw=input;tb.pre.textContent=unescU(input);
-  tb.arg.textContent=toolSummary(name,input)}
+ if(input)toolInput(id,input,true);
  scrollEnd();return tb}
 function unescU(t){return String(t).replace(/\\u([0-9a-fA-F]{4})/g,
  (m,h)=>String.fromCharCode(parseInt(h,16)))}
 function toolInput(id,text,replace){
  const tb=toolBlocks[id]||toolBlock(id,'tool','');
  if(replace)tb.raw=text;else tb.raw+=text;
- tb.pre.textContent=unescU(tb.raw);
- const sum=toolSummary(tb.name,tb.raw);
- if(sum)tb.arg.textContent=sum;
- tb.pre.scrollTop=tb.pre.scrollHeight;scrollEnd()}
+ const clean=cleanToolInput(tb.name,tb.raw);
+ tb.pre.textContent=clean;
+ const sum=clean?clean.split('\n')[0].slice(0,140):'';
+ if(sum)tb.sum.textContent=sum;
+ if(!tb.outText)tb.live.textContent=sum||'';
+ tb.pre.scrollTop=tb.pre.scrollHeight}
 function toolOutput(id,text,err){
  const tb=toolBlocks[id]||toolBlock(id,'tool','');
  if(!tb.out){const w=document.createElement('div');
   w.className='treswrap'+(err?' err':'');
   w.innerHTML='<div class="treslabel">'+ICON.out+
    '<span>output · دەرچوون</span></div><pre class="tres"></pre>';
-  tb.body.appendChild(w);tb.out=w.querySelector('pre');tb.outWrap=w}
+  tb.detail.appendChild(w);tb.out=w.querySelector('pre');tb.outWrap=w}
  if(err&&tb.outWrap)tb.outWrap.classList.add('err');
  if(text){tb.outText+=text;tb.out.textContent=tb.outText;
-  tb.out.scrollTop=tb.out.scrollHeight}
- if(err)tb.out.style.color='#ff7b72';scrollEnd()}
+  tb.out.scrollTop=tb.out.scrollHeight;
+  const lines=tb.outText.split('\n').filter(x=>x.trim());
+  if(lines.length)tb.live.textContent=lines[lines.length-1].slice(0,140)}
+ if(err)tb.out.style.color='#ff7b72'}
 function toolDone(id,err){
  const tb=toolBlocks[id];if(!tb)return;
  if(tb.timer)clearInterval(tb.timer);
  const secs=Math.max(0,Math.round((Date.now()-tb.start)/1000));
  tb.state.innerHTML=(err?ICON.x:ICON.check)+'<span>'+secs+'s</span>';
  tb.state.className='tstate '+(err?'bad':'ok');
+ tb.live.textContent='';
  if(tb.body._wrap)tb.body._wrap.classList.add(err?'errd':'done')}
 let thinkBody=null,thinkText='';
 function thinkDelta(text){
@@ -2102,15 +2230,15 @@ function stopReq(){if(!busy||stopping)return;stopping=true;
 send.onclick=()=>{if(busy){stopReq();return}go()};
 send.innerHTML=ICON.send;
 async function go(){const text=inp.value.trim();if(!text||busy)return;
- closeSlash();
+ closeSlash();kbBlur();/*3.22: sending closes keyboard, never reopens*/
  if(text==='/help'){inp.value='';inp.style.height='auto';
   line('sys','\u273b',SLASH.map(c=>c[0]+' \u2014 '+c[1]).join('\n'));
   return}
  if(text==='/clear'){inp.value='';inp.style.height='auto';
   document.getElementById('newb').click();return}
- if(text==='/model'){inp.value='';inp.style.height='auto';
+ if(text==='/model'){inp.value='';inp.style.height='auto';kbBlur();
   term.scrollTo({top:0,behavior:'smooth'});
-  document.getElementById('modelsel').focus();return}
+  status.textContent='مۆدێل لە سەرەوە هەڵبژێرە ↑';return}
  setBusy(true);
  inp.value='';inp.style.height='auto';
  const revBtn=userLine({text:text});
@@ -2150,7 +2278,7 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
  setBusy(false);stopSpin();
  if(revBtn.parentElement)revBtn.parentElement.classList.add('show');
  scrollEnd();
- status.textContent='ئامادەیە ✓';inp.focus()}
+ status.textContent='ئامادەیە ✓';kbEndTurn()}
 const SLASH=[['/help','Show commands',1],['/clear','New conversation',1],
 ['/model','Choose model',1],['/compact','Compact conversation'],
 ['/cost','Token cost and usage'],['/status','Session status'],
@@ -2174,7 +2302,7 @@ function closeSlash(){slashmenu.classList.remove('open');
  slashItems=[];slashLastQ=null}
 function pickSlash(c){closeSlash();
  if(c[2]===2){inp.value=c[0]+' ';
-  inp.dispatchEvent(new Event('input'));inp.focus();return}
+  inp.dispatchEvent(new Event('input'));return}/*3.22: keyboard already open from his own typing; never force it*/
  inp.value=c[0];go()}
 function renderSlash(){
  const v=inp.value;
@@ -2222,10 +2350,9 @@ async function models(manual){try{
  const GROUPS=[['claude','Claude \u00b7 Opus / Sonnet / Haiku (FCC)'],
   ['jarvis','Jarvis'],['fcc','FCC'],
   ['opencode','OpenCode \u062e\u06c6\u0695\u0627\u06cc\u06cc \u00b7 Free'],
-  ['custom','\u067e\u0695\u06c6\u06a4\u0627\u06cc\u062f\u06d5\u0631\u06d5\u06a9\u0627\u0646\u06cc \u062e\u06c6\u0645 \u00b7 Custom'],
-  ['ayai','AYAI']];
+  ['custom','\u067e\u0695\u06c6\u06a4\u0627\u06cc\u062f\u06d5\u0631\u06d5\u06a9\u0627\u0646\u06cc \u062e\u06c6\u0645 \u00b7 Custom']];
  const byGroup={};
- (j.models||[]).forEach(m=>{const g=m.group||'fcc';
+ (j.models||[]).filter(m=>m.group!=='ayai'&&!/^ayai\//.test(m.id||'')).forEach(m=>{const g=m.group||'fcc';
   (byGroup[g]=byGroup[g]||[]).push(m)});
  GROUPS.forEach(pair=>{const list=byGroup[pair[0]];
   if(!list||!list.length)return;
@@ -2823,6 +2950,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.21 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.22 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

@@ -517,3 +517,17 @@ Change IP/MAC INSIDE the app (Cyber Yusf Linux identity, interface cyber0):
   integration) and the repo did not exist yet (404); owner must
   create it private and select it in the Muse GitHub App
   installation, then the source snapshot can be pushed.
+
+## v3.22 (2026-12-21)
+- Bash/tool cards COLLAPSED by default like OpenCode: one-line header
+  (icon, tool name, brief summary, status/time, chevron); tap header
+  expands/collapses with animation. Running shows a compact live line.
+  Expanded shows clean command + output, never raw JSON.
+- AYAI models removed from the model picker completely.
+- Nicer overall Claude chat design; writing/font a bit smaller in the
+  Claude section only.
+- Keyboard never auto-opens: no programmatic focus anywhere, blur on
+  send, manifest stateAlwaysHidden; opens only when the user taps the
+  input box himself.
+- Complete project source pushed to GitHub; secrets/API keys/passwords
+  and the keystore private key are NEVER included (safety).
