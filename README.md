@@ -655,3 +655,18 @@ not device owner by itself.
 - Already present and verified: Shizuku binder death/received listeners,
   auto-rebind, status states, batch read-only checks, 60s command timeout,
   destructive confirmations, cached model lists, collapsed tool steps.
+
+## 3.26
+- Prompt tab crash ROOT CAUSE fixed: enableFieldScroll enabled the
+  vertical scrollbar on a programmatically created EditText with no
+  scrollbar drawable, so first draw crashed in
+  View.onDrawScrollBars (ScrollBarDrawable.mutate() NPE, reproduced
+  on emulator with 3.25). Scrollbars disabled; prompt fields capped
+  at 340dp height with internal scrolling.
+- Crash capture: uncaught exceptions write files/crash.log, shown at
+  the top of the Log tab on next launch for copy/send.
+- Device-owner feature removed entirely (UI, buttons, guidance,
+  set-device-owner attempts, /phone/device-owner endpoints).
+  Shizuku authority grant (permissions/appops/accessibility/
+  notification listener/device-admin) and status remain in Access
+  as /phone/authority.

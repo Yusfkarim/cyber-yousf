@@ -121,7 +121,7 @@ public class MainActivity extends Activity {
     private TextView accessView;
     private EditText virtMacInput, jarvisKeyInput;
     private TextView macCurrentView, macStatusView, shizukuStatusView, mtStatusView;
-    private TextView ownerStatusView;
+    private TextView authorityStatusView;
     private EditText mtTokenInput;
     private ScrollView promptScroll;
     private EditText promptInput;
@@ -197,6 +197,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installCrashCapture();
         // v3.22 keyboard rule: soft keyboard opens ONLY when the user
         // himself taps an input. Never force focus or show the keyboard here.
         getWindow().setSoftInputMode(
@@ -262,6 +263,36 @@ public class MainActivity extends Activity {
                 Shizuku.requestPermission(200);
             }
         } catch (Exception ignored) { }
+    }
+
+    // 3.26: lightweight crash capture. Any uncaught exception is
+    // written to files/crash.log and shown at the top of the Log tab
+    // on next launch, so the exact stack trace can be copied/sent.
+    private void installCrashCapture() {
+        final Thread.UncaughtExceptionHandler prev =
+                Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try {
+                java.io.StringWriter sw = new java.io.StringWriter();
+                e.printStackTrace(new java.io.PrintWriter(sw));
+                java.io.File f = new java.io.File(getFilesDir(), "crash.log");
+                java.io.FileWriter w = new java.io.FileWriter(f, false);
+                w.write(new java.util.Date().toString() + "\n" + sw.toString());
+                w.close();
+            } catch (Throwable ignored) { }
+            if (prev != null) prev.uncaughtException(t, e);
+        });
+    }
+
+    private String readCrashLog() {
+        try {
+            java.io.File f = new java.io.File(getFilesDir(), "crash.log");
+            if (!f.exists() || f.length() == 0) return null;
+            byte[] buf = new byte[(int) Math.min(f.length(), 30000)];
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            int n = in.read(buf); in.close();
+            return n > 0 ? new String(buf, 0, n, "UTF-8") : null;
+        } catch (Exception e) { return null; }
     }
 
     private int dp(int v) {
@@ -353,8 +384,14 @@ public class MainActivity extends Activity {
     // Long prompt field scrolls internally; at its edges the page
     // ScrollView takes over again (no trapped page scroll, v3.23).
     private void enableFieldScroll(final EditText et) {
-        et.setVerticalScrollBarEnabled(true);
-        et.setScrollbarFadingEnabled(false);
+        // 3.26 ROOT-CAUSE FIX: setVerticalScrollBarEnabled(true) on a
+        // programmatically created EditText (no scrollbar drawable in
+        // this theme) left View.mScrollBar null, so the first draw of
+        // the Prompt tab crashed in View.onDrawScrollBars with
+        // "ScrollBarDrawable.mutate() on a null object reference"
+        // (reproduced on emulator, 3.25 logcat). Never enable it.
+        et.setVerticalScrollBarEnabled(false);
+        et.setHorizontalScrollBarEnabled(false);
         final float[] lastY = new float[1];
         et.setOnTouchListener((v, ev) -> {
             if (ev.getAction() == MotionEvent.ACTION_DOWN) {
@@ -707,6 +744,10 @@ public class MainActivity extends Activity {
 
         logView = monoText();
         logView.setTextIsSelectable(true);
+        String crashLog = readCrashLog();
+        if (crashLog != null)
+            logView.setText("=== LAST CRASH (copy/send this) ===\n"
+                    + crashLog + "\n=== end crash ===\n");
         logScroll = new ScrollView(this);
         logScroll.addView(logView);
         logPanel = new LinearLayout(this);
@@ -783,7 +824,8 @@ public class MainActivity extends Activity {
         promptInput.setTextSize(15);
         promptInput.setGravity(Gravity.TOP);
         promptInput.setSingleLine(false);
-        promptInput.setMinLines(12);
+        promptInput.setMinLines(8);
+        promptInput.setMaxHeight(dp(340));
         promptInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         promptInput.setBackground(roundedBg(C_INPUT, C_BORDER, 16));
         LinearLayout.LayoutParams promptLp = new LinearLayout.LayoutParams(
@@ -841,7 +883,8 @@ public class MainActivity extends Activity {
         claudePromptInput.setTextSize(15);
         claudePromptInput.setGravity(Gravity.TOP);
         claudePromptInput.setSingleLine(false);
-        claudePromptInput.setMinLines(12);
+        claudePromptInput.setMinLines(8);
+        claudePromptInput.setMaxHeight(dp(340));
         claudePromptInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         claudePromptInput.setBackground(roundedBg(C_INPUT, C_BORDER, 16));
         LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(
@@ -1214,32 +1257,27 @@ public class MainActivity extends Activity {
         addAccessButtons(permCard, groupButtons);
 
 
-        // ---- Device owner / authority card (v3.22, via Shizuku) ----
-        LinearLayout ownerCard = accessCard(accessCol, "ic_shield",
-                "خاوەنی ئامێر · Device owner");
-        cardSubtitle(ownerCard,
-                "بە Shizuku هەموو مۆڵەت و appops و دەستگەیشتن دەدرێت و هەوڵی device owner دەدرێت. "
-                + "ئەندرۆید بەزۆری لە مۆبایلێکی ئامادەکراودا بە هەژمارەوە ڕێگری دەکات لە device owner؛ "
-                + "ئەنجامە ڕاستەکە پیشان دەدرێت، هیچ تێپەڕاندنی ئاسایش نییە.");
-        ownerStatusView = monoText();
-        ownerStatusView.setTextColor(C_MUTED);
-        ownerStatusView.setTextSize(13);
-        ownerStatusView.setPadding(0, dp(8), 0, 0);
-        ownerStatusView.setTextIsSelectable(true);
-        ownerStatusView.setText("Device owner: پشکنین بکە بۆ بینینی دۆخەکە.");
-        ownerCard.addView(ownerStatusView);
-        Button ownerGrantBtn = styledButton(ownerCard,
-                "هەموو دەسەڵات بدە بە Shizuku (device owner)", true,
-                v -> accessAction("owner-grant"));
-        btnIcon(ownerGrantBtn, "ic_shield", 19, C_ON_GREEN);
-        Button ownerCheckBtn = styledButton(ownerCard,
-                "دۆخی device owner بپشکنە", false,
-                v -> accessAction("owner-check"));
-        btnIcon(ownerCheckBtn, "ic_pulse", 18, C_ACCENT);
-        Button ownerRevokeBtn = styledButton(ownerCard,
-                "دەسەڵاتی خاوەن لاببە بە Shizuku (revoke)", false,
-                v -> accessAction("owner-revoke"));
-        btnIcon(ownerRevokeBtn, "ic_lock", 18, C_ACCENT);
+        // ---- Shizuku authority card (v3.26: owner feature removed) ----
+        LinearLayout authorityCard = accessCard(accessCol, "ic_shield",
+                "\u062f\u06d5\u0633\u06d5\u06b5\u0627\u062a\u06cc Shizuku");
+        cardSubtitle(authorityCard,
+                "\u0628\u06d5 Shizuku \u0647\u06d5\u0645\u0648\u0648 \u0645\u06c6\u06b5\u06d5\u062a \u0648 appops \u0648 \u062f\u06d5\u0633\u062a\u06af\u06d5\u06cc\u0634\u062a\u0646 \u062f\u06d5\u062f\u0631\u06ce\u062a \u0628\u06d5 \u0626\u06d5\u067e\u06d5\u06a9\u06d5. "
+                + "\u0626\u06d5\u0646\u062c\u0627\u0645\u06d5 \u0695\u0627\u0633\u062a\u06d5\u06a9\u06d5 \u067e\u06cc\u0634\u0627\u0646 \u062f\u06d5\u062f\u0631\u06ce\u062a.");
+        authorityStatusView = monoText();
+        authorityStatusView.setTextColor(C_MUTED);
+        authorityStatusView.setTextSize(13);
+        authorityStatusView.setPadding(0, dp(8), 0, 0);
+        authorityStatusView.setTextIsSelectable(true);
+        authorityStatusView.setText("Shizuku: \u067e\u0634\u06a9\u0646\u06cc\u0646 \u0628\u06a9\u06d5 \u0628\u06c6 \u0628\u06cc\u0646\u06cc\u0646\u06cc \u062f\u06c6\u062e\u06d5\u06a9\u06d5.");
+        authorityCard.addView(authorityStatusView);
+        Button authorityGrantBtn = styledButton(authorityCard,
+                "\u0647\u06d5\u0645\u0648\u0648 \u062f\u06d5\u0633\u06d5\u06b5\u0627\u062a \u0628\u062f\u06d5 \u0628\u06d5 Shizuku", true,
+                v -> accessAction("authority-grant"));
+        btnIcon(authorityGrantBtn, "ic_shield", 19, C_ON_GREEN);
+        Button authorityCheckBtn = styledButton(authorityCard,
+                "\u062f\u06c6\u062e\u06cc Shizuku \u0648 root \u0628\u067e\u0634\u06a9\u0646\u06d5", false,
+                v -> accessAction("authority-check"));
+        btnIcon(authorityCheckBtn, "ic_pulse", 18, C_ACCENT);
 
         // ---- Status card ----
         LinearLayout statusCard = accessCard(accessCol, "ic_pulse", "\u062f\u06c6\u062e");
@@ -2545,10 +2583,10 @@ public class MainActivity extends Activity {
                     + "Use mt_file_*/mt_apk_*/mt_zip_* tools when available; if absent, ask user to start MCP Service and restart OpenCode.\n"
                     + "Limits: virtual MAC does not change the phone hardware MAC or SIM/carrier public IP.\n"
                     + "# v3.22 much more Android authority\n"
-                    + "GET /phone/capabilities  GET /phone/device-owner  POST /phone/device-owner/grant  POST /phone/device-owner/revoke?confirm=1&full=1 "
+                    + "GET /phone/capabilities  GET /phone/authority  POST /phone/authority/grant  POST /phone/authority/revoke?confirm=1&full=1 "
                     + "(Shizuku: pm grant all runtime perms + appops allow + accessibility + notification "
-                    + "listener + device-admin + dpm set-device-owner attempt with exact result; Android "
-                    + "normally blocks device-owner on an already-set-up phone with accounts - no bypass)\n"
+                    + "listener + device-admin with exact result; Android "
+                    + "limits are reported honestly - no bypass)\n"
                     + "Apps: GET /phone/apps/info?package= POST /phone/apps/force-stop?package= "
                     + "/phone/apps/clear-cache?package= /phone/apps/install?path= (installer UI, user taps, never silent)\n"
                     + "Settings/display: GET /phone/settings/get?ns=system|secure|global&key= "
@@ -2562,7 +2600,7 @@ public class MainActivity extends Activity {
                     + "Intents: POST /phone/alarm?hour=&minute=&label= /phone/timer?seconds= "
                     + "/phone/open-url?url=https://.. /phone/share body=text\n"
                     + "RE/web: apk-audit app.apk | web-audit https://site | install-re-tools android|web (authorized only)\n"
-                    + "phone helper shortcuts: phone capabilities | phone owner | phone owner-grant | "
+                    + "phone helper shortcuts: phone capabilities | phone authority | phone authority-grant | "
                     + "phone torch on | phone sensors | phone telephony | phone processes | phone logcat\n"
                     + "# v3.23 dedicated Shizuku endpoints (validated, concise, real exit/output)\n"
                     + "Prefer these over raw /phone/shell. Destructive ones need confirm=1. "
@@ -2596,15 +2634,15 @@ public class MainActivity extends Activity {
                     + "# Shizuku capability map (basis: https://github.com/timschneeb/awesome-shizuku)\n"
                     + "Reference list only - no code copied from listed apps, no APK downloads/installs from ShizuStore or elsewhere, no silent install. "
                     + "Works with official Shizuku and API-compatible forks (official app is broken on Android 17 per the list; no specific fork required). "
-                    + "Shizuku = shell uid 2000, not root, not device owner by itself.\n"
+                    + "Shizuku = shell uid 2000, not root by itself.\n"
                     + "AI agents: Cyber Yousf itself (OpenCode+Claude, phone bridge, accessibility, input, screen capture/record, ui dump). "
                     + "Virtual-display agents: future/not in 3.23 (large, needs virtual display + OCR stack).\n"
                     + "Automation: am start/stopservice/broadcast, alarm/timer intents, jobscheduler/alarm dumps, input tap/swipe/keyevent/text. "
                     + "No background trigger engine in 3.23.\n"
                     + "Customization: settings presets dark/light/DND, wallpaper, volume, torch, display brightness/rotation/timeout, overscan, refresh-rate settings.\n"
                     + "Development utilities: logcat tag/priority, dumpsys trimmed, getprop, pm compile, ui dump, content query.\n"
-                    + "Device owner DPM: /phone/device-owner status + grant/revoke authority, /phone/dpm/status. "
-                    + "True device-owner only if Android accepts dpm set-device-owner (usually needs no accounts); never claimed when rejected.\n"
+                    + "Authority: /phone/authority status + grant/revoke, /phone/dpm/status. "
+                    + "Results are reported exactly as Android returns them; never faked.\n"
                     + "Display: brightness/rotation/timeout, overscan, refresh settings, screen capture/record. OEM may ignore overscan/refresh - report real result.\n"
                     + "File management: sdcard list/read/write/mkdir/move/delete(confirm)/stat/du/find, MediaStore query. Other apps' private data: not readable via shell uid.\n"
                     + "Input methods: /phone/input/ime list/set, input text/keyevent.\n"
@@ -2753,9 +2791,9 @@ public class MainActivity extends Activity {
                 if (agents.exists() && !readText(agents).contains("cyber-v322")) {
                     String extra = "\n<!-- cyber-v322 -->\n"
                             + "v3.22 AUTHORITY: you have much more control over the real Android phone. "
-                            + "First check: phone capabilities (Shizuku/root/accessibility/device-admin/device-owner). "
-                            + "To grant everything Shizuku can: phone owner-grant (pm grant + appops + accessibility + "
-                            + "notification listener + device-admin + dpm set-device-owner attempt). Device-owner is "
+                            + "First check: phone capabilities (Shizuku/root/accessibility/device-admin). "
+                            + "To grant everything Shizuku can: phone authority-grant (pm grant + appops + accessibility + "
+                            + "notification listener + device-admin). Authority is "
                             + "normally blocked by Android on an already-set-up phone with accounts; report the exact "
                             + "result, never claim success without proof, never bypass security. New bridge commands "
                             + "(see PHONE.md): apps info/force-stop/clear-cache/install (installer UI only, user taps, "
@@ -3945,45 +3983,25 @@ public class MainActivity extends Activity {
                     }
                     break;
                 }
-                case "owner-check":
+                case "authority-check":
                     new Thread(() -> {
-                        String out = bridge != null ? bridge.deviceOwnerStatus()
+                        String out = bridge != null ? bridge.authorityStatus()
                                 : "bridge not started yet";
                         accessLog(out);
-                        ui.post(() -> { if (ownerStatusView != null)
-                            ownerStatusView.setText(out); });
+                        ui.post(() -> { if (authorityStatusView != null)
+                            authorityStatusView.setText(out); });
                     }).start();
                     break;
-                case "owner-grant":
+                case "authority-grant":
                     accessLog("Granting authority via Shizuku (permissions/appops/"
-                            + "accessibility/listener/device-admin/device-owner attempt)...");
+                            + "accessibility/listener/device-admin)...");
                     new Thread(() -> {
                         String out = bridge != null ? bridge.grantAuthority()
                                 : "bridge not started yet";
                         accessLog(out);
-                        ui.post(() -> { if (ownerStatusView != null)
-                            ownerStatusView.setText(out); refreshAccess(); });
+                        ui.post(() -> { if (authorityStatusView != null)
+                            authorityStatusView.setText(out); refreshAccess(); });
                     }).start();
-                    break;
-                case "owner-revoke":
-                    new android.app.AlertDialog.Builder(this)
-                            .setTitle("دەسەڵاتی خاوەن لاببە؟")
-                            .setMessage("Device admin / device owner بە Shizuku لادەبرێت "
-                                    + "(هەوڵ دەدرێت و ئەنجامە ڕاستەکە پیشان دەدرێت). "
-                                    + "دڵنیایت؟")
-                            .setNegativeButton("هەڵوەشاندنەوە", null)
-                            .setPositiveButton("بەڵێ، لاببە", (d, w) -> {
-                                accessLog("Revoking owner authority via Shizuku...");
-                                new Thread(() -> {
-                                    String out = bridge != null
-                                            ? bridge.revokeAuthority(true)
-                                            : "bridge not started yet";
-                                    accessLog(out);
-                                    ui.post(() -> { if (ownerStatusView != null)
-                                        ownerStatusView.setText(out); refreshAccess(); });
-                                }).start();
-                            })
-                            .show();
                     break;
                 case "rootcheck":
                     new Thread(() -> accessLog(rootCheck())).start();
@@ -5268,7 +5286,7 @@ public class MainActivity extends Activity {
                     + "host shell, Android permissions, /sdcard) UNLESS the user explicitly says do it in your "
                     + "own Linux system/sandbox. Linux /root/work is only your workbench for code/files asked "
                     + "for there. Act on the phone first, verify on the phone, report what the phone returned. "
-                    + "New v3.22 authority commands are in PHONE.md (capabilities, device-owner grant/revoke, "
+                    + "New v3.22 authority commands are in PHONE.md (capabilities, authority grant/revoke, "
                     + "apps, settings, display, torch, sensors, media, sms/calls/calendar, alarm/timer).\n";
             for (File f : targets) {
                 if (f.getParentFile() != null) f.getParentFile().mkdirs();

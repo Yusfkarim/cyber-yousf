@@ -560,14 +560,14 @@ public class PhoneBridge {
             }
             case "/phone/capabilities":
                 return capabilities();
-            case "/phone/device-owner":
-                return deviceOwnerStatus();
-            case "/phone/device-owner/grant":
+            case "/phone/authority":
+                return authorityStatus();
+            case "/phone/authority/grant":
                 return grantAuthority();
-            case "/phone/device-owner/revoke": {
+            case "/phone/authority/revoke": {
                 if (!"1".equals(q.get("confirm")))
                     return "refused: add confirm=1 to revoke owner authority"
-                            + " (device-admin/device-owner removal attempt via Shizuku)\n";
+                            + " (device-admin removal via Shizuku)\n";
                 return revokeAuthority("1".equals(q.get("full")));
             }
             case "/phone/apps/info": {
@@ -1389,7 +1389,7 @@ public class PhoneBridge {
                         + "GET  /phone/sensors /phone/nfc /phone/usb /phone/notifications/list\n"
                         + "POST /phone/sms/send?to=&text=  POST /phone/call?number=  GET /phone/contacts?filter=\n"
                         + "POST /phone/camera  POST /phone/vpn?state=prepare|start|stop\n"
-                        + "v3.22 authority: GET /phone/capabilities /phone/device-owner  POST /phone/device-owner/grant (Shizuku pm grant+appops+a11y+listener+admin+owner attempt)  POST /phone/device-owner/revoke?confirm=1[&full=1]\n"
+                        + "v3.22 authority: GET /phone/capabilities /phone/authority  POST /phone/authority/grant (Shizuku pm grant+appops+a11y+listener+admin+owner attempt)  POST /phone/authority/revoke?confirm=1[&full=1]\n"
                         + "GET /phone/apps/info?package=  POST /phone/apps/force-stop?package= /phone/apps/clear-cache?package= /phone/apps/install?path= (installer UI, never silent)\n"
                         + "GET /phone/settings/get?ns=&key=  POST /phone/settings/set?ns=&key=&value= /phone/display?brightness=&timeout=&rotation= /phone/volume?stream=&level=\n"
                         + "POST /phone/torch?state=on|off /phone/vibrate?ms= /phone/wallpaper?path=  GET /phone/sensors/read?seconds= /phone/telephony /phone/processes /phone/logcat?lines=\n"
@@ -1426,7 +1426,7 @@ public class PhoneBridge {
     private String a11yOff() {
         return "accessibility service NOT enabled. Open Settings > Accessibility > "
                 + "OpenCode Linux and enable it (Access tab), or POST "
-                + "/phone/device-owner/grant via Shizuku.\n";
+                + "/phone/authority/grant via Shizuku.\n";
     }
 
     private static final java.util.Set<String> BATCH_OK =
@@ -2005,7 +2005,7 @@ public class PhoneBridge {
         StringBuilder sb = new StringBuilder();
         sb.append("Cyber Yousf Android authority (v3.23)\n");
         sb.append("shizuku: ").append(host.shizukuStatus()).append('\n');
-        sb.append(deviceOwnerStatus());
+        sb.append(authorityStatus());
         sb.append("accessibility: ").append(PhoneAccessibilityService.instance != null
                 ? "enabled" : "not enabled").append('\n');
         sb.append("notificationListener: ")
@@ -2023,14 +2023,14 @@ public class PhoneBridge {
                     .append(Environment.isExternalStorageManager()).append('\n');
         }
         sb.append("permissions:\n").append(host.permissionsStatus());
-        sb.append("Grant more: POST /phone/device-owner/grant (Shizuku pm grant + appops"
-                + " + accessibility/notification listener + device-admin + device-owner attempt)\n");
+        sb.append("Grant more: POST /phone/authority/grant (Shizuku pm grant + appops"
+                + " + accessibility/notification listener + device-admin)\n");
         sb.append("Limits: no silent install/open without user tap, no bypassing Android"
                 + " security, fake root (proot) is not device root.\n");
         return sb.toString();
     }
 
-    public String deviceOwnerStatus() {
+    public String authorityStatus() {
         String pkg = context.getPackageName();
         StringBuilder sb = new StringBuilder();
         try {
@@ -2039,24 +2039,17 @@ public class PhoneBridge {
                             context.getSystemService(Context.DEVICE_POLICY_SERVICE);
             ComponentName admin = new ComponentName(context, AdminReceiver.class);
             if (dpm != null) {
-                sb.append("deviceOwner=").append(dpm.isDeviceOwnerApp(pkg)).append('\n');
-                sb.append("profileOwner=").append(dpm.isProfileOwnerApp(pkg)).append('\n');
                 sb.append("deviceAdminActive=").append(dpm.isAdminActive(admin)).append('\n');
             }
         } catch (Exception e) {
-            sb.append("deviceOwner check error: ").append(e).append('\n');
+            sb.append("authority check error: ").append(e).append('\n');
         }
         sb.append(host.hostShell("dpm list-owners; echo ---; id", true));
         return sb.toString();
     }
 
-    /**
-     * Grant everything Shizuku shell (uid 2000) / root can grant, then
-     * ATTEMPT dpm set-device-owner and report the exact result.
-     * Honest limit: Android normally blocks set-device-owner on an
-     * already-set-up phone with accounts (provisioning is a setup-time
-     * flow). No security bypass / factory-reset tricks are used.
-     */
+    /** Grant everything Shizuku shell (uid 2000) / root can grant,
+     *  reporting the exact result of each step. */
     public String grantAuthority() {
         String pkg = context.getPackageName();
         String admin = pkg + "/com.yusf.opencodelinux.AdminReceiver";
@@ -2122,40 +2115,26 @@ public class PhoneBridge {
                 .append(" 2>&1 | head -n 2; ");
         cmd.append("echo == device admin ==; ");
         cmd.append("dpm set-active-admin ").append(admin).append(" 2>&1; ");
-        cmd.append("echo == device owner attempt ==; ");
-        cmd.append("dpm set-device-owner ").append(admin).append(" 2>&1; ");
-        cmd.append("echo == owners after ==; dpm list-owners; ");
+        cmd.append("echo == done ==; ");
         String out = host.hostShell(cmd.toString(), true);
-        return "Grant authority via Shizuku/root (v3.22)\n" + out
-                + "\n" + deviceOwnerStatus()
-                + "HONEST LIMIT: device-owner provisioning is normally only allowed"
-                + " during first setup / on a phone with no accounts; Android blocks"
-                + " dpm set-device-owner on an already-set-up phone (exact error above"
-                + " if so). Cyber Yousf does not bypass Android security and does not"
-                + " use factory-reset tricks. Everything Shizuku can grant (permissions,"
-                + " appops, accessibility, notification listener, device-admin) was"
-                + " attempted above with its exact result.\n";
+        return "Grant authority via Shizuku/root (v3.26)\n" + out
+                + "\n" + authorityStatus()
+                + "Everything Shizuku can grant (permissions, appops, "
+                + "accessibility, notification listener, device-admin) was "
+                + "attempted above with its exact result.\n";
     }
 
-    /**
-     * Revoke owner authority via Shizuku/root: remove device-admin and
-     * attempt to clear device-owner, exact results reported. Android may
-     * refuse clearing a real device owner outside provisioning rules;
-     * no security bypass is used. full=true also resets appops and
-     * removes our accessibility/notification-listener entries.
-     */
+    /** Revoke authority via Shizuku/root: remove device-admin; full=true also resets appops and removes accessibility/listener entries. */
     public String revokeAuthority(boolean full) {
         String pkg = context.getPackageName();
         String admin = pkg + "/com.yusf.opencodelinux.AdminReceiver";
         String a11y = pkg + "/com.yusf.opencodelinux.PhoneAccessibilityService";
         String listener = pkg + "/com.yusf.opencodelinux.PhoneNotificationListener";
         StringBuilder cmd = new StringBuilder();
-        cmd.append("echo == owners before ==; dpm list-owners; ");
+
         cmd.append("echo == remove device admin ==; ");
         cmd.append("dpm remove-active-admin ").append(admin).append(" 2>&1; ");
-        cmd.append("echo == clear device owner attempts ==; ");
-        cmd.append("dpm clear-device-owner 2>&1; ");
-        cmd.append("cmd device_policy clear-device-owner 2>&1 | head -n 3; ");
+
         if (full) {
             cmd.append("echo == appops reset + listener/a11y remove ==; ");
             cmd.append("cmd appops reset ").append(pkg).append(" 2>&1 | head -n 2; ");
@@ -2172,13 +2151,11 @@ public class PhoneBridge {
                         .append(cleaned.isEmpty() ? "null" : cleaned).append("; ");
             }
         }
-        cmd.append("echo == owners after ==; dpm list-owners; ");
+
         String out = host.hostShell(cmd.toString(), true);
-        return "Revoke owner authority via Shizuku/root (v3.22, full=" + full + ")\n"
-                + out + "\n" + deviceOwnerStatus()
-                + "Note: if Android refuses to clear a real device owner, the exact"
-                + " error is above; removal then needs the normal Settings/device-owner"
-                + " flow. No security bypass is used.\n";
+        return "Revoke authority via Shizuku/root (v3.26, full=" + full + ")\n"
+                + out + "\n" + authorityStatus()
+                + "Exact results above; no security bypass is used.\n";
     }
 
     private String sensorsRead(int seconds) throws Exception {
@@ -2278,7 +2255,7 @@ public class PhoneBridge {
 
     private String smsList(int limit) {
         if (!hasPerm(Manifest.permission.READ_SMS))
-            return "READ_SMS not granted (Access tab, or POST /phone/device-owner/grant via Shizuku)\n";
+            return "READ_SMS not granted (Access tab, or POST /phone/authority/grant via Shizuku)\n";
         StringBuilder sb = new StringBuilder();
         android.database.Cursor c = context.getContentResolver().query(
                 Uri.parse("content://sms/inbox"),
@@ -2299,7 +2276,7 @@ public class PhoneBridge {
 
     private String callsList(int limit) {
         if (!hasPerm(Manifest.permission.READ_CALL_LOG))
-            return "READ_CALL_LOG not granted (Access tab, or POST /phone/device-owner/grant via Shizuku)\n";
+            return "READ_CALL_LOG not granted (Access tab, or POST /phone/authority/grant via Shizuku)\n";
         StringBuilder sb = new StringBuilder();
         android.database.Cursor c = context.getContentResolver().query(
                 android.provider.CallLog.Calls.CONTENT_URI,
@@ -2323,7 +2300,7 @@ public class PhoneBridge {
 
     private String calendarList(int limit) {
         if (!hasPerm(Manifest.permission.READ_CALENDAR))
-            return "READ_CALENDAR not granted (Access tab, or POST /phone/device-owner/grant via Shizuku)\n";
+            return "READ_CALENDAR not granted (Access tab, or POST /phone/authority/grant via Shizuku)\n";
         StringBuilder sb = new StringBuilder();
         long now = System.currentTimeMillis();
         android.database.Cursor c = context.getContentResolver().query(

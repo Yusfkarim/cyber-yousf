@@ -6,7 +6,7 @@ import android.content.Intent;
 import android.widget.Toast;
 
 /** Optional device-admin receiver. User enables it manually in Settings.
- *  Gives lock-now / password-policy style powers only; not root, not device owner. */
+ *  Gives lock-now / password-policy style powers only; not root. */
 public class AdminReceiver extends DeviceAdminReceiver {
     @Override
     public void onEnabled(Context context, Intent intent) {
