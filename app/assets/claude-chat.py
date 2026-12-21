@@ -623,7 +623,7 @@ OPENCODE_FREE_FALLBACK = ["big-pickle", "mimo-v2.6-flash-free",
 def zen_free_models():
     try:
         req = urllib.request.Request("https://opencode.ai/zen/v1/models",
-            headers={"User-Agent": "CyberYousf/3.24"})
+            headers={"User-Agent": "CyberYousf/3.25"})
         with urllib.request.urlopen(req, timeout=6) as r:
             d = json.load(r)
         out = []
@@ -2466,7 +2466,7 @@ body{background:
 
 /* ===== 3.24 declutter top: compact card, one neat action row ===== */
 .hdr{align-items:center;gap:11px;padding:10px 13px;border-radius:16px}
-.hdr .logo{font-size:11.5px;line-height:1.3;flex:none}
+.hdr .logo{flex:none;width:46px;height:46px;line-height:0;filter:drop-shadow(0 4px 10px rgba(0,0,0,.45))}.hdr .logo svg{display:block}
 .hdr .meta{flex:1;min-width:0;padding-top:0}
 .htitle{display:flex;align-items:center;gap:7px;font-size:15.5px;white-space:nowrap}
 #hdot{width:8px;height:8px;border-radius:50%;background:#7fb069;flex:none;
@@ -2522,9 +2522,8 @@ body{background:
 #modelrefresh{margin-top:10px}
 </style></head><body>
 <div id="term">
- <div class="hdr"><div class="logo">▐▛███▜▌
-▝▜█████▛▘</div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.24</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.25</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -2533,7 +2532,7 @@ body{background:
  <div id="spin"></div>
 </div>
 <div id="modelpanel">
- <div class="provcard"><div class="phead"><h2>مۆدێلەکان</h2>
+ <div class="provcard"><div class="phead"><h2><svg viewBox="0 0 100 100" width="20" height="20" style="vertical-align:-4px;margin-inline-end:6px" aria-hidden="true"><path fill="#d97757" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></svg>مۆدێلەکان</h2>
  <button class="pbtn2" id="modelclose">داخستن ✕</button></div>
  <input id="modelsearch" dir="auto" placeholder="گەڕان بە ناوی مۆدێل…">
  <div id="modellist"></div>

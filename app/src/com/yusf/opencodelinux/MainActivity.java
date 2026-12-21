@@ -525,7 +525,7 @@ public class MainActivity extends Activity {
                 loadOpenCodeWhenReady();
         });
         bar.addView(opencodeTabBtn);
-        claudeTabBtn = barButton("Claude", "ic_terminal", 1.0f, v -> {
+        claudeTabBtn = barButton("Claude", "ic_claude", 1.0f, v -> {
             show(claudePanel);
             if (claudeWebView != null && claudeWebView.getUrl() == null
                     && claudePendingUrl == null)
@@ -830,7 +830,7 @@ public class MainActivity extends Activity {
         promptStatusView.setPadding(0, dp(12), 0, 0);
         promptCard.addView(promptStatusView);
         // ---- Claude Code system prompt (v3.9, separate from OpenCode) ----
-        LinearLayout claudePromptCard = accessCard(promptCol, "ic_terminal", "پرۆمپتی Claude");
+        LinearLayout claudePromptCard = accessCard(promptCol, "ic_claude", "پرۆمپتی Claude");
         cardSubtitle(claudePromptCard, "پرۆمپتی تایبەتی Claude Code لێرە بنووسە؛ جیاوازە لە پرۆمپتی OpenCode و لە هەموو دانیشتنێکی Claude بار دەبێت.");
         claudePromptInput = new EditText(this);
         claudePromptInput.setHint("بۆ نموونە: هەمیشە بە کوردی وەڵام بدەرەوە و کارەکان لەسەر مۆبایلەکە بکە…");
@@ -917,7 +917,7 @@ public class MainActivity extends Activity {
         String[] segLabels = new String[]{
                 "\u067e\u0631\u06c6\u0645\u067e\u062a\u06cc Claude",
                 "\u067e\u0631\u06c6\u0645\u067e\u062a\u06cc OpenCode"};
-        String[] segIcons = new String[]{"ic_terminal", "ic_code"};
+        String[] segIcons = new String[]{"ic_claude", "ic_code"};
         for (int i = 0; i < 2; i++) {
             final int idx = i;
             Button sb = new Button(this);
@@ -1033,7 +1033,7 @@ public class MainActivity extends Activity {
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             lp.setMargins(dp(4), dp(10), dp(4), dp(2));
             pill.setLayoutParams(lp);
-            btnIcon(pill, "claude".equals(code) ? "ic_terminal" : "ic_code",
+            btnIcon(pill, "claude".equals(code) ? "ic_claude" : "ic_code",
                     14, C_ACCENT);
             agentModePills.add(pill);
             modeRow.addView(pill);

@@ -18,6 +18,14 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.25 (2026-12-21) - beautiful Claude icon
+- The ugly block-character Claude logo in the chat card is replaced
+  by a crisp vector Claude spark (12 tapered rays, terracotta
+  gradient on a warm-charcoal rounded tile, inline SVG, no
+  pixelation at any size). Same mark in the model-picker heading
+  and as native vector drawable ic_claude for the Claude tab,
+  Claude prompt card and agent selector. Launcher icon unchanged.
+
 ## v3.24 (2026-12-21) - custom providers really fixed + decluttered top
 - Root cause of the NVIDIA 401 JWS/JWE error: the /v1/models list is
   public (no key needed), so pulling models never proved the key works;
