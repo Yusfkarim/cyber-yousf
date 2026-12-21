@@ -172,6 +172,11 @@ public class PhoneBridge {
             // constant-time compare. Clients (phone helper, PHONE.md
             // examples) already send the header.
             String given = headers.get("x-phone-token");
+            if (given == null) {
+                String auth = headers.get("authorization");
+                if (auth != null && auth.startsWith("Bearer "))
+                    given = auth.substring(7).trim();
+            }
             int code = 200;
             String result;
             boolean tokenOk = given != null && java.security.MessageDigest.isEqual(
@@ -231,6 +236,30 @@ public class PhoneBridge {
     private String route(String method, String path, Map<String, String> q, String body)
             throws Exception {
         audit(method, path);
+        // v3.32: mutating fast/tool routes require POST. GET is only
+        // for observe/status/snapshot/journal/replay/timings/doctor/
+        // selfcheck/notes-list.
+        if (path.startsWith("/phone/fast/") || path.startsWith("/phone/tool/")
+                || path.equals("/phone/mcp")) {
+            boolean getOk = path.equals("/phone/fast/snapshot")
+                    || path.equals("/phone/fast/status")
+                    || path.equals("/phone/fast/journal")
+                    || path.equals("/phone/fast/replay")
+                    || path.equals("/phone/fast/timings")
+                    || path.equals("/phone/fast/doctor")
+                    || path.equals("/phone/fast/selfcheck")
+                    || path.equals("/phone/fast/notes")
+                    || path.equals("/phone/fast/macros")
+                    || path.equals("/phone/fast/focus")
+                    || path.equals("/phone/fast/reflect")
+                    || path.equals("/phone/tool/desktop_observe")
+                    || path.equals("/phone/tool/session_status");
+            if (method.equals("GET") && !getOk)
+                return "FAIL method: POST required for " + path + "\n";
+            if (!method.equals("GET") && !method.equals("POST"))
+                return "FAIL method: " + method + " not allowed for "
+                        + path + "\n";
+        }
         switch (path) {
             case "/phone/health":
                 return "ok host-bridge android=" + Build.VERSION.RELEASE
@@ -316,13 +345,49 @@ public class PhoneBridge {
                             + "OpenCode Linux and enable it (Access tab button).\n";
                 }
                 String action = q.getOrDefault("action", "text");
+                if (action.equals("text"))
+                    return "window=" + svc.windowPackage() + "\n"
+                            + svc.dumpText();
+                if (!method.equals("POST"))
+                    return "FAIL method: POST required for accessibility"
+                            + " action=" + action + "\n";
                 switch (action) {
-                    case "text": return svc.dumpText();
-                    case "click": return "click " + q.get("text") + " -> "
-                            + svc.clickText(q.getOrDefault("text", "")) + "\n";
-                    case "settext": return "settext -> "
-                            + svc.setText(q.getOrDefault("text", ""), q.getOrDefault("value", "")) + "\n";
-                    default: return "global " + action + " -> " + svc.global(action) + "\n";
+                    case "click": {
+                        String text = q.getOrDefault("text", "").trim();
+                        if (text.isEmpty())
+                            return "usage: POST /phone/accessibility"
+                                    + "?action=click&text=OK\n";
+                        return fastAct("click", text) + "\n";
+                    }
+                    case "settext": {
+                        String text = q.getOrDefault("text", "").trim();
+                        String value = q.getOrDefault("value", body);
+                        if (value.isEmpty())
+                            return "usage: POST /phone/accessibility"
+                                    + "?action=settext&text=field&value=x\n";
+                        return fastAct("type", value, "", -1, text,
+                                false, 10) + "\n";
+                    }
+                    case "back": case "home": case "recents":
+                    case "notifications":
+                        return fastAct(action, "") + "\n";
+                    case "lock": {
+                        String decision = FastLogic.modeDecision(
+                                PhoneAccessibilityService.mode, "home");
+                        if (decision.equals("PLAN"))
+                            return "PLAN lock (dry: nothing executed)\n";
+                        if (decision.equals("ANNOTATE"))
+                            return "GUIDE would lock the screen"
+                                    + " (not executed)\n";
+                        if (PhoneAccessibilityService.stopped)
+                            return "STOPPED "
+                                    + PhoneAccessibilityService.pausedReason
+                                    + "\n";
+                        return "global lock -> " + svc.global("lock") + "\n";
+                    }
+                    default:
+                        return "usage: action=text|click|settext|back|home|"
+                                + "recents|notifications|lock\n";
                 }
             }
             case "/phone/wifi":
@@ -812,222 +877,475 @@ public class PhoneBridge {
             }
 
 
+            // ---- v3.31/v3.32 fast screen control + MCP-style tools ----
+            // Every acting verb goes through fastAct(): mode matrix
+            // (dry=plan, guide=annotate only, background=node actions
+            // only, drive=gestures+bring-forward), stop, scope lock,
+            // journal + timings. Mutating routes require POST (guard
+            // at the top of route()).
             case "/phone/fast/mode": {
-                String m = q.getOrDefault("m", body.trim()).toLowerCase();
-                if (!m.equals("dry")&&!m.equals("background")&&!m.equals("drive")&&!m.equals("guide"))
+                String m = q.getOrDefault("m", body.trim())
+                        .toLowerCase(java.util.Locale.ROOT);
+                if (!m.equals("dry") && !m.equals("background")
+                        && !m.equals("drive") && !m.equals("guide"))
                     return "usage: POST /phone/fast/mode?m=dry|background|drive|guide\n";
                 PhoneAccessibilityService.mode = m;
+                PhoneAccessibilityService.journal.add("mode", m,
+                        "OK mode=" + m, false, 0, 0, 0);
                 return "mode=" + m + "\n";
             }
-            case "/phone/tool/desktop_observe": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
-                long t0 = System.currentTimeMillis();
-                String snap = svc.snapshot();
-                return snap + "bytes=" + snap.length() + " ms="
-                    + (System.currentTimeMillis()-t0) + " mode="
-                    + PhoneAccessibilityService.mode + "\n";
-            }
-            case "/phone/tool/overlay_annotate": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
-                return svc.annotate(q.getOrDefault("text", body.trim())) + "\n";
-            }
-            case "/phone/tool/session_status":
-                return "mode=" + PhoneAccessibilityService.mode + " stopped="
-                    + PhoneAccessibilityService.stopped + " a11y="
-                    + (PhoneAccessibilityService.instance!=null) + "\n";
-            case "/phone/tool/session_stop":
-                PhoneAccessibilityService.stopped = true;
-                return "STOPPED (execution halts between steps)\n";
-            case "/phone/tool/session_resume":
-                PhoneAccessibilityService.stopped = false;
-                return "RESUMED mode=" + PhoneAccessibilityService.mode + "\n";
-            case "/phone/fast/do": {
-                // Instant no-model commands: scroll down/up, back, home,
-                // open <pkg>, tap <text>
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
-                long t0 = System.currentTimeMillis();
-                String cmd = q.getOrDefault("cmd", body.trim()).trim();
-                String low = cmd.toLowerCase(); String r;
-                if (low.equals("scroll down")) r = svc.scrollDir(true);
-                else if (low.equals("scroll up")) r = svc.scrollDir(false);
-                else if (low.equals("back")) r = "back -> " + svc.global("back");
-                else if (low.equals("home")) r = "home -> " + svc.global("home");
-                else if (low.startsWith("open ")) r = launchApp(cmd.substring(5).trim()).trim();
-                else if (low.startsWith("tap ")) r = svc.clickTarget(cmd.substring(4).trim());
-                else r = "usage: scroll down|scroll up|back|home|open <pkg>|tap <text>";
-                return r + " ms=" + (System.currentTimeMillis()-t0) + "\n";
-            }
-
-            case "/phone/fast/shellbatch": {
-                // Many shell commands, ONE call, compact capped output each.
-                long t0 = System.currentTimeMillis();
-                StringBuilder out = new StringBuilder(); int i = 0;
-                for (String line : body.split("\n")) {
-                    String c = line.trim(); if (c.isEmpty()) continue;
-                    i++;
-                    String r = host.hostShell(c, true);
-                    if (r.length() > 600) r = r.substring(0,600) + "...[capped]\n";
-                    out.append("== ").append(i).append(": ").append(c).append("\n").append(r);
-                }
-                return out.toString() + "ms=" + (System.currentTimeMillis()-t0) + "\n";
-            }
+            case "/phone/tool/desktop_observe":
             case "/phone/fast/snapshot": {
                 PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
                 if (svc == null) return a11yOff();
                 long t0 = System.currentTimeMillis();
+                String snap = svc.snapshot(
+                        q.getOrDefault("filter", "concise"),
+                        "1".equals(q.get("diff")));
+                return snap + "bytes=" + snap.length() + " ms="
+                        + (System.currentTimeMillis() - t0) + " mode="
+                        + PhoneAccessibilityService.mode + "\n";
+            }
+            case "/phone/tool/overlay_annotate":
+            case "/phone/fast/annotate": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                java.util.List<String> targets = new java.util.ArrayList<>();
+                String text = q.getOrDefault("text", "");
+                if (!text.trim().isEmpty()) targets.add(text.trim());
+                for (String line : body.split("\n"))
+                    if (!line.trim().isEmpty()) targets.add(line.trim());
+                if (targets.isEmpty())
+                    return "usage: POST /phone/tool/overlay_annotate?text=Send"
+                            + " (or body=one target per line)\n";
+                return svc.annotateMulti(targets) + "\n";
+            }
+            case "/phone/fast/annotate/clear":
+            case "/phone/tool/overlay_clear": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                return svc.clearAnnotate() + "\n";
+            }
+            case "/phone/tool/session_status":
+            case "/phone/fast/status":
+                return sessionStatus() + "\n";
+            case "/phone/tool/session_stop":
+            case "/phone/fast/stop":
+                PhoneAccessibilityService.stopWith("session_stop");
+                PhoneAccessibilityService.journal.add("stop", "session_stop",
+                        "STOPPED", false, 0, 0, 0);
+                return "STOPPED (execution halts immediately, incl. inside"
+                        + " wait; session_resume to continue)\n";
+            case "/phone/tool/session_resume":
+            case "/phone/fast/resume":
+                PhoneAccessibilityService.resume();
+                PhoneAccessibilityService.journal.add("resume", "",
+                        "RESUMED", false, 0, 0, 0);
+                return "RESUMED mode=" + PhoneAccessibilityService.mode + "\n";
+            case "/phone/fast/lock": {
+                String arg = q.getOrDefault("package", body.trim()).trim();
+                if (arg.isEmpty())
+                    return "usage: POST /phone/fast/lock?package=com.example"
+                            + " (or app name)\n";
+                String[] err = new String[1];
+                String pkg = resolveApp(arg, err);
+                if (pkg == null) return err[0] + "\n";
+                PhoneAccessibilityService.lockPkg = pkg;
+                PhoneAccessibilityService.journal.add("lock", pkg,
+                        "OK locked", false, 0, 0, 0);
+                return "OK locked to " + pkg + " (" + appLabel(pkg)
+                        + "); open/home/recents/notifications blocked until"
+                        + " POST /phone/fast/unlock\n";
+            }
+            case "/phone/fast/unlock":
+                PhoneAccessibilityService.lockPkg = "";
+                PhoneAccessibilityService.journal.add("unlock", "",
+                        "OK unlocked", false, 0, 0, 0);
+                return "OK unlocked\n";
+            case "/phone/fast/notes": {
+                String pkg = q.getOrDefault("package", "").trim();
+                if (pkg.isEmpty()) {
+                    PhoneAccessibilityService svc =
+                            PhoneAccessibilityService.instance;
+                    pkg = svc == null ? "" : svc.windowPackage();
+                }
+                java.util.List<String> list =
+                        PhoneAccessibilityService.notes.list(pkg);
+                StringBuilder sb = new StringBuilder("notes for ")
+                        .append(pkg).append(" (").append(list.size())
+                        .append('/').append(FastLogic.Notes.MAX_PER_APP)
+                        .append("):\n");
+                for (int i = 0; i < list.size(); i++)
+                    sb.append(i + 1).append(". ").append(list.get(i))
+                            .append('\n');
+                return sb.toString();
+            }
+            case "/phone/fast/notes/add": {
+                String pkg = q.getOrDefault("package", "").trim();
+                String note = q.getOrDefault("note", body.trim()).trim();
+                if (pkg.isEmpty()) {
+                    PhoneAccessibilityService svc =
+                            PhoneAccessibilityService.instance;
+                    pkg = svc == null ? "" : svc.windowPackage();
+                }
+                return PhoneAccessibilityService.notes.add(pkg, note) + "\n";
+            }
+            case "/phone/fast/notes/remove": {
+                String pkg = q.getOrDefault("package", "").trim();
+                int idx = clampInt(q.getOrDefault("index", "0"), 1, 99, 0);
+                return PhoneAccessibilityService.notes.remove(pkg, idx) + "\n";
+            }
+            case "/phone/fast/journal": {
+                int limit = clampInt(q.getOrDefault("limit", "30"), 1, 100, 30);
+                StringBuilder sb = new StringBuilder();
+                int shown = 0;
+                for (FastLogic.Journal.Entry e
+                        : PhoneAccessibilityService.journal.list()) {
+                    if (shown++ >= limit) break;
+                    sb.append(e.line()).append('\n');
+                }
+                return sb.length() == 0 ? "(journal empty)\n" : sb.toString();
+            }
+            case "/phone/fast/replay": {
+                StringBuilder sb = new StringBuilder();
+                int i = 0;
+                for (FastLogic.Journal.Entry e
+                        : PhoneAccessibilityService.journal.replay())
+                    sb.append(++i).append(". ").append(e.line()).append('\n');
+                return sb.length() == 0 ? "(journal empty)\n" : sb.toString();
+            }
+            case "/phone/fast/timings":
+                return PhoneAccessibilityService.timings.summary() + "\n";
+            case "/phone/fast/doctor":
+                return doctorJson() + "\n";
+            case "/phone/fast/selfcheck":
+                return FastLogic.selfCheck();
+            case "/phone/fast/stable": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                if (PhoneAccessibilityService.stopped)
+                    return "STOPPED " + PhoneAccessibilityService.pausedReason + "\n";
+                int secs = FastLogic.parseWait(
+                        q.getOrDefault("seconds", "5"), 5);
+                return svc.waitStable(secs) + "\n";
+            }
+            case "/phone/fast/scrollall": {
+                // Acting verb: mode/stop/scope via fastAct scroll rules
+                // are checked here explicitly (traversal = many scrolls).
+                String decision = FastLogic.modeDecision(
+                        PhoneAccessibilityService.mode, "scroll");
+                if (decision.equals("PLAN"))
+                    return "PLAN scrollall (dry: nothing executed)\n";
+                if (decision.equals("ANNOTATE"))
+                    return "GUIDE would scroll-traverse and enumerate"
+                            + " labels (not executed)\n";
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                if (PhoneAccessibilityService.stopped)
+                    return "STOPPED " + PhoneAccessibilityService.pausedReason + "\n";
+                if (FastLogic.scopeBlocks(PhoneAccessibilityService.lockPkg,
+                        "scroll", svc.windowPackage()))
+                    return "FAIL scope-locked to "
+                            + PhoneAccessibilityService.lockPkg + "\n";
+                int max = clampInt(q.getOrDefault("max", "5"), 1, 10, 5);
+                enterExec();
+                try {
+                    return svc.scrollEnumerate(max,
+                            FastLogic.gesturesAllowed(
+                                    PhoneAccessibilityService.mode)) + "\n";
+                } finally { exitExec(); }
+            }
+            case "/phone/fast/grid": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
+                int cols = clampInt(q.getOrDefault("cols", "4"), 2, 8, 4);
+                int rows = clampInt(q.getOrDefault("rows", "6"), 2, 12, 6);
+                return svc.showGrid(cols, rows) + "\n";
+            }
+            case "/phone/fast/grid/tap": {
+                String cell = q.getOrDefault("cell", body.trim()).trim();
+                if (cell.isEmpty())
+                    return "usage: POST /phone/fast/grid/tap?cell=B3"
+                            + "[&cols=4&rows=6] (drive mode only)\n";
+                return fastAct("gridtap", cell + ","
+                        + clampInt(q.getOrDefault("cols", "4"), 2, 8, 4)
+                        + "," + clampInt(q.getOrDefault("rows", "6"),
+                                2, 12, 6)) + "\n";
+            }
+            case "/phone/fast/som": {
+                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+                if (svc == null) return a11yOff();
                 String snap = svc.snapshot();
-                return snap + "ms=" + (System.currentTimeMillis()-t0) + "\n";
+                return svc.annotateIds() + "\n" + snap;
+            }
+            case "/phone/fast/macros": {
+                loadMacros();
+                StringBuilder sb = new StringBuilder();
+                for (String name : PhoneAccessibilityService.macros.names()) {
+                    java.util.List<String> steps =
+                            PhoneAccessibilityService.macros.get(name);
+                    sb.append(name).append(" steps=")
+                            .append(steps == null ? 0 : steps.size())
+                            .append('\n');
+                }
+                return sb.length() == 0 ? "(no macros; record with POST"
+                        + " /phone/fast/batch?name=my-macro)\n"
+                        : sb.toString();
+            }
+            case "/phone/fast/macro/replay": {
+                loadMacros();
+                String name = q.getOrDefault("name", body.trim()).trim();
+                java.util.List<String> steps =
+                        PhoneAccessibilityService.macros.get(name);
+                if (steps == null) return "FAIL no-macro " + name + "\n";
+                // Zero-model replay, text-anchored; on mismatch the
+                // batch stops and returns partial + fresh snapshot.
+                StringBuilder bodySteps = new StringBuilder();
+                for (String step : steps) bodySteps.append(step).append('\n');
+                return "macro " + name + " replay (zero-model):\n"
+                        + fastBatch(bodySteps.toString(), null, true) + "\n";
+            }
+            case "/phone/fast/macro/delete": {
+                loadMacros();
+                String name = q.getOrDefault("name", body.trim()).trim();
+                String r = PhoneAccessibilityService.macros.delete(name);
+                saveMacros();
+                return r + "\n";
+            }
+            case "/phone/fast/focus": {
+                if (method.equals("POST")) {
+                    String note = q.getOrDefault("note", body.trim()).trim();
+                    if (note.isEmpty())
+                        return "usage: POST /phone/fast/focus?note=fact"
+                                + " copied from screen\n";
+                    PhoneAccessibilityService.focusNotes.add(note);
+                    return "OK focus note stored ("
+                            + PhoneAccessibilityService.focusNotes.list()
+                                    .size() + ")\n";
+                }
+                StringBuilder sb = new StringBuilder();
+                for (String note
+                        : PhoneAccessibilityService.focusNotes.list())
+                    sb.append("focus: ").append(note).append('\n');
+                return sb.length() == 0 ? "(no focus notes)\n"
+                        : sb.toString();
+            }
+            case "/phone/fast/focus/clear":
+                PhoneAccessibilityService.focusNotes.clear();
+                return "OK focus notes cleared\n";
+            case "/phone/fast/reflect":
+                return reflect() + "\n";
+            case "/phone/mcp":
+                return mcp(body);
+            case "/phone/fast/do": {
+                // Instant no-model commands (conservative grammar,
+                // English/Kurdish/Arabic): scroll down|up, back, home,
+                // recents, notifications, snapshot, again, tap <text>,
+                // tap #id, type <text>, wait <text>, open <pkg|name>.
+                String cmd = q.getOrDefault("cmd", body.trim()).trim();
+                if (cmd.isEmpty())
+                    return "usage: POST /phone/fast/do cmd=scroll down|back|"
+                            + "home|recents|notifications|snapshot|again|"
+                            + "tap <text>|tap #id|type <text>|wait <text>|"
+                            + "open <pkg|app name>\n";
+                long t0 = System.currentTimeMillis();
+                String[] parsed = FastLogic.parseInstant(cmd);
+                if (parsed == null)
+                    return "FAIL not-instant-command: " + cmd
+                            + " (task-like text goes to the model)\n";
+                String r = instantAct(parsed[0], parsed[1]);
+                return r + " ms=" + (System.currentTimeMillis() - t0) + "\n";
+            }
+            case "/phone/fast/shellbatch": {
+                // Many shell commands, ONE call. Caps: 50 lines, 600
+                // chars per command, 20000 chars total. Stop checked
+                // between lines; dry/guide plan only; scope lock blocks.
+                java.util.List<String> lines = new java.util.ArrayList<>();
+                for (String line : body.split("\n"))
+                    if (!line.trim().isEmpty()) lines.add(line.trim());
+                if (lines.isEmpty())
+                    return "usage: POST /phone/fast/shellbatch body=one"
+                            + " command per line\n";
+                if (lines.size() > FastLogic.MAX_SHELL_LINES)
+                    return "FAIL too-many-lines " + lines.size() + " > "
+                            + FastLogic.MAX_SHELL_LINES
+                            + " (nothing executed)\n";
+                if (!PhoneAccessibilityService.lockPkg.isEmpty())
+                    return "FAIL scope-locked to "
+                            + PhoneAccessibilityService.lockPkg
+                            + " (shellbatch blocked while locked; unlock first)\n";
+                String decision = FastLogic.modeDecision(
+                        PhoneAccessibilityService.mode, "shellbatch");
+                if (!decision.equals("EXECUTE")) {
+                    StringBuilder plan = new StringBuilder();
+                    for (int i = 0; i < lines.size(); i++)
+                        plan.append(i + 1).append(". PLAN shell: ")
+                                .append(lines.get(i)).append('\n');
+                    return plan.toString() + "("
+                            + PhoneAccessibilityService.mode
+                            + ": nothing executed)\n";
+                }
+                long t0 = System.currentTimeMillis();
+                StringBuilder out = new StringBuilder();
+                enterExec();
+                try {
+                    for (int i = 0; i < lines.size(); i++) {
+                        if (PhoneAccessibilityService.stopped) {
+                            out.append("STOPPED at line ").append(i + 1)
+                                    .append(" (")
+                                    .append(PhoneAccessibilityService.pausedReason)
+                                    .append(")\n");
+                            break;
+                        }
+                        PhoneAccessibilityService.markAction(
+                                "shellbatch line " + (i + 1));
+                        String r = host.hostShell(lines.get(i), true);
+                        if (r.length() > 600)
+                            r = r.substring(0, 600) + "...[capped]\n";
+                        out.append("== ").append(i + 1).append(": ")
+                                .append(lines.get(i)).append('\n').append(r);
+                        if (out.length() > FastLogic.MAX_SHELL_OUTPUT) {
+                            out.append("...[total output capped at ")
+                                    .append(FastLogic.MAX_SHELL_OUTPUT)
+                                    .append(" chars, remaining lines not run]\n");
+                            break;
+                        }
+                    }
+                } finally { exitExec(); }
+                PhoneAccessibilityService.journal.add("shellbatch",
+                        lines.size() + " lines", "done", false, 0,
+                        System.currentTimeMillis() - t0, 0);
+                return out.toString() + "ms="
+                        + (System.currentTimeMillis() - t0) + "\n";
             }
             case "/phone/fast/click": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
                 long t0 = System.currentTimeMillis();
-                java.util.Set<String> before = svc.signatures();
-                String r = q.containsKey("id")
-                    ? svc.clickId(clampInt(q.get("id"),0,1000,-1))
-                    : svc.clickTarget(q.getOrDefault("text", body.trim()));
-                sleepMs(200);
-                return r + " window=" + svc.windowPackage() + " " + svc.diff(before)
-                    + " ms=" + (System.currentTimeMillis()-t0) + "\n";
+                String r;
+                if (q.containsKey("id")) {
+                    int id = clampInt(q.get("id"), 0, 1000, -1);
+                    if (id < 0) return "usage: POST /phone/fast/click?id=3"
+                            + "[&obs=<token from snapshot>]\n";
+                    r = fastAct("id", String.valueOf(id),
+                            q.getOrDefault("obs", ""), -1, "", false, 10);
+                } else {
+                    String text = q.getOrDefault("text", body.trim()).trim();
+                    if (text.isEmpty())
+                        return "usage: POST /phone/fast/click?text=OK"
+                                + " or ?id=3\n";
+                    r = fastAct("click", text);
+                }
+                return r + " ms=" + (System.currentTimeMillis() - t0) + "\n";
             }
             case "/phone/fast/type": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
-                return svc.typeFocused(body) + "\n";
+                if (body.isEmpty() && !q.containsKey("text"))
+                    return "usage: POST /phone/fast/type body=text"
+                            + "[&append=1][&field=#id|label]\n";
+                String value = q.containsKey("text") ? q.get("text") : body;
+                String field = q.getOrDefault("field", "").trim();
+                int selId = -1;
+                String selLabel = "";
+                if (field.startsWith("#")) {
+                    selId = clampInt(field.substring(1), 0, 1000, -1);
+                    if (selId < 0) return "FAIL bad-field " + field + "\n";
+                } else if (!field.isEmpty()) {
+                    selLabel = field;
+                }
+                return fastAct("type", value, "", selId, selLabel,
+                        "1".equals(q.get("append")), 10) + "\n";
             }
             case "/phone/fast/back":
-            case "/phone/fast/home": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
-                String a = path.endsWith("back") ? "back" : "home";
-                java.util.Set<String> before = svc.signatures();
-                boolean ok = svc.global(a); sleepMs(200);
-                return a + " -> " + ok + " window=" + svc.windowPackage()
-                    + " " + svc.diff(before) + "\n";
+            case "/phone/fast/home":
+            case "/phone/fast/recents":
+            case "/phone/fast/notifications": {
+                String verb = path.substring("/phone/fast/".length());
+                return fastAct(verb, "") + "\n";
             }
             case "/phone/fast/scroll": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
-                java.util.Set<String> before = svc.signatures();
-                String r = svc.scrollDir(!"up".equals(q.getOrDefault("dir","down")));
-                sleepMs(200);
-                return r + " " + svc.diff(before) + "\n";
+                String dir = q.getOrDefault("dir", body.trim())
+                        .toLowerCase(java.util.Locale.ROOT);
+                if (!dir.equals("down") && !dir.equals("up")
+                        && !dir.isEmpty())
+                    return "usage: POST /phone/fast/scroll?dir=down|up\n";
+                return fastAct("scroll", dir.equals("up") ? "up" : "down")
+                        + "\n";
             }
             case "/phone/fast/open": {
-                String pkg = q.getOrDefault("package", body.trim());
-                return launchApp(pkg);
+                String arg = q.getOrDefault("package",
+                        q.getOrDefault("name", body.trim())).trim();
+                if (arg.isEmpty())
+                    return "usage: POST /phone/fast/open?package=com.example"
+                            + " or ?name=WhatsApp\n";
+                return fastAct("open", arg) + "\n";
             }
             case "/phone/fast/wait": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
-                String text = q.getOrDefault("text", body.trim());
-                int secs = clampInt(q.getOrDefault("seconds","10"),1,60,10);
+                String text = q.getOrDefault("text", body.trim()).trim();
+                if (text.isEmpty())
+                    return "usage: POST /phone/fast/wait?text=Chats&seconds=10"
+                            + " (seconds clamp 1..60)\n";
+                int secs = FastLogic.parseWait(
+                        q.getOrDefault("seconds", "10"), 10);
                 long t0 = System.currentTimeMillis();
-                boolean found = svc.waitNode(text, secs);
-                return "wait \"" + text + "\" -> " + found + " ms="
-                    + (System.currentTimeMillis()-t0) + " window="
-                    + svc.windowPackage() + "\n";
+                String r = fastAct("wait", text, "", -1, "", false, secs);
+                return r + " ms=" + (System.currentTimeMillis() - t0) + "\n";
             }
             case "/phone/tool/desktop_act":
-            case "/phone/fast/batch": {
-                // One call, many steps: click:OK / id:3 / wait:Text:5 /
-                // type:hello / back / home / scroll:down / open:com.pkg
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
-                long t0 = System.currentTimeMillis();
-                java.util.Set<String> before = svc.signatures();
-                StringBuilder out = new StringBuilder();
-                int step = 0;
-                for (String line : body.split("\n")) {
-                    String s2 = line.trim(); if (s2.isEmpty()) continue;
-                    step++;
-                    if (PhoneAccessibilityService.stopped) { out.append("STOPPED at step ").append(step).append("\n"); break; }
-                    if (PhoneAccessibilityService.mode.equals("dry")) { out.append(step).append(". PLAN ").append(s2).append("\n"); continue; }
-                    String r;
-                    try {
-                        if (s2.startsWith("click:")) r = PhoneAccessibilityService.mode.equals("guide") ? svc.annotate(s2.substring(6)) : svc.clickTarget(s2.substring(6));
-                        else if (s2.startsWith("id:"))
-                            r = svc.clickId(Integer.parseInt(s2.substring(3).trim()));
-                        else if (s2.startsWith("wait:")) {
-                            String rest = s2.substring(5);
-                            int ci = rest.lastIndexOf(':');
-                            int secs = 10; String txt = rest;
-                            if (ci > 0) { try { secs = Integer.parseInt(rest.substring(ci+1));
-                                txt = rest.substring(0, ci); } catch (Exception e) {} }
-                            r = "wait " + txt + " -> " + svc.waitNode(txt, secs);
-                        }
-                        else if (s2.startsWith("type:")) r = svc.typeFocused(s2.substring(5));
-                        else if (s2.equals("back")) r = "back -> " + svc.global("back");
-                        else if (s2.equals("home")) r = "home -> " + svc.global("home");
-                        else if (s2.startsWith("scroll:"))
-                            r = svc.scrollDir(!s2.endsWith("up"));
-                        else if (s2.startsWith("open:"))
-                            r = launchApp(s2.substring(5).trim()).trim();
-                        else r = "FAIL unknown-step: " + s2;
-                    } catch (Exception e) { r = "FAIL " + e.getMessage(); }
-                    out.append(step).append(". ").append(r).append('\n');
-                    if (r.startsWith("FAIL") || r.startsWith("AMBIGUOUS")
-                            || r.contains("-> false")) break;
-                    sleepMs(150);
-                }
-                return out.toString() + "window=" + svc.windowPackage() + " "
-                    + svc.diff(before) + " ms=" + (System.currentTimeMillis()-t0) + "\n";
-            }
+            case "/phone/fast/batch":
+                return fastBatch(body, q.getOrDefault("name", ""), false)
+                        + "\n";
             case "/phone/ui/text": {
                 PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
                 if (svc == null) return a11yOff();
                 return "window=" + svc.windowPackage() + "\n" + svc.dumpText();
             }
             case "/phone/ui/click": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
-                String text = q.getOrDefault("text", body.trim());
-                if (text.isEmpty()) return "usage: POST /phone/ui/click?text=OK\n";
-                String before = svc.windowPackage();
-                boolean ok = svc.clickTextFast(text);
-                // verify after execution (fast, no blind retry)
-                try { Thread.sleep(250); } catch (InterruptedException ignored) { }
-                return "click \"" + text + "\" -> " + ok
-                        + " windowBefore=" + before
-                        + " windowAfter=" + svc.windowPackage()
-                        + " stillVisible=" + svc.hasText(text) + "\n";
+                // Legacy route, same mode/stop/scope rules as fast.
+                if (!method.equals("POST"))
+                    return "FAIL method: POST required for /phone/ui/click\n";
+                String text = q.getOrDefault("text", body.trim()).trim();
+                if (text.isEmpty())
+                    return "usage: POST /phone/ui/click?text=OK"
+                            + " (prefer POST /phone/fast/click)\n";
+                return fastAct("click", text) + "\n";
             }
             case "/phone/ui/clickxy": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
+                if (!method.equals("POST"))
+                    return "FAIL method: POST required for /phone/ui/clickxy\n";
                 int x = clampInt(q.getOrDefault("x", "-1"), 0, 10000, -1);
                 int y = clampInt(q.getOrDefault("y", "-1"), 0, 10000, -1);
                 if (x < 0 || y < 0)
-                    return "usage: POST /phone/ui/clickxy?x=540&y=1200[&long=1]\n";
-                boolean ok = svc.clickXy(x, y, "1".equals(q.get("long")));
-                try { Thread.sleep(250); } catch (InterruptedException ignored) { }
-                return "clickxy " + x + "," + y + " -> " + ok
-                        + " windowAfter=" + svc.windowPackage() + "\n";
+                    return "usage: POST /phone/ui/clickxy?x=540&y=1200[&long=1]"
+                            + " (drive mode only)\n";
+                return fastAct("tapxy", x + "," + y + ","
+                        + ("1".equals(q.get("long")) ? "1" : "0")) + "\n";
             }
             case "/phone/ui/swipe": {
-                PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
-                if (svc == null) return a11yOff();
+                if (!method.equals("POST"))
+                    return "FAIL method: POST required for /phone/ui/swipe\n";
                 int x1 = clampInt(q.getOrDefault("x1", "-1"), 0, 10000, -1);
                 int y1 = clampInt(q.getOrDefault("y1", "-1"), 0, 10000, -1);
                 int x2 = clampInt(q.getOrDefault("x2", "-1"), 0, 10000, -1);
                 int y2 = clampInt(q.getOrDefault("y2", "-1"), 0, 10000, -1);
                 int ms = clampInt(q.getOrDefault("ms", "300"), 50, 2000, 300);
                 if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0)
-                    return "usage: POST /phone/ui/swipe?x1=&y1=&x2=&y2=&ms=300\n";
-                return "swipe -> " + svc.swipe(x1, y1, x2, y2, ms)
-                        + " windowAfter=" + svc.windowPackage() + "\n";
+                    return "usage: POST /phone/ui/swipe?x1=&y1=&x2=&y2=&ms=300"
+                            + " (drive mode only)\n";
+                return fastAct("swipe", x1 + "," + y1 + "," + x2 + "," + y2
+                        + "," + ms) + "\n";
             }
             case "/phone/ui/wait": {
                 PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
                 if (svc == null) return a11yOff();
-                String text = q.getOrDefault("text", "");
-                int secs = clampInt(q.getOrDefault("seconds", "10"), 1, 60, 10);
-                if (text.isEmpty()) return "usage: GET /phone/ui/wait?text=OK&seconds=10\n";
+                String text = q.getOrDefault("text", body.trim()).trim();
+                int secs = FastLogic.parseWait(
+                        q.getOrDefault("seconds", "10"), 10);
+                if (text.isEmpty())
+                    return "usage: POST /phone/ui/wait?text=OK&seconds=10"
+                            + " (seconds clamp 1..60)\n";
                 long t0 = System.currentTimeMillis();
-                boolean found = svc.waitText(text, secs);
+                boolean found = svc.waitNode(text, secs);
+                if (PhoneAccessibilityService.stopped)
+                    return "STOPPED " + PhoneAccessibilityService.pausedReason
+                            + " during wait\n";
                 return "wait \"" + text + "\" -> " + found + " in "
                         + (System.currentTimeMillis() - t0) + "ms window="
                         + svc.windowPackage() + "\n";
@@ -1585,7 +1903,876 @@ public class PhoneBridge {
                         + "/phone/usage POST /phone/shell?full=1 (full output to Download file)\n"
                         + "POST /phone/batch body=read-only GET paths, one per line (parallel, writes refused)\n"
                         + "POST /phone/alarm?hour=&minute= /phone/timer?seconds= /phone/open-url?url= /phone/share body=text\n"
+                        + "v3.32 ANDROID-AGENT: GET /phone/fast/snapshot?filter=concise|detailed&diff=1, POST /phone/fast/stable|scrollall|grid|grid/tap|som, GET /phone/fast/macros|focus|reflect, POST /phone/fast/macro/replay|macro/delete|focus|focus/clear, batch expect:pkg=|text=|gen=, done, answer:, stable: steps, macro record via batch?name=.\n"
+                        + "v3.32 FAST SCREEN: GET /phone/fast/snapshot|status|journal|replay|timings|doctor|selfcheck|notes?package=  POST /phone/fast/batch|click|type|back|home|recents|notifications|scroll|open|wait|do|mode|lock|unlock|annotate|annotate/clear|shellbatch|notes/add|notes/remove  POST /phone/tool/desktop_observe is GET, desktop_act|overlay_annotate|session_stop|session_resume POST, session_status GET  POST /phone/mcp JSON-RPC MCP (cyber-phone). Modes dry|background|drive|guide apply to ALL acting routes; mutating fast routes require POST.\n"
                         + "Auth: header X-Phone-Token (token in /root/work/PHONE.md)\n";
+        }
+    }
+
+
+    // ---- v3.32 fast-control helpers ----
+
+    private final Object actLock = new Object(); // single-writer acting lock
+    private final java.util.concurrent.atomic.AtomicInteger execDepth =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    private void enterExec() {
+        PhoneAccessibilityService.executing =
+                execDepth.incrementAndGet() > 0;
+    }
+
+    private void exitExec() {
+        PhoneAccessibilityService.executing =
+                execDepth.decrementAndGet() > 0;
+    }
+
+    private String sessionStatus() {
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        String lock = PhoneAccessibilityService.lockPkg;
+        return "mode=" + PhoneAccessibilityService.mode
+                + " stopped=" + PhoneAccessibilityService.stopped
+                + (PhoneAccessibilityService.pausedReason.isEmpty() ? ""
+                        : " pausedReason="
+                                + PhoneAccessibilityService.pausedReason)
+                + " a11y=" + (svc != null)
+                + " locked=" + (lock.isEmpty() ? "none"
+                        : lock + " (" + appLabel(lock) + ")")
+                + " foreground=" + (svc == null ? "" : svc.windowPackage())
+                + " lastAction=" + PhoneAccessibilityService.lastActionDesc
+                + " stepCount=" + PhoneAccessibilityService.stepCount
+                + " cacheAgeMs=" + (svc == null ? -1 : svc.cacheAgeMs())
+                + " obs=" + (svc == null ? "" : svc.obsToken())
+                + " " + PhoneAccessibilityService.timings.summary();
+    }
+
+    private String appLabel(String pkg) {
+        try {
+            PackageManager pm = context.getPackageManager();
+            return String.valueOf(pm.getApplicationLabel(
+                    pm.getApplicationInfo(pkg, 0)));
+        } catch (Exception e) {
+            return pkg;
+        }
+    }
+
+    /**
+     * Resolve a package name OR an app display name to a package.
+     * Ambiguous names open nothing and list the candidates.
+     * Returns null and fills err[0] on failure.
+     */
+    private String resolveApp(String arg, String[] err) {
+        if (arg == null || arg.trim().isEmpty()) {
+            err[0] = "FAIL empty-target";
+            return null;
+        }
+        String a = arg.trim();
+        PackageManager pm = context.getPackageManager();
+        if (validPkg(a)) {
+            try {
+                pm.getApplicationInfo(a, 0);
+                return a;
+            } catch (Exception ignored) { }
+        }
+        int best = 0;
+        java.util.List<String> hits = new java.util.ArrayList<>();
+        for (ApplicationInfo app : pm.getInstalledApplications(0)) {
+            String label = String.valueOf(pm.getApplicationLabel(app));
+            int sc = FastLogic.score(label, app.packageName, a);
+            if (sc > best) { best = sc; hits.clear(); hits.add(app.packageName); }
+            else if (sc == best && sc > 0) hits.add(app.packageName);
+        }
+        if (best == 0 || hits.isEmpty()) {
+            err[0] = "FAIL app-not-found: " + a;
+            return null;
+        }
+        if (hits.size() > 1) {
+            StringBuilder sb = new StringBuilder("AMBIGUOUS ")
+                    .append(hits.size()).append(" apps for ").append(a)
+                    .append(':');
+            for (String p : hits)
+                sb.append('\n').append(appLabel(p)).append(" | ").append(p);
+            sb.append("\n(open by exact package; nothing opened)");
+            err[0] = sb.toString();
+            return null;
+        }
+        return hits.get(0);
+    }
+
+    private String fastAct(String verb, String arg) {
+        return fastAct(verb, arg, "", -1, "", false, 10);
+    }
+
+    /**
+     * Central acting dispatcher. ALL fast acting routes and batch
+     * steps go through here so the mode matrix, stop, scope lock,
+     * journal and timings cannot be bypassed by a single route.
+     * dry -> PLAN (nothing executes); guide -> annotate/plan only
+     * (no acting verb executes); background -> node actions only, no
+     * gestures, no bringing another app forward; drive -> gestures
+     * and bring-forward allowed.
+     */
+    private String fastAct(String verb, String arg, String obs, int selId,
+                           String selLabel, boolean append, int waitSecs) {
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        String mode = PhoneAccessibilityService.mode;
+        String shownArg = verb.equals("type")
+                ? (arg == null ? 0 : arg.length()) + " chars"
+                : String.valueOf(arg);
+        if (PhoneAccessibilityService.stopped)
+            return "STOPPED " + PhoneAccessibilityService.pausedReason
+                    + " (session_resume to continue)";
+        String decision = FastLogic.modeDecision(mode, verb);
+        if (decision.equals("PLAN"))
+            return "PLAN " + verb + " " + shownArg
+                    + " (dry: nothing executed)";
+        if (decision.equals("ANNOTATE")) {
+            if (svc == null) return a11yOff();
+            switch (verb) {
+                case "click":
+                    return "GUIDE (not executed) " + svc.annotate(arg);
+                case "id": {
+                    int id = clampInt(arg, 0, 1000, -1);
+                    return "GUIDE (not executed) " + svc.annotateId(id);
+                }
+                case "type":
+                    if (selId >= 0)
+                        return "GUIDE (not executed) would type "
+                                + shownArg + " into #" + selId + " "
+                                + svc.annotateId(selId);
+                    if (!selLabel.isEmpty())
+                        return "GUIDE (not executed) would type "
+                                + shownArg + " into field " + selLabel
+                                + " " + svc.annotate(selLabel);
+                    return "GUIDE would type " + shownArg
+                            + " into the focused field (not executed)";
+                case "open":
+                    return "GUIDE would open " + arg + " (not executed)";
+                default:
+                    return "GUIDE would " + verb + " " + shownArg
+                            + " (not executed)";
+            }
+        }
+        // EXECUTE (background or drive)
+        if (svc == null && !verb.equals("open")) return a11yOff();
+        String foreground = svc == null ? "" : svc.windowPackage();
+        String lock = PhoneAccessibilityService.lockPkg;
+        if (verb.equals("open")) {
+            String[] err = new String[1];
+            String pkg = resolveApp(arg, err);
+            if (pkg == null) return err[0];
+            if (!lock.isEmpty() && !pkg.equals(lock))
+                return "FAIL scope-locked to " + lock + " (" + appLabel(lock)
+                        + "); open " + pkg + " blocked (unlock first)";
+            if (pkg.equals(foreground))
+                return "OK already-foreground " + pkg
+                        + " (" + appLabel(pkg) + ")";
+            if (mode.equals("background"))
+                return "FAIL background-open: " + pkg
+                        + " is not foreground and background mode does not"
+                        + " bring apps forward (use drive mode)";
+            long t0 = System.currentTimeMillis();
+            String r;
+            synchronized (actLock) {
+                enterExec();
+                try { r = launchApp(pkg).trim(); }
+                finally { exitExec(); }
+            }
+            long ms = System.currentTimeMillis() - t0;
+            PhoneAccessibilityService.journal.add("open", pkg, r,
+                    FastLogic.undoableFor("open"), 0, ms, 0);
+            PhoneAccessibilityService.timings.add(0, ms, 0);
+            return r + " (" + appLabel(pkg) + ")";
+        }
+        if (FastLogic.scopeBlocks(lock, verb, foreground))
+            return "FAIL scope-locked to " + lock + " (" + appLabel(lock)
+                    + "); " + verb + " blocked (foreground=" + foreground
+                    + ", unlock first)";
+        if (mode.equals("background") && FastLogic.bringsForward(verb))
+            return "FAIL background-mode: " + verb
+                    + " brings another app/launcher forward"
+                    + " (use drive mode)";
+        if (mode.equals("background")
+                && (verb.equals("tapxy") || verb.equals("swipe")
+                        || verb.equals("gridtap")))
+            return "FAIL background-mode: coordinate gestures are"
+                    + " drive-only (background = node actions only)";
+
+        // Loop breaker (MobileUse): same package+visible-text+action
+        // three times in the last five forces a strategy change.
+        if (svc != null && !verb.equals("wait")) {
+            String visibleHash = FastLogic.obsHash(
+                    new java.util.ArrayList<>(svc.signatures()));
+            String hash = FastLogic.stateHash(foreground, visibleHash,
+                    verb + " " + shownArg);
+            if (PhoneAccessibilityService.recordStateHash(hash))
+                return "FAIL loop-detected: same screen + same action "
+                        + verb + " repeated; change strategy (snapshot,"
+                        + " different target, back, or ask the user)";
+        }
+        long t0 = System.currentTimeMillis();
+        String r;
+        synchronized (actLock) {
+            enterExec();
+            try {
+                boolean gestures = FastLogic.gesturesAllowed(mode);
+                switch (verb) {
+                    case "click":
+                        r = svc.clickTarget(arg, gestures);
+                        break;
+                    case "id": {
+                        int id = clampInt(arg, 0, 1000, -1);
+                        r = id < 0 ? "FAIL bad-id " + arg
+                                : svc.clickId(id, obs, gestures);
+                        break;
+                    }
+                    case "type":
+                        r = svc.typeInto(arg, selId, selLabel, append);
+                        break;
+                    case "scroll":
+                        r = svc.scrollDir(!"up".equals(arg), gestures);
+                        break;
+                    case "back":
+                    case "home":
+                    case "recents":
+                    case "notifications": {
+                        java.util.Set<String> before = svc.signatures();
+                        boolean ok = svc.global(verb);
+                        svc.sleepInterruptible(200);
+                        r = verb + " -> " + ok + " window="
+                                + svc.windowPackage() + " " + svc.diff(before);
+                        break;
+                    }
+                    case "wait": {
+                        int secs = FastLogic.clampWait(waitSecs);
+                        boolean found = svc.waitNode(arg, secs);
+                        if (PhoneAccessibilityService.stopped)
+                            r = "STOPPED "
+                                    + PhoneAccessibilityService.pausedReason
+                                    + " during wait \"" + arg + "\"";
+                        else
+                            r = "wait \"" + arg + "\" -> " + found
+                                    + " window=" + svc.windowPackage();
+                        break;
+                    }
+                    case "tapxy": {
+                        String[] p = arg.split(",");
+                        int x = clampInt(p[0], 0, 10000, -1);
+                        int y = p.length > 1 ? clampInt(p[1], 0, 10000, -1) : -1;
+                        boolean lng = p.length > 2 && p[2].equals("1");
+                        if (x < 0 || y < 0) { r = "FAIL bad-xy " + arg; break; }
+                        boolean ok = svc.clickXy(x, y, lng);
+                        svc.sleepInterruptible(200);
+                        r = "clickxy " + x + "," + y + " -> " + ok
+                                + " window=" + svc.windowPackage();
+                        break;
+                    }
+                    case "gridtap": {
+                        String[] p = arg.split(",");
+                        android.util.DisplayMetrics dm = context
+                                .getResources().getDisplayMetrics();
+                        int[] centre = p.length >= 3
+                                ? FastLogic.gridCellCentre(p[0],
+                                        clampInt(p[1], 2, 8, 4),
+                                        clampInt(p[2], 2, 12, 6),
+                                        dm.widthPixels, dm.heightPixels)
+                                : null;
+                        if (centre == null) {
+                            r = "FAIL bad-cell " + arg;
+                            break;
+                        }
+                        boolean ok = svc.clickXy(centre[0], centre[1],
+                                false);
+                        svc.sleepInterruptible(200);
+                        r = "gridtap " + p[0] + " -> " + ok + " at "
+                                + centre[0] + "," + centre[1] + " window="
+                                + svc.windowPackage();
+                        break;
+                    }
+                    case "swipe": {
+                        String[] p = arg.split(",");
+                        if (p.length < 5) { r = "FAIL bad-swipe " + arg; break; }
+                        boolean ok = svc.swipe(
+                                clampInt(p[0], 0, 10000, 0),
+                                clampInt(p[1], 0, 10000, 0),
+                                clampInt(p[2], 0, 10000, 0),
+                                clampInt(p[3], 0, 10000, 0),
+                                clampInt(p[4], 50, 2000, 300));
+                        svc.sleepInterruptible(200);
+                        r = "swipe -> " + ok + " window="
+                                + svc.windowPackage();
+                        break;
+                    }
+                    default:
+                        r = "FAIL unknown-verb: " + verb;
+                        break;
+                }
+            } finally { exitExec(); }
+        }
+        long totalMs = System.currentTimeMillis() - t0;
+        long verifyMs = 0;
+        int vi = r.indexOf("verifyMs=");
+        if (vi >= 0) {
+            try {
+                verifyMs = Long.parseLong(r.substring(vi + 9)
+                        .split("\\s")[0]);
+            } catch (Exception ignored) { }
+        }
+        long actMs = Math.max(0, totalMs - verifyMs);
+        String firstLine = r.split("\n")[0];
+        if (firstLine.length() > 120)
+            firstLine = firstLine.substring(0, 120);
+        PhoneAccessibilityService.journal.add(verb,
+                shownArg.length() > 60 ? shownArg.substring(0, 60) : shownArg,
+                firstLine, FastLogic.undoableFor(verb), 0, actMs, verifyMs);
+        PhoneAccessibilityService.timings.add(0, actMs, verifyMs);
+        return r;
+    }
+
+    /**
+     * One call, many steps (cap 50, refused whole above the cap):
+     * click:Text / id:3 / id:3@obs / wait:Text:5 / type:hello /
+     * type+:hello (append) / type:#3:hello / type@Label:hello /
+     * back / home / recents / notifications / scroll:down /
+     * open:pkg-or-name / annotate:Text.
+     * PAUSED (password / unchanged-clicks), STOPPED, FAIL and
+     * AMBIGUOUS break the batch immediately. Per-step timings shown.
+     */
+    private String fastBatch(String body) {
+        return fastBatch(body, "", false);
+    }
+
+    private String fastBatch(String body, String macroName,
+                             boolean isReplay) {
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        if (svc == null) return a11yOff();
+        java.util.List<String> steps = new java.util.ArrayList<>();
+        for (String line : body.split("\n"))
+            if (!line.trim().isEmpty()) steps.add(line.trim());
+        if (steps.isEmpty())
+            return "usage: POST /phone/fast/batch body=one step per line"
+                    + " (click:Text, wait:Text:5, type:hello, back, home,"
+                    + " scroll:down, open:com.pkg, id:3)";
+        if (steps.size() > FastLogic.MAX_BATCH_STEPS)
+            return "FAIL too-many-steps " + steps.size() + " > "
+                    + FastLogic.MAX_BATCH_STEPS + " (nothing executed)";
+        long t0 = System.currentTimeMillis();
+        boolean executingMode = FastLogic.modeDecision(
+                PhoneAccessibilityService.mode, "click").equals("EXECUTE");
+        java.util.Set<String> before = executingMode
+                ? svc.signatures() : null;
+        boolean hasExpect = false;
+        for (String step : steps)
+            if (step.startsWith("expect:")) hasExpect = true;
+        StringBuilder out = new StringBuilder();
+        int doneSteps = 0;
+        String breakReason = "";
+        enterExec();
+        try {
+            for (int i = 0; i < steps.size(); i++) {
+                String s2 = steps.get(i);
+                if (PhoneAccessibilityService.stopped) {
+                    out.append("STOPPED at step ").append(i + 1).append(" (")
+                            .append(PhoneAccessibilityService.pausedReason)
+                            .append(")\n");
+                    breakReason = "STOPPED";
+                    break;
+                }
+                long s0 = System.currentTimeMillis();
+                String r;
+                try {
+                    r = batchStep(s2);
+                } catch (Exception e) {
+                    r = "FAIL " + e.getMessage();
+                }
+                out.append(i + 1).append(". ").append(r)
+                        .append(" (").append(System.currentTimeMillis() - s0)
+                        .append("ms)\n");
+                if (r.startsWith("FAIL") || r.startsWith("AMBIGUOUS")
+                        || r.startsWith("PAUSED") || r.startsWith("STOPPED")
+                        || r.contains(" PAUSED ") || r.contains("-> false")) {
+                    breakReason = r.split("\\s")[0];
+                    break;
+                }
+                doneSteps = i + 1;
+                if (s2.equals("done")) break;
+                // With preconditions present, a no-change click is a
+                // mismatch: stop with partial results + fresh snapshot.
+                if (hasExpect && r.contains("soft-unchanged")) {
+                    breakReason = "NO-CHANGE";
+                    break;
+                }
+                if (executingMode) svc.sleepInterruptible(120);
+            }
+        } finally { exitExec(); }
+        String finalDiff = before == null ? "" : svc.diff(before);
+        String outcome = !breakReason.isEmpty() ? "B"
+                : (executingMode && finalDiff.equals("diff=none")
+                        ? "C" : "A");
+        out.append("window=").append(svc.windowPackage());
+        if (before != null) out.append(' ').append(finalDiff);
+        out.append(" progress=").append(doneSteps).append('/')
+                .append(steps.size())
+                .append(" outcome=").append(outcome)
+                .append(outcome.equals("A") ? " (success)"
+                        : outcome.equals("B") ? " (wrong)" : " (no-effect)")
+                .append(" mode=").append(PhoneAccessibilityService.mode)
+                .append(" ms=").append(System.currentTimeMillis() - t0);
+        if (outcome.equals("A") && executingMode && !isReplay) {
+            PhoneAccessibilityService.focusNotes.add("last success: "
+                    + steps.get(0) + " (" + steps.size() + " steps, "
+                    + svc.windowPackage() + ")");
+            if (macroName != null && !macroName.trim().isEmpty()) {
+                loadMacros();
+                String mr = PhoneAccessibilityService.macros.put(
+                        macroName.trim(), steps);
+                saveMacros();
+                out.append("\n").append(mr)
+                        .append(" (replay: POST /phone/fast/macro/replay"
+                                + "?name=").append(macroName.trim())
+                        .append(')');
+            }
+        }
+        if (!breakReason.isEmpty()
+                && (hasExpect || isReplay)) {
+            // Partial results + fresh snapshot for fallback planning.
+            out.append("\npartial: stopped (").append(breakReason)
+                    .append("); fresh snapshot:\n").append(svc.snapshot());
+        }
+        return out.toString();
+    }
+
+    private String batchStep(String s2) {
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        if (s2.startsWith("expect:")) {
+            String[] e = FastLogic.parseExpect(s2);
+            if (e[0].equals("bad"))
+                return "FAIL bad-precondition: " + s2
+                        + " (want expect:pkg=|text=|gen=)";
+            if (e[0].equals("pkg"))
+                return svc.windowPackage().equals(e[1])
+                        ? "OK expect pkg=" + e[1]
+                        : "FAIL precondition pkg expected=" + e[1]
+                                + " actual=" + svc.windowPackage();
+            if (e[0].equals("text"))
+                return svc.hasText(e[1])
+                        ? "OK expect text=" + e[1]
+                        : "FAIL precondition text not visible: " + e[1];
+            return svc.obsToken().equals(e[1])
+                    ? "OK expect gen=" + e[1]
+                    : "FAIL precondition gen expected=" + e[1]
+                            + " actual=" + svc.obsToken()
+                            + " (re-observe)";
+        }
+        if (s2.equals("done")) return "OK done outcome=A";
+        if (s2.startsWith("answer:")) {
+            String a = s2.substring(7).trim();
+            return a.isEmpty() ? "FAIL empty-answer" : "OK answer: " + a;
+        }
+        if (s2.startsWith("stable:")) {
+            int secs = FastLogic.parseWait(s2.substring(7), 5);
+            String decision = FastLogic.modeDecision(
+                    PhoneAccessibilityService.mode, "wait");
+            if (decision.equals("PLAN"))
+                return "PLAN stable:" + secs + " (dry: nothing executed)";
+            if (decision.equals("ANNOTATE"))
+                return "GUIDE would wait for a stable screen (not executed)";
+            return svc.waitStable(secs);
+        }
+        if (s2.startsWith("click:")) {
+            String a = s2.substring(6).trim();
+            return a.isEmpty() ? "FAIL empty-target" : fastAct("click", a);
+        }
+        if (s2.startsWith("id:")) {
+            String a = s2.substring(3).trim();
+            String obs = "";
+            int at = a.indexOf('@');
+            if (at > 0) { obs = a.substring(at + 1); a = a.substring(0, at); }
+            return a.isEmpty() ? "FAIL empty-target"
+                    : fastAct("id", a, obs, -1, "", false, 10);
+        }
+        if (s2.startsWith("wait:")) {
+            String rest = s2.substring(5);
+            int ci = rest.lastIndexOf(':');
+            int secs = 10;
+            String txt = rest.trim();
+            if (ci > 0) {
+                try {
+                    secs = FastLogic.clampWait(
+                            Integer.parseInt(rest.substring(ci + 1).trim()));
+                    txt = rest.substring(0, ci).trim();
+                } catch (Exception ignored) { }
+            }
+            return txt.isEmpty() ? "FAIL empty-target"
+                    : fastAct("wait", txt, "", -1, "", false, secs);
+        }
+        if (s2.startsWith("type+:")) {
+            String a = s2.substring(6);
+            return a.isEmpty() ? "FAIL empty-text"
+                    : fastAct("type", a, "", -1, "", true, 10);
+        }
+        if (s2.startsWith("type:#")) {
+            String rest = s2.substring(6);
+            int ci = rest.indexOf(':');
+            if (ci <= 0) return "FAIL bad-step: " + s2
+                    + " (want type:#id:text)";
+            int id = clampInt(rest.substring(0, ci), 0, 1000, -1);
+            String a = rest.substring(ci + 1);
+            if (id < 0 || a.isEmpty()) return "FAIL bad-step: " + s2;
+            return fastAct("type", a, "", id, "", false, 10);
+        }
+        if (s2.startsWith("type@")) {
+            String rest = s2.substring(5);
+            int ci = rest.indexOf(':');
+            if (ci <= 0) return "FAIL bad-step: " + s2
+                    + " (want type@Label:text)";
+            String label = rest.substring(0, ci).trim();
+            String a = rest.substring(ci + 1);
+            if (label.isEmpty() || a.isEmpty())
+                return "FAIL bad-step: " + s2;
+            return fastAct("type", a, "", -1, label, false, 10);
+        }
+        if (s2.startsWith("type:")) {
+            String a = s2.substring(5);
+            return a.isEmpty() ? "FAIL empty-text" : fastAct("type", a);
+        }
+        if (s2.equals("back") || s2.equals("home") || s2.equals("recents")
+                || s2.equals("notifications"))
+            return fastAct(s2, "");
+        if (s2.startsWith("scroll:")) {
+            String d = s2.substring(7).trim()
+                    .toLowerCase(java.util.Locale.ROOT);
+            if (!d.equals("down") && !d.equals("up"))
+                return "FAIL bad-step: " + s2 + " (want scroll:down|up)";
+            return fastAct("scroll", d);
+        }
+        if (s2.startsWith("open:")) {
+            String a = s2.substring(5).trim();
+            return a.isEmpty() ? "FAIL empty-target" : fastAct("open", a);
+        }
+        if (s2.startsWith("annotate:")) {
+            String a = s2.substring(9).trim();
+            return a.isEmpty() ? "FAIL empty-target" : svc.annotate(a);
+        }
+        return "FAIL unknown-step: " + s2;
+    }
+
+    /** Instant-command dispatch (parser: FastLogic.parseInstant). */
+    private String instantAct(String verb, String arg) {
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        switch (verb) {
+            case "scroll-down": return fastAct("scroll", "down");
+            case "scroll-up": return fastAct("scroll", "up");
+            case "back": case "home": case "recents": case "notifications":
+                return fastAct(verb, "");
+            case "tap": return fastAct("click", arg);
+            case "id": return fastAct("id", arg);
+            case "type": return fastAct("type", arg);
+            case "wait": return fastAct("wait", arg, "", -1, "", false, 10);
+            case "open": return fastAct("open", arg);
+            case "snapshot":
+                if (svc == null) return a11yOff();
+                return svc.snapshot().trim();
+            case "again": {
+                long age = System.currentTimeMillis()
+                        - PhoneAccessibilityService.lastScrollMs;
+                if (PhoneAccessibilityService.lastScrollMs == 0 || age > 15000)
+                    return "FAIL no-recent-scroll (again repeats a scroll"
+                            + " within 15s)";
+                return fastAct("scroll",
+                        PhoneAccessibilityService.lastScrollDown
+                                ? "down" : "up");
+            }
+            default: return "FAIL not-instant-command: " + verb;
+        }
+    }
+
+    /**
+     * Deterministic 3-level reflection (MobileUse), on demand only:
+     * 1 action no-change, 2 trajectory loop, 3 global done-check.
+     */
+    private String reflect() {
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        FastLogic.Journal.Entry last =
+                PhoneAccessibilityService.journal.last();
+        StringBuilder sb = new StringBuilder("reflection:\n");
+        sb.append("level1-action: ");
+        if (last == null) sb.append("no actions yet\n");
+        else sb.append(last.action).append(' ').append(last.target)
+                .append(" -> ").append(last.result)
+                .append(" outcome=")
+                .append(FastLogic.outcomeFor(last.result)).append('\n');
+        java.util.List<FastLogic.Journal.Entry> recent =
+                PhoneAccessibilityService.journal.list();
+        int repeats = 0;
+        if (last != null) {
+            for (int i = 0; i < Math.min(5, recent.size()); i++) {
+                FastLogic.Journal.Entry e = recent.get(i);
+                if (e.action.equals(last.action)
+                        && e.target.equals(last.target)) repeats++;
+            }
+        }
+        sb.append("level2-trajectory: repeats-in-last-5=").append(repeats)
+                .append(repeats >= 3
+                        ? " LOOP - change strategy\n" : " ok\n");
+        sb.append("level3-done-check: mode=")
+                .append(PhoneAccessibilityService.mode)
+                .append(" stopped=").append(PhoneAccessibilityService.stopped)
+                .append(" foreground=")
+                .append(svc == null ? "" : svc.windowPackage())
+                .append(" focusNotes=")
+                .append(PhoneAccessibilityService.focusNotes.list().size())
+                .append(" (confirm the goal from the snapshot, not"
+                        + " from step count)\n");
+        return sb.toString().trim();
+    }
+
+    // Macro persistence (name TAB step1 LF step2 ... blank line).
+    private File macrosFile() {
+        return new File(context.getFilesDir(), "fast-macros.txt");
+    }
+
+    private synchronized void loadMacros() {
+        if (!PhoneAccessibilityService.macros.names().isEmpty()) return;
+        try {
+            File f = macrosFile();
+            if (!f.exists()) return;
+            String text = new String(java.nio.file.Files.readAllBytes(
+                    f.toPath()), StandardCharsets.UTF_8);
+            for (String block : text.split("\n\n")) {
+                String[] lines = block.split("\n");
+                if (lines.length < 2) continue;
+                java.util.List<String> steps = new java.util.ArrayList<>();
+                for (int i = 1; i < lines.length; i++)
+                    if (!lines[i].trim().isEmpty()) steps.add(lines[i]);
+                PhoneAccessibilityService.macros.put(lines[0].trim(), steps);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private synchronized void saveMacros() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (String name : PhoneAccessibilityService.macros.names()) {
+                sb.append(name).append('\n');
+                java.util.List<String> steps =
+                        PhoneAccessibilityService.macros.get(name);
+                if (steps != null)
+                    for (String step : steps) sb.append(step).append('\n');
+                sb.append('\n');
+            }
+            try (FileOutputStream o = new FileOutputStream(macrosFile())) {
+                o.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) { }
+    }
+
+    /**
+     * Doctor: JSON health checks. Never probes root with su (that can
+     * prompt); root is reported as su-presence only. Every failing
+     * check carries a one-line fix.
+     */
+    private String doctorJson() {
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        String shizuku = host.shizukuStatus();
+        boolean shizukuOk = shizuku.contains("uid=")
+                && !shizuku.contains("نەدراوە");
+        boolean suPresent = new File("/system/bin/su").exists()
+                || new File("/system/xbin/su").exists()
+                || new File("/sbin/su").exists()
+                || new File("/data/adb/magisk").exists();
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"version\":\"3.32\",\"mode\":\"")
+                .append(PhoneAccessibilityService.mode)
+                .append("\",\"stopped\":")
+                .append(PhoneAccessibilityService.stopped)
+                .append(",\"locked\":\"")
+                .append(FastLogic.jsonEscape(
+                        PhoneAccessibilityService.lockPkg))
+                .append("\",\"checks\":[");
+        sb.append(FastLogic.doctorCheck("accessibility", svc != null,
+                svc != null ? "enabled, foreground=" + svc.windowPackage()
+                        : "not enabled",
+                "Settings > Accessibility > Cyber Yousf > On, or POST"
+                        + " /phone/authority/grant via Shizuku"));
+        sb.append(',').append(FastLogic.doctorCheck("overlay",
+                Settings.canDrawOverlays(context),
+                Settings.canDrawOverlays(context) ? "granted" : "denied",
+                "POST /phone/settings/open?action=overlay and allow"
+                        + " Display over other apps"));
+        sb.append(',').append(FastLogic.doctorCheck("shizuku", shizukuOk,
+                shizuku,
+                "Open Shizuku, Start it (Wireless debugging), grant Cyber"
+                        + " Yousf, then retry"));
+        sb.append(',').append(FastLogic.doctorCheck("root", true,
+                suPresent ? "su present (not probed; doctor never prompts)"
+                        : "no su found; Shizuku shell is the highest"
+                                + " privilege available",
+                ""));
+        sb.append(',').append(FastLogic.doctorCheck("mode", true,
+                "mode=" + PhoneAccessibilityService.mode
+                        + " stopped=" + PhoneAccessibilityService.stopped
+                        + " locked=" + (PhoneAccessibilityService.lockPkg
+                                .isEmpty() ? "none"
+                                : PhoneAccessibilityService.lockPkg),
+                ""));
+        long cacheAge = svc == null ? -1 : svc.cacheAgeMs();
+        sb.append(',').append(FastLogic.doctorCheck("cache", true,
+                cacheAge < 0 ? "cold (next snapshot collects fresh)"
+                        : "ageMs=" + cacheAge + " (invalidated on UI events)",
+                ""));
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    // ---- minimal real MCP (JSON-RPC 2.0 over HTTP, 127.0.0.1 only) ----
+    // Registered in OpenCode + Claude config as cyber-phone alongside
+    // mt-manager, with the existing bridge token header. Tools:
+    // desktop_observe, desktop_act, overlay_annotate, session_status,
+    // session_resume, session_stop. Same fastAct() rules apply.
+    private String mcp(String body) throws Exception {
+        JSONObject req;
+        try {
+            req = new JSONObject(body == null ? "" : body.trim());
+        } catch (Exception e) {
+            return mcpError(null, -32700, "parse error");
+        }
+        String method = req.optString("method", "");
+        Object id = req.has("id") ? req.get("id") : null;
+        if (method.startsWith("notifications/")) return "";
+        JSONObject params = req.optJSONObject("params");
+        if (params == null) params = new JSONObject();
+        switch (method) {
+            case "initialize": {
+                JSONObject result = new JSONObject();
+                result.put("protocolVersion",
+                        params.optString("protocolVersion", "2025-03-26"));
+                result.put("capabilities",
+                        new JSONObject().put("tools", new JSONObject()));
+                JSONObject info = new JSONObject();
+                info.put("name", "cyber-phone");
+                info.put("version", "3.32");
+                result.put("serverInfo", info);
+                return mcpResult(id, result);
+            }
+            case "ping":
+                return mcpResult(id, new JSONObject());
+            case "tools/list":
+                return mcpResult(id, new JSONObject().put("tools", mcpTools()));
+            case "tools/call": {
+                String name = params.optString("name", "");
+                JSONObject args = params.optJSONObject("arguments");
+                if (args == null) args = new JSONObject();
+                String text = mcpCall(name, args);
+                boolean isError = text.startsWith("FAIL")
+                        || text.startsWith("AMBIGUOUS")
+                        || text.startsWith("STOPPED")
+                        || text.startsWith("PAUSED");
+                JSONObject result = new JSONObject();
+                org.json.JSONArray content = new org.json.JSONArray();
+                content.put(new JSONObject().put("type", "text")
+                        .put("text", text));
+                result.put("content", content);
+                result.put("isError", isError);
+                return mcpResult(id, result);
+            }
+            default:
+                return mcpError(id, -32601, "method not found: " + method);
+        }
+    }
+
+    private String mcpResult(Object id, JSONObject result) throws Exception {
+        JSONObject out = new JSONObject();
+        out.put("jsonrpc", "2.0");
+        out.put("id", id == null ? JSONObject.NULL : id);
+        out.put("result", result);
+        return out.toString() + "\n";
+    }
+
+    private String mcpError(Object id, int code, String message)
+            throws Exception {
+        JSONObject out = new JSONObject();
+        out.put("jsonrpc", "2.0");
+        out.put("id", id == null ? JSONObject.NULL : id);
+        out.put("error", new JSONObject().put("code", code)
+                .put("message", message));
+        return out.toString() + "\n";
+    }
+
+    private org.json.JSONArray mcpTools() throws Exception {
+        org.json.JSONArray tools = new org.json.JSONArray();
+        tools.put(mcpTool("desktop_observe",
+                "Compact accessibility snapshot (#id list, obs token,"
+                        + " notes). No screenshot needed.",
+                new JSONObject()));
+        JSONObject actProps = new JSONObject();
+        actProps.put("steps", new JSONObject().put("type", "string")
+                .put("description", "Batch steps, one per line:"
+                        + " click:Text / id:3 / wait:Text:5 / type:hello /"
+                        + " back / home / scroll:down / open:com.pkg"));
+        actProps.put("verb", new JSONObject().put("type", "string")
+                .put("description", "Single verb: click|id|type|back|"
+                        + "home|scroll|open|wait|recents|notifications"));
+        actProps.put("arg", new JSONObject().put("type", "string"));
+        tools.put(mcpTool("desktop_act",
+                "Act on the phone screen. Mode/stop/scope-lock rules"
+                        + " apply exactly as the HTTP fast routes.",
+                actProps));
+        JSONObject annProps = new JSONObject();
+        annProps.put("text", new JSONObject().put("type", "string")
+                .put("description", "Target label to box on screen"));
+        tools.put(mcpTool("overlay_annotate",
+                "Draw a box + label around a screen element (guide).",
+                annProps));
+        tools.put(mcpTool("session_status",
+                "Mode, stopped/paused reason, lock, last action, timings.",
+                new JSONObject()));
+        tools.put(mcpTool("session_resume",
+                "Resume after a stop/pause (explicit).", new JSONObject()));
+        tools.put(mcpTool("session_stop",
+                "Stop execution immediately, incl. inside wait.",
+                new JSONObject()));
+        return tools;
+    }
+
+    private JSONObject mcpTool(String name, String description,
+                               JSONObject properties) throws Exception {
+        JSONObject schema = new JSONObject();
+        schema.put("type", "object");
+        schema.put("properties", properties);
+        JSONObject tool = new JSONObject();
+        tool.put("name", name);
+        tool.put("description", description);
+        tool.put("inputSchema", schema);
+        return tool;
+    }
+
+    private String mcpCall(String name, JSONObject args) {
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        switch (name) {
+            case "desktop_observe":
+                return svc == null ? a11yOff() : svc.snapshot();
+            case "desktop_act": {
+                String steps = args.optString("steps", "");
+                if (!steps.trim().isEmpty()) return fastBatch(steps);
+                String verb = args.optString("verb", "").trim();
+                String arg = args.optString("arg", "");
+                if (verb.isEmpty())
+                    return "FAIL usage: desktop_act {steps} or {verb,arg}";
+                return fastAct(verb, arg);
+            }
+            case "overlay_annotate":
+                return svc == null ? a11yOff()
+                        : svc.annotate(args.optString("text", ""));
+            case "session_status":
+                return sessionStatus();
+            case "session_resume":
+                PhoneAccessibilityService.resume();
+                return "RESUMED mode=" + PhoneAccessibilityService.mode;
+            case "session_stop":
+                PhoneAccessibilityService.stopWith("session_stop");
+                return "STOPPED";
+            default:
+                return "FAIL unknown-tool: " + name;
         }
     }
 
@@ -1611,7 +2798,14 @@ public class PhoneBridge {
                     "/phone/dpm/status", "/phone/network/diag",
                     "/phone/tasks/top", "/phone/power/doze",
                     "/phone/audit", "/phone/storage/cleanup",
-                    "/phone/usage"));
+                    "/phone/usage", "/phone/fast/snapshot",
+                    "/phone/fast/status", "/phone/fast/journal",
+                    "/phone/fast/replay", "/phone/fast/timings",
+                    "/phone/fast/doctor", "/phone/fast/selfcheck",
+                    "/phone/fast/notes", "/phone/fast/macros",
+                    "/phone/fast/focus", "/phone/fast/reflect",
+                    "/phone/tool/desktop_observe",
+                    "/phone/tool/session_status"));
 
     private String batchOne(String p) throws Exception {
         String path = p;

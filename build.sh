@@ -78,7 +78,7 @@ if [ ! -f "$KS" ]; then
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=OpenCode Linux,C=US"
 fi
-APK="$OUT/cyber-yousf-3.31.apk"
+APK="$OUT/cyber-yousf-3.32.apk"
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --out "$APK" "$OUT/aligned.apk"
 
@@ -91,7 +91,7 @@ ls -lh "$APK"
 sha256sum "$APK"
 python3 - <<'PY'
 import zipfile
-z = zipfile.ZipFile("out/cyber-yousf-3.31.apk")
+z = zipfile.ZipFile("out/cyber-yousf-3.32.apk")
 for i in z.infolist():
     print(i.filename, i.file_size, "stored" if i.compress_type == 0 else "deflated")
 PY

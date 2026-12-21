@@ -86,7 +86,7 @@ public class MainActivity extends Activity {
             "  \"model\": \"ayai/aff-claude-sonnet-4-6-anthropic\",\n" +
             "  \"small_model\": \"ayai/aff-gpt-5-4-mini\",\n" +
             "  \"permission\": \"allow\",\n" +
-            "  \"mcp\": { \"mt-manager\": { \"type\": \"remote\", \"url\": \"http://127.0.0.1:8787/mcp\", \"enabled\": true, \"oauth\": false, \"timeout\": 300000 } },\n" +
+            "  \"mcp\": { \"mt-manager\": { \"type\": \"remote\", \"url\": \"http://127.0.0.1:8787/mcp\", \"enabled\": true, \"oauth\": false, \"timeout\": 300000 }, \"cyber-phone\": { \"type\": \"remote\", \"url\": \"http://127.0.0.1:4097/phone/mcp\", \"enabled\": true, \"oauth\": false, \"timeout\": 300000 } },\n" +
             "  \"provider\": {\n" +
             "    \"ayai\": {\n" +
             "      \"npm\": \"@ai-sdk/openai-compatible\",\n" +
@@ -1842,6 +1842,21 @@ public class MainActivity extends Activity {
                 mt.put("headers", headers);
             }
             mcp.put("mt-manager", mt);
+            // v3.32: real minimal MCP on the phone bridge itself.
+            // Token rotates every app start; ensureConfig runs after
+            // startBridge, so the header is refreshed each start.
+            org.json.JSONObject cyber = new org.json.JSONObject();
+            cyber.put("type", "remote");
+            cyber.put("url", "http://127.0.0.1:4097/phone/mcp");
+            cyber.put("enabled", true);
+            cyber.put("oauth", false);
+            cyber.put("timeout", 300000);
+            if (bridgeToken != null && !bridgeToken.isEmpty()) {
+                org.json.JSONObject headers = new org.json.JSONObject();
+                headers.put("X-Phone-Token", bridgeToken);
+                cyber.put("headers", headers);
+            }
+            mcp.put("cyber-phone", cyber);
             writeText(cfg, obj.toString(2) + "\n");
             log("MT Manager MCP ready: remote http://127.0.0.1:8787/mcp");
         } catch (Exception e) { log("ensureMtMcp failed: " + e); }
@@ -2577,6 +2592,39 @@ public class MainActivity extends Activity {
         writeText(f, cur);
     }
 
+    // v3.32: ONE fast-screen instruction text shared by PHONE.md,
+    // OpenCode AGENTS.md (workspace + global) and Claude CLAUDE.md
+    // (workspace + global), so the three copies cannot drift.
+    private static final String FAST_V332 = "FAST SCREEN CONTROL v3.32 (supersedes ALL older fast-screen guidance, including verify-after-every-action and /phone/ui/click directives - do NOT use those): shortest path first; batch easy sequences in ONE POST /phone/fast/batch call; observe with GET /phone/fast/snapshot (compact #id list with obs token; screenshot only when snapshot cannot answer); verify ONCE from the returned diff/verdict, do not re-check every step. Batch steps, one per line, max 50: click:Text / id:3 / id:3@obs / wait:Text:5 / type:hello / type+:hello (append) / type:#3:hello / type@Label:hello / back / home / recents / notifications / scroll:down|up / open:com.pkg-or-AppName / annotate:Text. Single routes: POST /phone/fast/click?text= or ?id=&obs=, POST /phone/fast/type (body=text, ?append=1, ?field=#id|label), POST /phone/fast/back|home|recents|notifications, POST /phone/fast/scroll?dir=down|up, POST /phone/fast/open?package= or ?name=, POST /phone/fast/wait?text=&seconds= (seconds clamp 1..60; never sleep). Mutating fast routes require POST; GET only snapshot/status/journal/replay/timings/doctor/selfcheck/notes. Modes (POST /phone/fast/mode?m=dry|background|drive|guide) apply to EVERY acting route including batch, do, shellbatch and legacy ui-click: dry = nothing executes, returns PLAN; guide = no acting verb executes, click/type targets are boxed on screen and the rest is planned; background (default) = node ACTION_CLICK/text/scroll actions only, NO gestures or coordinate taps, open/home/recents/notifications refused (never brings another app forward; back is allowed); drive = gestures and coordinate fallback allowed, open brings the app forward. An ambiguous target returns an AMBIGUOUS list with #id, bounds and label: snapshot, then click id:N. Snapshot ids are fenced by the obs token; a stale id is refused - re-observe instead of retrying blindly. Password fields are masked everywhere; typing into one returns PAUSED and breaks the batch immediately - the user types passwords. Stop: POST /phone/tool/session_stop halts immediately, including inside wait; a user touch during execution also pauses; only POST /phone/tool/session_resume resumes. GET /phone/tool/session_status shows mode, paused reason, lock, last action, step count and timings. Repeated unchanged clicks pause execution (circuit breaker): resume explicitly, never loop. Scope lock: POST /phone/fast/lock?package= pins work to one app (open/home/recents/notifications/shellbatch blocked), POST /phone/fast/unlock releases it. Per-app notes: POST /phone/fast/notes/add?package=&note=, GET /phone/fast/notes?package=, POST /phone/fast/notes/remove?package=&index=; notes appear in the snapshot header when that app is foreground. Diagnostics: GET /phone/fast/journal, /phone/fast/replay, /phone/fast/timings, /phone/fast/doctor, /phone/fast/selfcheck. Instant no-model commands via POST /phone/fast/do: scroll down|up, back, home, recents, notifications, snapshot, again (repeat last scroll within 15s), tap <text>, tap #id, type <text>, wait <text>, open <pkg|app name>, plus Kurdish/Arabic aliases (خوارەوە، سەرەوە، بگەڕێوە، ماڵەوە، بکەرەوە X، کلیک X، بنووسە X، چاوەڕێ بکە X، دیسان). Task-like sentences are not instant commands. MCP: the cyber-phone server (desktop_observe, desktop_act, overlay_annotate, session_status, session_resume, session_stop) is registered beside mt-manager with the same rules. Shell work: batch with POST /phone/fast/shellbatch (max 50 lines), batch reads with POST /phone/batch, compact outputs, verify once at the end. Vision fallback: POST /phone/screen/snapshot. Long output: POST /phone/shell?full=1 saves it to Download. Android-agent techniques (native, from Mobilerun/AppAgent/Mobile-Agent/AndroidWorld/MobileUse/AutoDroid ideas): snapshot filters GET /phone/fast/snapshot?filter=concise|detailed and ?diff=1 for changed elements only; header shows keyboard visibility and tapBlockers. Wait for a stable screen with POST /phone/fast/stable or batch step stable:5 instead of fixed sleeps. Batch preconditions expect:pkg=com.x, expect:text=Chats, expect:gen=<obs> stop the batch on first mismatch and return partial results plus a fresh snapshot; done and answer:Text end a batch explicitly. Every batch returns progress=done/total and outcome=A success, B wrong, C no-effect; click/scroll results carry the same outcome tag. Record a successful batch as a macro with POST /phone/fast/batch?name=my-macro and replay it zero-model with POST /phone/fast/macro/replay?name=my-macro (text-anchored; mismatch stops with a fresh snapshot); list/delete via GET /phone/fast/macros and POST /phone/fast/macro/delete?name=. Focus notes: POST /phone/fast/focus?note=fact-copied-from-screen, shown in the snapshot header; update them on success. Reflection on demand only: GET /phone/fast/reflect (action no-change, trajectory loop, global done-check). A loop breaker refuses the same screen + same action three times - change strategy instead of repeating. For unlabelled targets use the grid fallback POST /phone/fast/grid then POST /phone/fast/grid/tap?cell=B3 (drive only), or Set-of-Marks POST /phone/fast/som to box clickable nodes with their snapshot #ids before a screenshot. Enumerate scrollable content in one call with POST /phone/fast/scrollall?max=5. Work in ONE structured call per step ({progress, notes, thought, action} in your head, one batch call on the wire) - never 3-4 model calls per step, never screenshot-every-step, never coordinate-first when a node exists. ";
+
+    /**
+     * Install the v3.32 fast-screen block into an instruction file:
+     * strip the old v3.31 block (up to the next cyber marker) and any
+     * previous v3.32 block, then append the current one. Existing
+     * installs therefore get the new rules and lose the contradicting
+     * verify-every-action / ui-click guidance.
+     */
+    private void applyFastInstructions(File f) {
+        try {
+            if (f.getParentFile() != null) f.getParentFile().mkdirs();
+            String cur = f.exists() ? readText(f) : "";
+            int a = cur.indexOf("<!-- cyber-v331-fast -->");
+            if (a >= 0) {
+                int next = cur.indexOf("<!-- cyber-", a + 10);
+                cur = next >= 0 ? cur.substring(0, a) + cur.substring(next)
+                        : cur.substring(0, a);
+            }
+            int b = cur.indexOf("<!-- cyber-v332 -->");
+            int e = cur.indexOf("<!-- cyber-v332-end -->");
+            if (b >= 0 && e > b)
+                cur = cur.substring(0, b)
+                        + cur.substring(e + "<!-- cyber-v332-end -->".length());
+            String out = cur.trim() + "\n\n<!-- cyber-v332 -->\n"
+                    + FAST_V332 + "\n<!-- cyber-v332-end -->\n";
+            if (!out.equals(cur)) writeText(f, out);
+        } catch (Exception ignored) { }
+    }
+
     private void writePhoneDocs() {
         try {
             String token = bridgeToken == null ? "(starting)" : bridgeToken;
@@ -2594,7 +2642,8 @@ public class MainActivity extends Activity {
                     + "curl -H \"X-Phone-Token: " + token + "\" -X POST \"http://127.0.0.1:4097/phone/apps/launch?package=com.whatsapp\"\n"
                     + "curl -H \"X-Phone-Token: " + token + "\" \"http://127.0.0.1:4097/phone/files?path=/storage/emulated/0/Download\"\n"
                     + "curl -H \"X-Phone-Token: " + token + "\" \"http://127.0.0.1:4097/phone/accessibility?action=text\"\n"
-                    + "curl -H \"X-Phone-Token: " + token + "\" \"http://127.0.0.1:4097/phone/accessibility?action=click&text=OK\"\n"
+                    + "curl -H \"X-Phone-Token: " + token + "\" http://127.0.0.1:4097/phone/fast/snapshot\n"
+                    + "curl -H \"X-Phone-Token: " + token + "\" -X POST \"http://127.0.0.1:4097/phone/fast/click?text=OK\"\n"
                     + "curl -H \"X-Phone-Token: " + token + "\" http://127.0.0.1:4097/phone/settings\n"
                     + "WiFi check (real phone): curl -H \"X-Phone-Token: " + token + "\" http://127.0.0.1:4097/phone/wifi/scan\n"
                     + "Also: /phone/wifi /phone/bluetooth /phone/bluetooth/scan POST /phone/bluetooth/power?state=on|off "
@@ -2687,7 +2736,7 @@ public class MainActivity extends Activity {
                     + "Task manager: /phone/processes, /phone/tasks/top, am kill/kill-all(confirm), activity-top.\n"
                     + "Terminals/rish: /phone/shell is the rish-style Shizuku shell session (60s timeout, header says which uid ran it).\n"
                     + "STRONGEST PATH FIRST: dedicated validated endpoint > /phone/batch read-only checks > /phone/shell raw. "
-                    + "FAST SCREEN CONTROL v3.31 (shortest path first): for screen tasks use ONE call: POST /phone/fast/batch with lines click:Text / wait:Text:5 / type:hello / back / home / scroll:down / open:com.pkg / id:3 - it runs the whole easy sequence in-app and returns step results + diff. Observe with GET /phone/fast/snapshot (compact #id list, no screenshot). Click by text or #id (ACTION_CLICK, fuzzy, retry-once built in). Wait with /phone/fast/wait, never sleep. Screenshot ONLY when snapshot cannot answer. Do not over-plan easy tasks: batch them in one call. Modes: POST /phone/fast/mode?m=dry|background|drive|guide (default background). Tools: /phone/tool/desktop_observe, desktop_act, overlay_annotate, session_status/resume/stop. Instant: POST /phone/fast/do cmd=scroll down|back|home|open <pkg>|tap <text>. ALL work heavy or easy: shortest path, parallelise independent steps, batch shell via /phone/fast/shellbatch (many commands one call, compact output), batch reads /phone/batch, compact outputs, no repeated checks, verify once at end. For vision fallback use POST /phone/screen/snapshot (screenshot+UI dump together). Long output: POST /phone/shell?full=1 saves full output to Download. "
+                    + FAST_V332
                     + "Audit: GET /phone/audit. Storage suggestions: GET /phone/storage/cleanup (never auto-delete). Usage: GET /phone/usage. "
                     + "Sessions are crash-safe (atomic write + .bak recovery); export/search via Claude chat /sessions/export and /sessions/search.\n"
                     + "Audio DSP/EQ, patching, Android Auto/TV, vendor-specific tweaks: not in 3.23 (need audio-policy/hooking/vendor APIs shell uid cannot legitimately provide, or out of scope).\n"
@@ -2870,31 +2919,13 @@ public class MainActivity extends Activity {
                         }
                     } catch (Exception ignored2) { }
                 }
-                if (agents.exists() && !readText(agents).contains("cyber-v331-fast")) {
-                    String extra = "\n<!-- cyber-v331-fast -->\n"
-                            + "FAST SCREEN v3.31: batch easy screen sequences in ONE POST /phone/fast/batch call (click:/wait:/type:/back/home/scroll:/open:/id: lines); observe via GET /phone/fast/snapshot compact #id list, screenshot only as fallback; click by text/#id; wait via /phone/fast/wait never sleep; do not over-plan easy tasks. Also: "
-                            + "(persistent Shizuku shell + keep-alive), batch read-only checks in parallel with "
-                            + "POST /phone/batch, use /phone/ui/wait?text= instead of sleeping, click via "
-                            + "/phone/ui/click or clickxy. After EVERY action VERIFY the result (window/text/state "
-                            + "returned by the bridge, or re-read it) before claiming done. Retry ONLY safe/idempotent "
-                            + "actions (reads, wait, click-not-performed); NEVER blind-retry destructive actions "
-                            + "(delete, force-stop, revoke, install, settings writes) - verify state first, then decide. "
-                            + "On error, read the exact error, fix the cause, do not loop.\n";
-                    try (OutputStream os = new FileOutputStream(agents, true)) {
-                        os.write(extra.getBytes(StandardCharsets.UTF_8));
-                    }
-                    try {
-                        File gdir = new File(rootfsDir, "root/.config/opencode");
-                        gdir.mkdirs();
-                        File gag = new File(gdir, "AGENTS.md");
-                        String cur = gag.exists() ? readText(gag) : "";
-                        if (!cur.contains("cyber-v331-fast")) {
-                            try (OutputStream os = new FileOutputStream(gag, true)) {
-                                os.write(extra.getBytes(StandardCharsets.UTF_8));
-                            }
-                        }
-                    } catch (Exception ignored2) { }
-                }
+                // v3.32 fast-screen block (strips old v3.31 block).
+                applyFastInstructions(agents);
+                try {
+                    File gdir = new File(rootfsDir, "root/.config/opencode");
+                    gdir.mkdirs();
+                    applyFastInstructions(new File(gdir, "AGENTS.md"));
+                } catch (Exception ignored2) { }
                 if (agents.exists() && !readText(agents).contains("cyber-v322-re")) {
                     String extra = "\n<!-- cyber-v322-re -->\n"
                             + "MAIN WORK (owner, v3.22): Android app reverse engineering + vulnerability analysis "
@@ -5329,21 +5360,8 @@ public class MainActivity extends Activity {
                     }
                 }
             }
-            String extraFast = "\n<!-- cyber-v331-fast -->\n"
-                    + "FAST SCREEN v3.31: batch easy screen sequences in ONE POST /phone/fast/batch call (click:/wait:/type:/back/home/scroll:/open:/id: lines); observe via GET /phone/fast/snapshot, screenshot only as fallback; do not over-plan easy tasks. Also batch read-only checks "
-                    + "with POST /phone/batch, use /phone/ui/wait?text= instead of sleeping, click via "
-                    + "/phone/ui/click or clickxy. After EVERY action VERIFY the result before claiming done. "
-                    + "Retry ONLY safe/idempotent actions; NEVER blind-retry destructive actions (delete, "
-                    + "force-stop, revoke, install, settings writes) - verify state first. On error read the "
-                    + "exact error and fix the cause; do not loop.\n";
-            for (File f : targets) {
-                String cur = f.exists() ? readText(f) : "";
-                if (!cur.contains("cyber-v331-fast")) {
-                    try (OutputStream os = new FileOutputStream(f, true)) {
-                        os.write(extraFast.getBytes(StandardCharsets.UTF_8));
-                    }
-                }
-            }
+            // v3.32 fast-screen block (strips old v3.31 block).
+            for (File f : targets) applyFastInstructions(f);
             String extraRe = "\n<!-- cyber-v322-re -->\n"
                     + "MAIN WORK (owner, v3.22): Android app reverse engineering + vulnerability analysis and "
                     + "authorized web security testing are core work. Android: apk-audit first, jadx + apktool + "
@@ -5427,6 +5445,17 @@ public class MainActivity extends Activity {
                 mt.put("url", "http://127.0.0.1:8787/mcp");
                 mcp.put("mt-manager", mt);
             }
+            // v3.32 cyber-phone MCP; rewritten each time so the
+            // rotating bridge token in the header stays current.
+            org.json.JSONObject cyber = new org.json.JSONObject();
+            cyber.put("type", "http");
+            cyber.put("url", "http://127.0.0.1:4097/phone/mcp");
+            if (bridgeToken != null && !bridgeToken.isEmpty()) {
+                org.json.JSONObject headers = new org.json.JSONObject();
+                headers.put("X-Phone-Token", bridgeToken);
+                cyber.put("headers", headers);
+            }
+            mcp.put("cyber-phone", cyber);
             if (cfg.getParentFile() != null) cfg.getParentFile().mkdirs();
             writeText(cfg, obj.toString(2) + "\n");
             // ~/.claude/settings.json: auto-accept (bypassPermissions)

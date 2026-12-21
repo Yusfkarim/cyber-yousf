@@ -719,3 +719,63 @@ pruning (opencode-context-compress), meter/cheap resume
   desktop_act/overlay_annotate/session_status/session_resume/session_stop,
   instant /phone/fast/do commands, /phone/fast/shellbatch for all work,
   password fields masked and typing paused, cached tree (250ms).
+
+## 3.32
+- Fast screen control deep-audit fixes (Freefall/DeskDive/DiveMakeup
+  techniques, native Android implementation): modes dry/guide/
+  background/drive now apply to EVERY acting route (single click/type/
+  do/open/scroll/back/home/shellbatch/legacy ui-click); guide never
+  executes an acting verb, dry returns PLAN, background is node-action
+  only with no gestures and no bring-forward, drive allows gestures.
+- Password PAUSED breaks batch immediately; password masked in the old
+  /phone/ui/text dump too. Stop checked in every route and inside wait;
+  user touch during execution pauses; explicit session_resume required;
+  session_status shows paused reason/last action/step count/timings.
+- Wait clamp 1..60 everywhere, empty targets rejected, batch cap 50,
+  shellbatch cap 50 lines + 20000-char total output cap.
+- Cache invalidated on content/clicked/scrolled/text/window events;
+  post-click verify settle 220ms + re-sample, verified/soft-unchanged;
+  circuit breaker pauses after 3 unchanged clicks on the same target;
+  scroll verification verified/no-shift/inconclusive with 120ms settle.
+- Snapshot: class short name, enabled/checked/focused/long flags,
+  centre point, truncated=N, other windows (dialogs) included, obs
+  token envelope fencing for click-by-id (stale id refused).
+- Ambiguous lists carry #id + bounds + label; fuzzy matching with
+  token/edit-distance-lite and Arabic/Kurdish normalisation.
+- Overlay annotate: best-score match, ambiguity handling, honest
+  FAIL overlay-permission, box outline + label, multi-annotation,
+  clear endpoint, clipped to screen.
+- Instant commands expanded: type/wait/snapshot/tap #id/recents/
+  notifications/open-by-app-name/again, Kurdish/Arabic aliases,
+  task-like text rejected.
+- Action journal (LIFO 100, honest undoable), replay, per-step
+  timings + p50 summary, doctor JSON with one-line fixes, offline
+  self-check, one-app scope lock, per-app notes (10x5) in snapshot.
+- Real minimal MCP JSON-RPC endpoint POST /phone/mcp (cyber-phone:
+  desktop_observe, desktop_act, overlay_annotate, session_status/
+  resume/stop), registered in OpenCode + Claude config beside
+  mt-manager with the existing bridge token.
+- Instructions unified in PHONE.md + OpenCode AGENTS.md + Claude
+  CLAUDE.md under marker cyber-v332; old v3.31 block stripped,
+  contradicting verify-every-action and /phone/ui/click guidance
+  superseded. Mutating fast routes require POST. Type field selector
+  (#id/label), append mode, read-back verification, ambiguous-fields
+  guard. Single-writer lock for acting routes.
+- Destructive-action confirmation gate from 3.29 stays REMOVED
+  (owner order in 3.30); not re-added.
+- Android-agent techniques incorporated natively (ideas only, no
+  code copied): Mobilerun (MIT) concise/detailed snapshot filters,
+  keyboard/tapBlockers header, stabilisation wait, differential
+  snapshot, macro record/replay text-anchored with fallback, secret
+  (OTP) masking; AppAgent (MIT) Set-of-Marks #id boxes, centre-
+  distance dedupe, grid fallback; Mobile-Agent (MIT) progress +
+  focus-notes + A/B/C outcome, hard step cap, one-call structured
+  action; AndroidWorld (Apache-2.0) leaf extraction, done/answer/
+  wait grammar, deterministic verify; MobileUse (MIT) 3-level
+  reflection on demand, loop breaker; AutoDroid (MIT) child-text
+  merge into clickable parents, scroll-traversal enumeration,
+  similarity-selected notes. Batch preconditions expect:pkg/text/gen
+  with partial + fresh snapshot on mismatch. Rejected: coordinate-
+  first grounding, screenshot-every-step, multi-agent call chains,
+  ADB/cloud, autonomous exploration, UI-TARS stack, SeeAct OpenRAIL
+  material (finding only), goal-text telemetry.
