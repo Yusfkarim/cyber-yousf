@@ -1108,6 +1108,29 @@ public class MainActivity extends Activity {
                             "Claude دەست پێ دەکات… چاوەڕێ بکە.");
                 });
         btnIcon(provAccessBtn, "ic_sliders", 18, C_ACCENT);
+        // v3.27 auto-continue toggle (default on): on a limit the app
+        // stops, names the limit, opens a new seeded session and says
+        // ready - it never auto-sends a message.
+        final Button acBtn = styledButton(modeCard, "", false, null);
+        btnIcon(acBtn, "ic_pulse", 18, C_ACCENT);
+        Runnable acRefresh = () -> {
+            boolean on = getSharedPreferences("cyber", MODE_PRIVATE)
+                    .getBoolean("autoContinue", true);
+            acBtn.setText(tr("بەردەوامبوونی خۆکار لە سنوور: ")
+                    + (on ? tr("چالاکە") : tr("ناچالاکە")));
+        };
+        acBtn.setOnClickListener(v -> {
+            boolean on = !getSharedPreferences("cyber", MODE_PRIVATE)
+                    .getBoolean("autoContinue", true);
+            getSharedPreferences("cyber", MODE_PRIVATE).edit()
+                    .putBoolean("autoContinue", on).apply();
+            syncAutoContinueFile(on);
+            acRefresh.run();
+        });
+        acRefresh.run();
+        syncAutoContinueFile(getSharedPreferences("cyber", MODE_PRIVATE)
+                .getBoolean("autoContinue", true));
+        cardSubtitle(modeCard, "کاتێک جلسەیەک دەگاتە سنوور، دەوەستێت و جلسەیەکی نوێ بە هەمان زانیاری دروست دەکات و دەڵێت ئامادەم — هیچ نامەیەک بە خۆکارانە نانێردرێت.");
         cardSubtitle(modeCard, "پڕۆڤایدەری خۆت زیاد بکە، مۆدێلەکانی بهێنە و بەڕاستی تێستیان بکە — کلیەکان لە مۆبایلەکەتدا دەمێننەوە.");
         Button claudeTermBtn2 = styledButton(modeCard, "Claude Terminal (ttyd)",
                 false, v -> {
@@ -2494,6 +2517,15 @@ public class MainActivity extends Activity {
 
 
     // ---------- Custom user system prompt (v3.8) ----------
+    private void syncAutoContinueFile(boolean on) {
+        try {
+            if (rootfsDir == null) return;
+            File f = new File(rootfsDir, "root/.claude-auto-continue");
+            if (f.getParentFile() != null) f.getParentFile().mkdirs();
+            writeText(f, on ? "1" : "0");
+        } catch (Exception e) { log("auto-continue sync failed: " + e); }
+    }
+
     private String customPrompt() {
         String p = getSharedPreferences("cyber", MODE_PRIVATE).getString("customPrompt", "");
         return p == null ? "" : p;

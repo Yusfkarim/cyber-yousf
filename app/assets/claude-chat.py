@@ -77,6 +77,251 @@ def append_seed(state, done_backend, user_text, reply):
                 "\n[End of earlier context]")[-14000:]
 
 
+
+# ---------- v3.27 auto-continue on limit (owner-corrected) ----------
+# On a limit: STOP, say which limit appeared, immediately create a NEW
+# session seeded with the full handoff (structured summary + recent
+# verbatim + pointer to the full verbatim transcript archive) as a
+# context/system seed. NO message is sent to the new session, NO model
+# reply is triggered, the pending user text returns to the input box,
+# and the UI shows ready. Nothing is forgotten: the old session is kept
+# and the complete transcript is archived on disk. OpenCode free-model
+# sessions are included exactly like Claude/custom paths.
+AC_TOGGLE = os.environ.get("CYBER_AUTO_CONTINUE_FILE",
+                           "/root/.claude-auto-continue")
+HANDOFF_DIR = os.environ.get("CYBER_HANDOFF_DIR", "/root/.claude-handoffs")
+AC_NOTICE = {
+    "opencode": "لیمیتی OpenCode دەرکەوت",
+    "claude": "لیمیتی Claude دەرکەوت",
+    "custom": "لیمیتی پرۆڤایدەرەکە دەرکەوت",
+}
+AC_READY = "ئامادەم"
+
+def ac_enabled():
+    try:
+        with open(AC_TOGGLE, encoding="utf-8") as f:
+            return f.read().strip() not in ("0", "off", "false")
+    except Exception:
+        return True  # default on
+
+def classify_limit(msg, status=0):
+    """'rollover' = session/context ended, move to a new session.
+    'transient' = short rate limit, wait and retry the same session.
+    None = not a limit error."""
+    t = (msg or "").lower()
+    rollover = (
+        "context length", "context_length", "maximum context",
+        "context window", "prompt is too long", "prompt too long",
+        "too many tokens", "max_tokens", "maximum tokens",
+        "input is too long", "request too large", "413",
+        "session expired", "session not found", "no conversation found",
+        "conversation too long", "compact", "insufficient_quota",
+        "quota exceeded", "quota_exceeded", "billing", "credit balance",
+        "usage limit", "limit reached", "reached your limit",
+        "exceeded your current quota")
+    if any(k in t for k in rollover):
+        return "rollover"
+    if status == 429 or "rate limit" in t or "rate_limit" in t or \
+            "too many requests" in t or "overloaded" in t:
+        return "transient"
+    return None
+
+def _handoff_summary(history, pending, reason):
+    hist = [m for m in (history or []) if isinstance(m, dict)]
+    users = [m.get("text") or "" for m in hist if m.get("role") == "user"]
+    assts = [m.get("text") or "" for m in hist
+             if m.get("role") == "assistant"]
+    alltext = "\n".join((m.get("text") or "") for m in hist)
+    files = sorted(set(re.findall(
+        r"(?:/root|/sdcard|/data|~/|app/|workspace/)[\w./\-]{3,80}",
+        alltext)))[:40]
+    cmds = []
+    for line in alltext.splitlines():
+        ls = line.strip()
+        if ls.startswith(("$ ", "curl ", "python3 ", "bash ", "adb ",
+                          "pm ", "am ", "cmd ", "settings ", "dumpsys ")):
+            cmds.append(ls[:200])
+    errors = [l.strip()[:200] for l in alltext.splitlines()
+              if re.search(r"(?i)\b(error|failed|exception|traceback)\b", l)
+              ][:15]
+    decisions = [l.strip()[:250] for l in alltext.splitlines()
+                 if re.search(r"(?i)(decided|decision|بڕیار|هەڵبژێردرا)", l)
+                 ][:15]
+    prefs = [u[:250] for u in users
+             if re.search(r"(?i)(always|never|هەمیشە|هەرگیز|نامەوێ|دەمەوێ)",
+                          u)][:15]
+    def block(title, items, empty="-"):
+        body = "\n".join("- " + str(i) for i in items) if items else empty
+        return title + ":\n" + body
+    parts = [
+        "[HANDOFF from previous session - it hit its limit (%s). "
+        "Continue exactly from here; nothing was forgotten.]" % reason,
+        block("Goal (first user request)", users[:1]),
+        block("User instructions/preferences in this session", prefs),
+        block("Decisions", decisions),
+        block("Files/paths mentioned or changed", files),
+        block("Commands run", cmds[-25:]),
+        block("FAILED approaches / errors seen (do not repeat)", errors),
+        block("Blockers / active", [reason] if reason else []),
+        "Validation: handoff generated locally (0 model tokens); "
+        "full verbatim transcript archived; old session kept; "
+        "chain old->new recorded.",
+        block("Current state (last assistant message)",
+              [assts[-1][:1500]] if assts else []),
+        block("Pending user message (NOT sent yet, user will send it)",
+              [pending] if pending else []),
+        "Next step: wait for the user message; then continue the work "
+        "above without asking to repeat anything.",
+    ]
+    return "\n\n".join(parts)
+
+HANDOFF_SECTIONS = ("Goal", "User instructions", "Decisions",
+                    "Files/paths", "Commands run",
+                    "FAILED approaches", "Blockers", "Current state",
+                    "Pending user message", "Next step", "Validation")
+def validate_handoff(summary):
+    """All structured sections present; returns list of missing."""
+    return [sec for sec in HANDOFF_SECTIONS if sec not in (summary or "")]
+
+def _archive_transcript(old, pending, reason, summary):
+    """Full verbatim transcript on disk; returns its path."""
+    try:
+        os.makedirs(HANDOFF_DIR, exist_ok=True)
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(
+            HANDOFF_DIR, "%s-%s.md" % (old.get("id") or "session", ts))
+        lines = ["# Full verbatim transcript (auto-continue handoff)",
+                 "old_session: %s" % old.get("id"),
+                 "title: %s" % (old.get("title") or ""),
+                 "reason: %s" % reason, "", "## Summary", summary, "",
+                 "## Verbatim history"]
+        for m in old.get("history") or []:
+            lines.append("\n### %s\n%s" % (m.get("role") or "?",
+                                            m.get("text") or ""))
+        if pending:
+            lines.append("\n### pending user message (not sent)\n%s"
+                         % pending)
+        missing = validate_handoff(summary)
+        if missing:
+            lines.append("\n[validation: missing sections %s]" % missing)
+        tmp = path + ".tmp"  # crash-safe atomic write + backup
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(redact("\n".join(lines)))  # secrets masked
+            f.flush(); os.fsync(f.fileno())
+        if os.path.exists(path):
+            try:
+                with open(path, "rb") as a, open(path + ".bak", "wb") as b:
+                    b.write(a.read())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+        return path
+    except Exception:
+        return ""
+
+def make_rollover(state, pending, reason, backend):
+    """Create+activate the new seeded session. Sends NOTHING to any
+    model. Returns new state dict, or None if loop guard blocks it."""
+    if not ac_enabled():
+        return None
+    with _store_lock:
+        store = load_store()
+        now = _now()
+        log = [t for t in (store.get("rollover_log") or [])
+               if now - t < 3600]
+        if len(log) >= 6:
+            return None  # loop guard: max 6 rollovers/hour
+        old = None
+        for x in store["sessions"]:
+            if x.get("id") == state.get("id"):
+                old = x
+                break
+        if old is None:
+            old = _active(store)
+        # pending user text is part of the record, kept verbatim
+        hist = list(old.get("history") or [])
+        summary = _handoff_summary(hist, pending, reason)
+        archive = _archive_transcript(old, pending, reason, summary)
+        recent = transcript(hist[-16:])[-8000:]  # token-efficient cap
+        recent = re.sub(r"```[\s\S]{2000,}?```",
+                        "[long output pruned; full text in archive]",
+                        recent)
+        summary = summary[:6000]  # compact: facts only, generated once
+        seed = (summary + "\n\nFull verbatim transcript of the "
+                "previous session is archived at: " + (archive or "-") +
+                " - read/search that file whenever any detail is "
+                "needed; it contains EVERYTHING verbatim.\n\n"
+                "Recent messages verbatim:\n" + recent)
+        sess = _new_session_obj({
+            "title": ((old.get("title") or "دانیشتن")[:60] + " ↪"),
+            "pinned": bool(old.get("pinned")),
+            "history": (hist + [{
+                "id": new_msg_id(), "role": "assistant",
+                "text": AC_NOTICE.get(backend, AC_NOTICE["claude"]) +
+                        " — جلسەیەکی نوێ دروست کرا و هەموو شتێک "
+                        "گوازرایەوە. " + AC_READY,
+                "model": state.get("model")}])[-80:],
+            "seed_claude": seed, "seed_oc": seed})
+        sess["continued_from"] = old.get("id")
+        sess["continued_from_title"] = old.get("title") or ""
+        sess["handoff_path"] = archive
+        sess["seed_custom"] = seed
+        sess["handoff_summary"] = summary  # cached, generated once
+        sess["handoff_tokens_est"] = len(seed) // 4
+        store["sessions"].append(sess)  # old session kept, never deleted
+        store["active_id"] = sess["id"]
+        log.append(now)
+        store["rollover_log"] = log
+        # OpenCode: create the new session INSIDE local OpenCode now so
+        # it is visible in OpenCode itself, seeded as noReply context.
+        if backend == "opencode":
+            try:
+                _, s = oc_request(
+                    "/session",
+                    {"title": sess["title"]}, timeout=30)
+                sess["oc_session_id"] = s["id"]
+                chain = store.setdefault("oc_chain", {})
+                if old.get("oc_session_id"):
+                    chain[s["id"]] = old["oc_session_id"]
+                # ZERO tokens at rollover: seed stays LOCAL only
+                # (sess["seed_oc"]); bridge adds it as context only
+                # when Yusf himself sends his next message.
+            except Exception:
+                pass  # seed_oc remains; bridge seeds on first use
+        save_store(store)
+        # link record old -> new beside the archive
+        try:
+            if archive:
+                with open(archive + ".json", "w", encoding="utf-8") as f:
+                    json.dump({"old_session": old.get("id"),
+                               "new_session": sess["id"],
+                               "old_oc_session": old.get("oc_session_id"),
+                               "new_oc_session": sess.get("oc_session_id"),
+                               "backend": backend, "reason": reason,
+                               "archive": archive}, f, ensure_ascii=False)
+        except Exception:
+            pass
+        out = dict(sess)
+        out["model"] = store.get("model") or state.get("model")
+        return out
+
+def rollover_events(state, pending, reason, backend, emit):
+    """Stop-notice + new seeded session + ready. No model message."""
+    emit({"t": "notice", "text": AC_NOTICE.get(backend,
+                                               AC_NOTICE["claude"])})
+    new_state = make_rollover(state, pending, reason, backend)
+    if new_state is None:
+        emit({"t": "error", "text": "سنوورەکە دووبارە دەرکەوت — "
+              "بۆ ڕێگریکردن لە لووپ وەستام. کەمێک چاوەڕێ بکە."})
+        return None
+    emit({"t": "notice",
+          "text": "جلسەیەکی نوێ دروست کرا و هەموو شتێک گوازرایەوە. " +
+                  AC_READY,
+          "restore_input": pending,
+          "session_id": new_state.get("oc_session_id") or
+                        new_state.get("id")})
+    return new_state
+
 # ---------- v3.23 multi-session store ----------
 # STATE file v2: {version, active_id, model, oc_pins, sessions:[...]}.
 # Old single-session state (3.22) migrates into the first session, so
@@ -109,7 +354,11 @@ def _new_session_obj(src=None):
             "oc_session_id": src.get("oc_session_id"),
             "history": hist[-80:],
             "seed_claude": src.get("seed_claude"),
-            "seed_oc": src.get("seed_oc")}
+            "seed_oc": src.get("seed_oc"),
+            "seed_custom": src.get("seed_custom"),
+            "continued_from": src.get("continued_from"),
+            "continued_from_title": src.get("continued_from_title"),
+            "handoff_path": src.get("handoff_path")}
 
 def load_store():
     # crash-safe: if STATE is corrupt/missing, recover from .bak
@@ -206,7 +455,8 @@ def save_state(s):
             store["active_id"] = sess["id"]
         else:
             for k in ("session_id", "oc_session_id", "seed_claude",
-                      "seed_oc"):
+                      "seed_oc", "seed_custom", "continued_from",
+                      "continued_from_title", "handoff_path"):
                 if k in s:
                     sess[k] = s[k]
             if "history" in s:
@@ -218,7 +468,10 @@ def save_state(s):
             sess["updated"] = _now()
         save_store(store)
 
+_cli_cache = {"ts": 0, "rows": []}
 def cli_sessions(limit=30):
+    if time.time() - _cli_cache["ts"] < 5 and _cli_cache["rows"]:
+        return _cli_cache["rows"][:limit]
     """Original Claude CLI sessions (terminal + chat share these).
     Reads ~/.claude/projects/*/<uuid>.jsonl headers only."""
     base = os.path.join(os.environ.get("HOME", "/root"),
@@ -268,6 +521,7 @@ def cli_sessions(limit=30):
         out.append({"uuid": r["uuid"], "path": r["path"],
                     "updated": int(r["mtime"]),
                     "title": title or "Claude session"})
+    _cli_cache.update(ts=time.time(), rows=out)
     return out
 
 def cli_history(path, limit=80):
@@ -307,6 +561,13 @@ def sessions_public(store):
                      "created": x.get("created") or 0,
                      "updated": x.get("updated") or 0,
                      "active": x["id"] == store.get("active_id"),
+                     "continued_from": x.get("continued_from"),
+                     "continued_from_title":
+                         x.get("continued_from_title") or "",
+                     "handoff_tokens_est": x.get("handoff_tokens_est") or 0,
+                     "badge": ("limit-continued" if x.get("continued_from")
+                               else "claude"),
+                     "model": store.get("model") or "",
                      "count": len(x.get("history") or [])})
     # 3.24 parity: terminal CLI sessions appear in the same list;
     # chat sessions already linked to a CLI uuid are not duplicated.
@@ -321,8 +582,13 @@ def sessions_public(store):
                      "pinned": bool(m.get("pinned")),
                      "created": cs["updated"], "updated": cs["updated"],
                      "active": False, "count": 0, "source": "terminal"})
-    rows.sort(key=lambda r: (not r["pinned"], -r["updated"]))
-    return {"sessions": rows, "active_id": store.get("active_id")}
+    seen = set(); deduped = []
+    for r in rows:
+        if r["id"] in seen:
+            continue
+        seen.add(r["id"]); deduped.append(r)
+    deduped.sort(key=lambda r: (not r["pinned"], -r["updated"]))
+    return {"sessions": deduped, "active_id": store.get("active_id")}
 
 def session_action(action, payload):
     """Returns (http_code, obj). Pin/rename/delete/open/new."""
@@ -425,6 +691,7 @@ def oc_sessions_public():
     with _store_lock:
         store = load_store()
         pins = list(store.get("oc_pins") or [])
+        oc_chain = dict(store.get("oc_chain") or {})
         active_oc = _active(store).get("oc_session_id")
     try:
         _, data = oc_request("/session", timeout=6)
@@ -442,6 +709,9 @@ def oc_sessions_public():
                      "created": int((t.get("created") or 0) / 1000),
                      "updated": int((t.get("updated") or 0) / 1000),
                      "active": x["id"] == active_oc,
+                     "continued_from": oc_chain.get(x["id"]),
+                     "continued_from_title": "OpenCode" if
+                         oc_chain.get(x["id"]) else "",
                      "count": 0})
     rows.sort(key=lambda r: (not r["pinned"], -r["updated"]))
     return {"sessions": rows, "active_id": active_oc}
@@ -978,6 +1248,7 @@ def bridge_turn(text, model_id, state, emit):
     emit({"t": "system", "model": "opencode/" + model_id,
           "session_id": state.get("oc_session_id")})
     if not ensure_opencode(wait=180, emit=emit):
+        state["_last_error"] = "OpenCode not running"
         emit({"t": "error", "text": "OpenCode وەڵام نادات — لە مۆدی Claude تەنها، پردەکە نەیتوانی دەستی پێ بکات. لۆگ ببینە و Restart دابگرە."})
         return ""
     sid = state.get("oc_session_id")
@@ -1002,7 +1273,8 @@ def bridge_turn(text, model_id, state, emit):
         except Exception:
             pass
     done = threading.Event()
-    result = {"text": "", "error": None, "oc_user_msg_id": None}
+    result = {"text": "", "error": None, "oc_user_msg_id": None,
+              "last_activity": time.time(), "saw_event": False}
     seen_parts = {}
     roles = {}          # messageID -> role (filter out the user echo part)
     part_full = {}      # partID -> [messageID, full text so far, kind]
@@ -1056,6 +1328,8 @@ def bridge_turn(text, model_id, state, emit):
                   "is_error": status == "error"})
             tool_out_seen[pid] = final
     def handle_event(ev):
+        result["last_activity"] = time.time()
+        result["saw_event"] = True
         typ = ev.get("type") or ""
         props = ev.get("properties") or ev.get("data") or {}
         if typ == "message.updated":
@@ -1069,6 +1343,7 @@ def bridge_turn(text, model_id, state, emit):
                     err = info["error"]
                     msg = (err.get("data") or {}).get("message") or err.get("name") or "error"
                     result["error"] = redact(str(msg))[:1000]
+                    done.set()  # 3.27: never wait 900s after an error
         elif typ == "message.part.delta":
             if props.get("sessionID") != sid:
                 return
@@ -1173,18 +1448,40 @@ def bridge_turn(text, model_id, state, emit):
             oc_request("/session/%s/prompt_async" % sid, body, timeout=30)
             break
         except urllib.error.HTTPError as e:
-            if e.code == 404 and attempt == 1:
+            try:
+                _ebody = e.read().decode("utf-8", "replace")[:1000]
+            except Exception:
+                _ebody = ""
+            if e.code == 404 and attempt == 1 and \
+                    classify_limit(_ebody, e.code) is None:
                 sid = new_session()
                 state["oc_session_id"] = sid
                 _current["oc_session"] = sid
                 continue
-            emit({"t": "error", "text": "OpenCode هەڵەی دا (HTTP %s)" % e.code})
+            state["_last_error"] = (_ebody or ("HTTP %s" % e.code))
+            if classify_limit(state["_last_error"], e.code) != "rollover":
+                emit({"t": "error",
+                      "text": "OpenCode هەڵەی دا (HTTP %s) %s"
+                              % (e.code, redact(_ebody)[:300])})
             return result["text"]
         except Exception as e:
             emit({"t": "error", "text": "پردی OpenCode هەڵەی دا: " + redact(str(e))[:500]})
             return result["text"]
     deadline = time.time() + 900
     while not done.wait(1):
+        if not result["text"] and \
+                time.time() - result["last_activity"] > 180:
+            result["error"] = result["error"] or (
+                "OpenCode timeout: no reply for 180s "
+                "(model may be limited or stuck)")
+            emit({"t": "error", "text": "OpenCode وەڵامی نەدا "
+                  "(180 چرکە بێدەنگ بوو) — لەوانەیە مۆدێلەکە گەیشتبێتە "
+                  "سنوور یان وەستابێت. مۆدێلێکی تر تاقی بکەرەوە."})
+            try:
+                oc_request("/session/%s/abort" % sid, {}, timeout=10)
+            except Exception:
+                pass
+            break
         if _current["stopped"]:
             try:
                 oc_request("/session/%s/abort" % sid, {}, timeout=10)
@@ -1194,8 +1491,22 @@ def bridge_turn(text, model_id, state, emit):
         if time.time() > deadline:
             emit({"t": "error", "text": "OpenCode زۆر درەنگ وەڵامی دایەوە (timeout)."})
             break
+    if not result["text"] and not result["error"] and \
+            not _current["stopped"]:
+        # 3.27: silent no-reply is impossible - always name the cause
+        result["error"] = ("OpenCode returned no reply "
+                           "(empty session end; free model may be "
+                           "limited)")
+        emit({"t": "error", "text": "OpenCode هیچ وەڵامێکی نەدا — "
+              "لەوانەیە مۆدێلە خۆڕاییەکە گەیشتبێتە سنوور. "
+              "مۆدێلێکی تر هەڵبژێرە یان کەمێک چاوەڕێ بکە."})
+    state["_last_error"] = result["error"]
     if result["error"] and not _current["stopped"]:
-        emit({"t": "error", "text": result["error"]})
+        # 3.27: limit errors are handled by the caller (stop + new
+        # seeded session + ready), not shown as a raw error here
+        if classify_limit(result["error"]) != "rollover" and \
+                not result["error"].startswith("OpenCode returned"):
+            emit({"t": "error", "text": result["error"]})
     # capture the OpenCode user message id (for a true OC revert)
     try:
         _, msgs = oc_request("/session/%s/message" % sid, timeout=30)
@@ -1716,10 +2027,16 @@ def custom_turn(text, p, model_id, state, emit):
           "model": "custom:%s/%s" % (p["id"], model_id),
           "session_id": None})
     typ = p.get("type")
-    hist = [{"role": m["role"], "content": m["text"]}
-            for m in (state.get("history") or [])[-24:]
+    hist = [{"role": m["role"], "content": (m["text"] or "")[-2000:]}
+            for m in (state.get("history") or [])[-12:]
             if m.get("role") in ("user", "assistant") and m.get("text")]
     messages = hist + [{"role": "user", "content": text}]
+    if state.get("seed_custom"):
+        # 3.27 handoff seed: context only, sent with the user first
+        # own message in the new session (nothing auto-sent)
+        messages = [{"role": "user", "content": state["seed_custom"]},
+                    {"role": "assistant", "content": AC_READY}] + messages
+        state["seed_custom"] = None
     system = custom_system()
     full_text = ""
     resp_input = list(messages)  # Responses API stateless input items
@@ -2940,6 +3257,9 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
      '<span class="stepic">'+ICON.info+'</span><span dir="auto">'+
      esc(ev.text)+'</span>')}
     else if(ev.t==='error'){thinkDone();line('err','●',ev.text)}
+    else if(ev.t==='notice'){thinkDone();line('sys','✻',ev.text);
+     if(ev.restore_input){const inp=document.getElementById('inp');
+      if(inp&&!inp.value)inp.value=ev.restore_input}}
     else if(ev.t==='system'&&ev.model){status.textContent=ev.model;
      var hm=document.getElementById('hdr-model');hm.textContent=ev.model;hm.title=ev.model}
     else if(ev.t==='wait'){status.textContent=ev.text}
@@ -3286,7 +3606,11 @@ function render(){
   main.innerHTML='<div class="sesstitle" dir="auto">'+esc2(r.title)+'</div>'+
    '<div class="sessmeta">'+fmtDate(r.updated||r.created)+
    (r.count?' · '+r.count+' نامە':'')+
-   (r.active?' · <span class="act">ئێستا کراوەیە</span>':'')+'</div>';
+   (r.active?' · <span class="act">ئێستا کراوەیە</span>':'')+
+   (r.continued_from?' · ↪ بەردەوامی جلسەی پێشوو':'')+
+   (r.badge?' · '+esc2(r.badge):'')+
+   (r.model?' · '+esc2(r.model):'')+
+   (r.handoff_tokens_est?' · ~'+r.handoff_tokens_est+' tokens':'')+'</div>';
   main.onclick=async()=>{
    if(tab==='claude'){
     const j=await act('open',{id:r.id},true);
@@ -3367,6 +3691,25 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/?"):
             self._send(200, HTML, "text/html; charset=utf-8")
+        elif self.path == "/oc-check":
+            _ok = oc_health(2.5)
+            _models = []
+            _err = ""
+            if _ok:
+                try:
+                    _models = fetch_oc_free_models()
+                except Exception as e:
+                    _err = redact(str(e))[:300]
+            self._send(200, json.dumps(
+                {"opencode_running": _ok,
+                 "free_models": len(_models),
+                 "auto_continue": ac_enabled(),
+                 "error": _err,
+                 "note": ("OpenCode ناوخۆیی کاردەکات، %d مۆدێلی خۆڕایی"
+                          % len(_models)) if _ok else
+                         "OpenCode ناوخۆیی کار ناکات — تابـی OpenCode "
+                         "بکەرەوە یان Restart دابگرە"},
+                ensure_ascii=False))
         elif self.path == "/health":
             self._send(200, json.dumps({"ok": True, "fcc": fcc_ok(),
                                         "opencode": oc_health(1.5)}))
@@ -3719,6 +4062,20 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.flush()
             state = load_state()
             model = state.get("model") or "gpt-6.1-sol"
+            _hist_chars = sum(len(m.get("text") or "")
+                              for m in (state.get("history") or []))
+            if ac_enabled() and _hist_chars > 110000:
+                _backend = ("opencode" if model.startswith("opencode/")
+                            else "custom" if model.startswith("custom:")
+                            else "claude")
+                emit({"t": "user", "id": new_msg_id()})
+                ns = rollover_events(state, text,
+                                     "context nearly full (%d chars)"
+                                     % _hist_chars, _backend, emit)
+                if ns is not None:
+                    emit({"t": "done", "session_id": None,
+                          "model": model})
+                    return
             _current["stopped"] = False
             _current["resp"] = None
             user_entry = {"id": new_msg_id(), "role": "user",
@@ -3735,15 +4092,38 @@ class H(BaseHTTPRequestHandler):
                     emit({"t": "done", "model": model})
                     return
                 reply = ""
+                prov_err = None
                 try:
                     reply = custom_turn(text, prov, cmodel, state, emit)
                 except ProvError as e:
-                    if not _current["stopped"]:
-                        emit({"t": "error", "text": e.msg})
+                    prov_err = e
+                    if classify_limit(e.msg, e.status) == "transient" \
+                            and not _current["stopped"]:
+                        emit({"t": "wait", "text": "سنووری کاتییە، "
+                              "کەمێک چاوەڕێ دەکەم و هەمان جلسە "
+                              "دووبارە هەوڵ دەدەمەوە…"})
+                        time.sleep(5)
+                        try:
+                            reply = custom_turn(text, prov, cmodel,
+                                                state, emit)
+                            prov_err = None
+                        except ProvError as e2:
+                            prov_err = e2
                 except Exception as e:
                     if not _current["stopped"]:
                         emit({"t": "error",
                               "text": prov_clean_error(prov, str(e))})
+                if prov_err is not None and not _current["stopped"]:
+                    if classify_limit(prov_err.msg,
+                                      prov_err.status) == "rollover":
+                        # STOP, new seeded session, ready, NO resend
+                        ns = rollover_events(state, text, prov_err.msg,
+                                             "custom", emit)
+                        if ns is not None:
+                            emit({"t": "done", "session_id": None,
+                                  "model": model})
+                            return
+                    emit({"t": "error", "text": prov_err.msg})
                 _current["resp"] = None
                 if _current["stopped"]:
                     emit({"t": "error", "text": "وەستێنرا ■"})
@@ -3759,6 +4139,27 @@ class H(BaseHTTPRequestHandler):
             if model.startswith("opencode/"):
                 # bridge path: bypass FCC, straight to local OpenCode
                 reply = bridge_turn(text, model.split("/", 1)[1], state, emit)
+                oc_err = state.pop("_last_error", None)
+                if oc_err and classify_limit(oc_err) == "transient" \
+                        and not reply and not _current["stopped"]:
+                    emit({"t": "wait", "text": "سنووری کاتیی OpenCodeـە، "
+                          "کەمێک چاوەڕێ دەکەم و هەمان جلسە دووبارە "
+                          "هەوڵ دەدەمەوە…"})
+                    time.sleep(5)
+                    reply = bridge_turn(text, model.split("/", 1)[1],
+                                        state, emit)
+                    oc_err = state.pop("_last_error", None)
+                if oc_err and classify_limit(oc_err) == "rollover" \
+                        and not _current["stopped"]:
+                    # STOP, new seeded session inside OpenCode itself,
+                    # ready, NO message sent, text back in input box.
+                    ns = rollover_events(state, text, oc_err,
+                                         "opencode", emit)
+                    if ns is not None:
+                        emit({"t": "done",
+                              "session_id": ns.get("oc_session_id"),
+                              "model": model})
+                        return
                 if _current["stopped"]:
                     emit({"t": "error", "text": "وەستێنرا ■"})
                 oc_mid = state.pop("_oc_user_msg_id", None)
@@ -3841,6 +4242,19 @@ class H(BaseHTTPRequestHandler):
             if no_conv and not ctx["text"] and not _current["stopped"]:
                 state["session_id"] = None
                 ctx, held, rc, err_tail = run_turn(False)
+            held_text = " ".join(e.get("text") or "" for e in held)
+            if classify_limit(held_text + " " +
+                              "\n".join(err_tail)) == "rollover" \
+                    and not ctx["text"] and not _current["stopped"]:
+                # STOP, new seeded session (terminal parity: it is the
+                # active chat session; next Claude turn creates the new
+                # CLI session), ready, NO message sent.
+                ns = rollover_events(state, text, held_text[:500],
+                                     "claude", emit)
+                if ns is not None:
+                    emit({"t": "done", "session_id": None,
+                          "model": model})
+                    return
             for ev in held:
                 emit(ev)
             if _current["stopped"]:

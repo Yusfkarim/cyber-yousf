@@ -670,3 +670,23 @@ not device owner by itself.
   Shizuku authority grant (permissions/appops/accessibility/
   notification listener/device-admin) and status remain in Access
   as /phone/authority.
+
+
+## 3.27 auto-continue (zero-token handoff)
+On a limit (Claude / OpenCode free / custom provider) the app stops,
+names the limit (e.g. لیمیتی OpenCode دەرکەوت), creates a new session
+seeded locally with a structured HANDOFF (goal, instructions,
+decisions, files, commands, FAILED approaches, blockers, state,
+pending, next step, validation), recent verbatim capped, and a pointer
+to the full verbatim transcript archive in /root/.claude-handoffs
+(secrets masked, atomic write + backup, chain old->new recorded).
+No message is sent and no model tokens are spent at rollover; the
+pending text returns to the input box and the UI says ئامادەم.
+OpenCode sessions are created inside local OpenCode itself. Toggle in
+Access (default on). Sessions list: pinned first, chain badges,
+handoff token meter. Ideas adopted (own implementation): structured
+handoff + chain + validation (claude-handoff), six sections incl.
+FAILED (handoff-claude-plugin), standing request + verbatim + masked
+secrets (segue), summary+recent (OpenCode compaction), zero-model-call
+pruning (opencode-context-compress), meter/cheap resume
+(context-handoff).
