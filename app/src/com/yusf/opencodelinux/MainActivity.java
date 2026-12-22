@@ -237,6 +237,8 @@ public class MainActivity extends Activity {
             if (grantResult == PackageManager.PERMISSION_GRANTED) ensureShizukuReady();
             refreshAccess();
         });
+        startKeepAlive();
+        maybeBatteryPrompt();
         startBridge();
         new Thread(this::setupAndStart, "setup").start();
     }
@@ -244,8 +246,44 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        startKeepAlive();
         ensureShizukuReady();
         refreshAccess();
+    }
+
+    // 3.34: foreground service + wake lock from the moment the app
+    // opens (not only when a stack starts), re-asserted on resume, so
+    // background turns are not killed by Android/battery savers.
+    private void startKeepAlive() {
+        try {
+            Intent fg = new Intent(this, KeepAliveService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(fg);
+            else startService(fg);
+        } catch (Exception e) {
+            log("foreground service failed: " + e);
+        }
+    }
+
+    // 3.34: if battery optimization still applies, explain once per
+    // version in Kurdish and offer the system exemption screen.
+    private void maybeBatteryPrompt() {
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager)
+                    getSystemService(POWER_SERVICE);
+            if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName()))
+                return;
+            android.content.SharedPreferences sp =
+                    getSharedPreferences("cyber", MODE_PRIVATE);
+            if (sp.getInt("batteryPrompt334", 0) >= 1) return;
+            sp.edit().putInt("batteryPrompt334", 1).apply();
+            new android.app.AlertDialog.Builder(this)
+                .setTitle("\u067e\u0627\u062a\u0631\u06cc")
+                .setMessage("\u0628\u06c6 \u0626\u06d5\u0648\u06d5\u06cc \u06a9\u06b5\u0627\u0648\u062f \u0644\u06d5 \u0628\u0627\u06a9\u06af\u0631\u0627\u0648\u0646\u062f\u062f\u0627 \u0646\u06d5\u0628\u0695\u06ce\u062a\u060c \u067e\u0627\u062a\u0631\u06cc\u06cc\u06d5\u06a9\u06d5 \u0628\u06a9\u06d5 \u0628\u06d5 \u0628\u06ce\u0633\u0646\u0648\u0648\u0631 (Unrestricted) \u0628\u06c6 \u0626\u06d5\u0645 \u0626\u06d5\u067e\u06d5.")
+                .setPositiveButton("\u06a9\u0631\u062f\u0646\u06d5\u0648\u06d5\u06cc \u0631\u06ce\u06a9\u062e\u0633\u062a\u0646",
+                    (d, w) -> openSettingsAction("battery"))
+                .setNegativeButton("\u062f\u0648\u0627\u062a\u0631", null)
+                .show();
+        } catch (Exception ignored) { }
     }
 
     // Seamless Shizuku: once it is running+granted, pre-bind the shell in

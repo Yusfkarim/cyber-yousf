@@ -792,3 +792,14 @@ pruning (opencode-context-compress), meter/cheap resume
   first grounding, screenshot-every-step, multi-agent call chains,
   ADB/cloud, autonomous exploration, UI-TARS stack, SeeAct OpenRAIL
   material (finding only), goal-text telemetry.
+
+## 3.34
+- Background turns no longer cut off: removed the 900s hard cap and
+  180s no-reply abort in the OpenCode bridge (long tool/ssh steps emit
+  no events); activity-based watchdog (30 min silence, backend health
+  checked, named cause), heartbeat status, SSE auto-reconnect with
+  dead-backend restart, bash tool idle-based timeout (900s no output,
+  3600s cap), provider stream socket timeout 900s.
+- KeepAlive foreground service (specialUse type) starts on app open and
+  re-asserts on resume/restart with renewed wake lock; one-time Kurdish
+  battery-optimization exemption prompt (Unrestricted) if still applied.

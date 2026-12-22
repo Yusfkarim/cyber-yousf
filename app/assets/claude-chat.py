@@ -1434,24 +1434,37 @@ def bridge_turn(text, model_id, state, emit):
                     emit_part_text(pid, force=True)
                 done.set()
     def event_loop():
-        try:
-            req = urllib.request.Request(OC_BASE + "/event",
-                                         headers={"Accept": "text/event-stream"})
-            with urllib.request.urlopen(req, timeout=900) as r:
-                for raw in r:
-                    if done.is_set() or _current["stopped"]:
-                        break
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    try:
-                        handle_event(json.loads(line[5:].strip()))
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        finally:
-            done.set()
+        # 3.34: a dropped SSE stream (background freeze, backend
+        # restart) must NOT end the turn silently. Reconnect until the
+        # session is idle/stopped; restart a dead backend.
+        while not done.is_set() and not _current["stopped"]:
+            try:
+                req = urllib.request.Request(
+                    OC_BASE + "/event",
+                    headers={"Accept": "text/event-stream"})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    for raw in r:
+                        if done.is_set() or _current["stopped"]:
+                            break
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            handle_event(json.loads(line[5:].strip()))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            if done.is_set() or _current["stopped"]:
+                break
+            if not oc_health(2):
+                emit({"t": "wait", "text":
+                      "OpenCode \u0648\u06d5\u0633\u062a\u0627\u0648\u06d5\u060c "
+                      "\u062f\u0648\u0648\u0628\u0627\u0631\u06d5 "
+                      "\u062f\u06d5\u0633\u062a\u06cc "
+                      "\u067e\u06ce \u062f\u06d5\u06a9\u0631\u06ce\u062a\u06d5\u0648\u06d5\u2026"})
+                ensure_opencode(wait=120, emit=emit)
+            time.sleep(2)
     prev_assistant_id = None
     try:
         _, prev_msgs = oc_request("/session/%s/message" % sid, timeout=20)
@@ -1494,39 +1507,68 @@ def bridge_turn(text, model_id, state, emit):
         except Exception as e:
             emit({"t": "error", "text": "پردی OpenCode هەڵەی دا: " + redact(str(e))[:500]})
             return result["text"]
-    deadline = time.time() + 900
+    # 3.34: no hard total cap and no 180s abort while work runs.
+    # Long tool/ssh steps emit no events; only a dead backend or a
+    # very long total silence (30 min, backend checked) ends the turn,
+    # with a named cause. Heartbeat keeps the UI informed.
+    _hb = time.time()
     while not done.wait(1):
-        if not result["text"] and \
-                time.time() - result["last_activity"] > 180:
-            result["error"] = result["error"] or (
-                "OpenCode timeout: no reply for 180s "
-                "(model may be limited or stuck)")
-            emit({"t": "error", "text": "OpenCode وەڵامی نەدا "
-                  "(180 چرکە بێدەنگ بوو) — لەوانەیە مۆدێلەکە گەیشتبێتە "
-                  "سنوور یان وەستابێت. مۆدێلێکی تر تاقی بکەرەوە."})
-            try:
-                oc_request("/session/%s/abort" % sid, {}, timeout=10)
-            except Exception:
-                pass
-            break
         if _current["stopped"]:
             try:
                 oc_request("/session/%s/abort" % sid, {}, timeout=10)
             except Exception:
                 pass
             break
-        if time.time() > deadline:
-            emit({"t": "error", "text": "OpenCode زۆر درەنگ وەڵامی دایەوە (timeout)."})
+        idle = time.time() - result["last_activity"]
+        if idle > 120 and time.time() - _hb > 120:
+            _hb = time.time()
+            emit({"t": "wait", "text":
+                  "OpenCode \u0647\u06ce\u0634\u062a\u0627 "
+                  "\u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026 ("
+                  + str(int(idle)) + "s)"})
+            if not oc_health(2):
+                emit({"t": "wait", "text":
+                      "OpenCode \u0648\u06d5\u0633\u062a\u0627\u0648\u06d5\u060c "
+                      "\u062f\u0648\u0648\u0628\u0627\u0631\u06d5 "
+                      "\u062f\u06d5\u0633\u062a\u06cc "
+                      "\u067e\u06ce \u062f\u06d5\u06a9\u0631\u06ce\u062a\u06d5\u0648\u06d5\u2026"})
+                ensure_opencode(wait=120, emit=emit)
+        if idle > 1800:
+            result["error"] = result["error"] or (
+                "OpenCode silent for 1800s (backend alive: %s)"
+                % oc_health(2))
+            emit({"t": "error", "text":
+                  "OpenCode 30 \u062e\u0648\u0644\u06d5\u06a9\u06d5 "
+                  "\u0628\u06ce\u062f\u06d5\u0646\u06af\u06d5 \u2014 "
+                  "\u0644\u06d5\u0648\u0627\u0646\u06d5\u06cc\u06d5 "
+                  "\u0645\u06c6\u062f\u06cc\u0644\u06d5\u06a9\u06d5 "
+                  "\u06af\u06d5\u06cc\u0634\u062a\u0628\u06ce\u062a\u06d5 "
+                  "\u0633\u0646\u0648\u0648\u0631. "
+                  "\u0645\u06c6\u062f\u06cc\u0644\u06ce\u06a9\u06cc "
+                  "\u062a\u0631 \u062a\u0627\u0642\u06cc "
+                  "\u0628\u06a9\u06d5\u0631\u06d5\u0648\u06d5."})
+            try:
+                oc_request("/session/%s/abort" % sid, {}, timeout=10)
+            except Exception:
+                pass
             break
     if not result["text"] and not result["error"] and \
             not _current["stopped"]:
-        # 3.27: silent no-reply is impossible - always name the cause
-        result["error"] = ("OpenCode returned no reply "
-                           "(empty session end; free model may be "
-                           "limited)")
-        emit({"t": "error", "text": "OpenCode هیچ وەڵامێکی نەدا — "
-              "لەوانەیە مۆدێلە خۆڕاییەکە گەیشتبێتە سنوور. "
-              "مۆدێلێکی تر هەڵبژێرە یان کەمێک چاوەڕێ بکە."})
+        # 3.34: distinguish the real cause, never blame the free-model
+        # limit for a background kill or a bridge timeout. Only an
+        # actual limit error from OpenCode is a limit (caller then runs
+        # the 3.27 handoff); a dead backend is a kill (caller restarts
+        # it and retries once); anything else is an empty reply
+        # (caller retries once, then names it plainly).
+        if not oc_health(2):
+            result["error"] = "OpenCode backend was killed in background"
+            state["_last_error_kind"] = "kill"
+        elif result.get("saw_event"):
+            result["error"] = "OpenCode returned no reply (empty session end)"
+            state["_last_error_kind"] = "empty"
+        else:
+            result["error"] = "OpenCode returned no reply (no events received)"
+            state["_last_error_kind"] = "empty"
     state["_last_error"] = result["error"]
     if result["error"] and not _current["stopped"]:
         # 3.27: limit errors are handled by the caller (stop + new
@@ -1880,7 +1922,8 @@ def run_bash_tool(command, emit, tool_id=None, announced=False):
                                 stderr=subprocess.STDOUT,
                                 start_new_session=True)
         _current["proc"] = proc
-        deadline = time.time() + 180
+        deadline = time.time() + 3600
+        last_out = time.time()
         out = ""
         fd = proc.stdout.fileno()
         os.set_blocking(fd, False)
@@ -1893,12 +1936,13 @@ def run_bash_tool(command, emit, tool_id=None, announced=False):
                 emit({"t": "tool_output", "id": tool_id or "bash",
                       "text": "\n[stopped]"})
                 break
-            if time.time() > deadline:
+            if time.time() > deadline or \
+                    time.time() - last_out > 900:
                 try: os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except Exception: pass
-                out += "\n[timeout 180s]"
+                out += "\n[timeout: no output for 900s]"
                 emit({"t": "tool_output", "id": tool_id or "bash",
-                      "text": "\n[timeout 180s]"})
+                      "text": "\n[timeout: no output for 900s]"})
                 break
             r, _, _ = select.select([fd], [], [], 0.25)
             if r:
@@ -1907,6 +1951,7 @@ def run_bash_tool(command, emit, tool_id=None, announced=False):
                 except BlockingIOError:
                     chunk = b""
                 if chunk:
+                    last_out = time.time()
                     buf += chunk
                     # emit complete lines live; keep partial tail
                     while b"\n" in buf:
@@ -2080,7 +2125,7 @@ def custom_turn(text, p, model_id, state, emit):
                                "input_schema": t["params"]}
                               for t in CUSTOM_TOOLS]}
             blocks = {}
-            with prov_open(p, "/messages", body, timeout=300) as r:
+            with prov_open(p, "/messages", body, timeout=900) as r:
                 _current["resp"] = r
                 if "text/event-stream" not in (r.headers.get(
                         "Content-Type") or ""):
@@ -2147,7 +2192,7 @@ def custom_turn(text, p, model_id, state, emit):
                                "parameters": t["params"]}
                               for t in CUSTOM_TOOLS]}
             calls = {}
-            with prov_open(p, "/responses", body, timeout=300) as r:
+            with prov_open(p, "/responses", body, timeout=900) as r:
                 _current["resp"] = r
                 if "text/event-stream" not in (r.headers.get(
                         "Content-Type") or ""):
@@ -2222,7 +2267,7 @@ def custom_turn(text, p, model_id, state, emit):
                                             "parameters": t["params"]}}
                               for t in CUSTOM_TOOLS]}
             calls = {}
-            with prov_open(p, "/chat/completions", body, timeout=300) as r:
+            with prov_open(p, "/chat/completions", body, timeout=900) as r:
                 _current["resp"] = r
                 if "text/event-stream" not in (r.headers.get(
                         "Content-Type") or ""):
@@ -4456,6 +4501,25 @@ class H(BaseHTTPRequestHandler):
                     reply = bridge_turn(text, model.split("/", 1)[1],
                                         state, emit)
                     oc_err = state.pop("_last_error", None)
+                oc_kind = state.pop("_last_error_kind", None)
+                if oc_kind in ("kill", "empty") and not reply \
+                        and not _current["stopped"]:
+                    emit({"t": "wait", "text":
+                          ("OpenCode \u0644\u06d5 \u0628\u0627\u06a9\u06af\u0631\u0627\u0648\u0646\u062f\u062f\u0627 \u06a9\u0648\u0698\u0631\u0627\u0648\u06d5\u060c \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u062f\u06d5\u0633\u062a\u06cc \u067e\u06ce \u062f\u06d5\u06a9\u0631\u06ce\u062a\u06d5\u0648\u06d5 \u0648 \u0647\u06d5\u0645\u0627\u0646 \u067e\u0631\u0633\u06cc\u0627\u0631 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u062f\u06d5\u0646\u06ce\u0631\u062f\u0631\u06ce\u062a\u06d5\u0648\u06d5\u2026"
+                           if oc_kind == "kill" else
+                           "OpenCode \u0648\u06d5\u06b5\u0627\u0645\u06cc \u0628\u06d5\u062a\u0627\u06b5\u06cc \u062f\u0627\u06cc\u06d5\u0648\u06d5 (\u0633\u0646\u0648\u0648\u0631 \u0646\u06cc\u06cc\u06d5)\u060c \u06cc\u06d5\u06a9 \u062c\u0627\u0631 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u0647\u06d5\u0648\u06b5 \u062f\u06d5\u062f\u06d5\u0645\u06d5\u0648\u06d5\u2026")})
+                    ensure_opencode(wait=120, emit=emit)
+                    reply = bridge_turn(text, model.split("/", 1)[1],
+                                        state, emit)
+                    oc_err = state.pop("_last_error", None)
+                    oc_kind = state.pop("_last_error_kind", None)
+                    if oc_kind == "kill" and not reply:
+                        emit({"t": "error", "text":
+                              "OpenCode \u0644\u06d5 \u0628\u0627\u06a9\u06af\u0631\u0627\u0648\u0646\u062f\u062f\u0627 \u06a9\u0648\u0698\u0631\u0627\u0648\u06d5 \u0648 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u062f\u06d5\u0633\u062a\u06cc \u067e\u06ce \u0646\u06d5\u06a9\u0631\u0627\u06cc\u06d5\u0648\u06d5 \u2014 \u067e\u0627\u062a\u0631\u06cc\u06cc\u06d5\u06a9\u06d5 \u0628\u06a9\u06d5 \u0628\u06d5 Unrestricted \u0644\u06d5 \u0695\u06ce\u06a9\u062e\u0633\u062a\u0646\u06cc \u0626\u06d5\u067e\u06d5\u06a9\u06d5\u062f\u0627."})
+                    elif oc_kind == "empty" and not reply and \
+                            classify_limit(oc_err or "") is None:
+                        emit({"t": "error", "text":
+                              "OpenCode \u0648\u06d5\u06b5\u0627\u0645\u06cc \u0628\u06d5\u062a\u0627\u06b5\u06cc \u062f\u0627\u06cc\u06d5\u0648\u06d5 \u0648 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5\u0634 \u0647\u06d5\u0631 \u0648\u0627\u06cc\u06d5 \u2014 \u0626\u06d5\u0645\u06d5 \u0633\u0646\u0648\u0648\u0631 \u0646\u06cc\u06cc\u06d5\u060c \u0645\u06c6\u062f\u06cc\u0644\u06ce\u06a9\u06cc \u062a\u0631 \u062a\u0627\u0642\u06cc \u0628\u06a9\u06d5\u0631\u06d5\u0648\u06d5."})
                 if oc_err and classify_limit(oc_err) == "rollover" \
                         and not _current["stopped"]:
                     # STOP, new seeded session inside OpenCode itself,

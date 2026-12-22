@@ -31,17 +31,20 @@ public class KeepAliveService extends Service {
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setOngoing(true)
                 .build();
-        startForeground(1, n);
+        try { startForeground(1, n); } catch (Exception ignored) { }
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "opencodelinux:keepalive");
             wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
+            wakeLock.acquire(6 * 60 * 60 * 1000L);
         }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        // 3.34: re-assert foreground + wake lock on every start so a
+        // system-killed/restarted service recovers fully.
+        try { onCreate(); } catch (Exception ignored) { }
         return START_STICKY;
     }
 
