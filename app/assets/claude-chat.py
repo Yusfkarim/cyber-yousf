@@ -568,9 +568,12 @@ def save_store(store):
             f.flush()
             os.fsync(f.fileno())
         try:
-            if os.path.exists(STATE):
-                with open(STATE, "rb") as a, \
-                        open(STATE + ".bak", "wb") as b:
+            # 3.42: .bak refresh at most every 10s (was a full
+            # copy on every event save)
+            _bak = STATE + ".bak"
+            if os.path.exists(STATE) and (not os.path.exists(_bak)
+                    or time.time() - os.path.getmtime(_bak) > 10):
+                with open(STATE, "rb") as a, open(_bak, "wb") as b:
                     b.write(a.read())
         except Exception:
             pass
@@ -1429,6 +1432,15 @@ def claude_system_prompt():
             with open(p, encoding="utf-8", errors="replace") as f:
                 t = f.read().strip()
             if t:
+                # 3.42: drop a duplicated fast block + blank runs
+                # before sending to a free model every step
+                marker = "<!-- cyber-v332 -->"
+                first = t.find(marker)
+                if first >= 0:
+                    second = t.find(marker, first + len(marker))
+                    if second >= 0:
+                        t = t[:second].rstrip()
+                t = re.sub(r"\n{3,}", "\n\n", t)
                 return t[:12000]
         except Exception:
             pass
@@ -1457,6 +1469,64 @@ def claude_user_prompt():
         except Exception:
             pass
     return ""
+
+
+# 3.42 SPEED: batching instruction for free models. Each model
+# step is a full round-trip over SIM data, so independent work
+# must ride in ONE step, and tool output must stay compact.
+SPEED_342 = (
+    "SPEED v3.42 (every model step costs a full round-trip): "
+    "BATCH independent commands into ONE step - one bash call "
+    "joining them with && or ; (parallel with & then wait when "
+    "safe), or parallel tool calls in the same step. Never one "
+    "small command per step, never re-check/verify after each "
+    "command - verify ONCE at the end. Keep tool output compact: "
+    "pipe through head -c 3000 / tail / grep / wc; save full "
+    "output to a file and print only the needed lines + path. "
+    "Phone screen/shell: ONE /phone/fast/batch or "
+    "/phone/fast/shellbatch call per sequence, snapshot "
+    "filter=concise or diff=1, no screenshot-per-step. Simple "
+    "screen actions: /phone/fast/do. No sleep/poll loops: wait "
+    "on a condition (fast/wait, fast/stable) with a timeout. "
+    "Think briefly, act in batches, answer short.")
+_oc_prev_cache = {}  # 3.42: sid -> last assistant message id
+
+def instant_fast_do(text):
+    """3.42 fast path: exact simple screen commands run via
+    /phone/fast/do with NO model call. Returns result text or
+    None (not instant / failed -> normal model turn)."""
+    t = (text or "").strip()
+    if not t or len(t) > 120 or "\n" in t:
+        return None
+    if os.environ.get("CYBER_FAST_DO") == "0":
+        return None
+    low = t.lower()
+    simple = ("scroll down", "scroll up", "back", "home",
+              "recents", "notifications", "snapshot", "again",
+              "\u062e\u0648\u0627\u0631\u06d5\u0648\u06d5",
+              "\u0633\u06d5\u0631\u06d5\u0648\u06d5",
+              "\u06af\u06d5\u0695\u06ce\u0648\u06d5",
+              "\u0645\u0627\u06b5\u06d5\u0648\u06d5",
+              "\u062f\u06cc\u0633\u0627\u0646")
+    arg = ("tap ", "type ", "wait ", "open ",
+           "\u06a9\u0644\u06cc\u06a9 ",
+           "\u0628\u0646\u0648\u0648\u0633\u06d5 ",
+           "\u0686\u0627\u0648\u06d5\u0695\u06ce \u0628\u06a9\u06d5 ",
+           "\u0628\u06a9\u06d5\u0631\u06d5\u0648\u06d5 ")
+    if low not in simple and not any(
+            low.startswith(a) and len(t) > len(a) for a in arg):
+        return None
+    try:
+        r = subprocess.run(
+            ["phone", "post", "/phone/fast/do", t],
+            capture_output=True, text=True, timeout=20)
+        out = (r.stdout or "").strip()
+    except Exception:
+        return None
+    if r.returncode != 0 or not out or "FAIL" in out[:80] \
+            or "not instant" in out.lower()[:120]:
+        return None
+    return redact(out)[:2000]
 
 def bridge_turn(text, model_id, state, emit):
     """Route one turn to local OpenCode. Returns assistant text.
@@ -1492,6 +1562,7 @@ def bridge_turn(text, model_id, state, emit):
         except Exception:
             pass
     done = threading.Event()
+    sse_ready = threading.Event()  # 3.42: event-driven start
     result = {"text": "", "error": None, "oc_user_msg_id": None,
               "last_activity": time.time(), "saw_event": False,
               "error_name": "", "error_status": 0,
@@ -1648,6 +1719,8 @@ def bridge_turn(text, model_id, state, emit):
                 return  # 3.35: another session, never mix
             if info.get("sessionID") == sid and info.get("id"):
                 roles[info["id"]] = info.get("role")
+                if info.get("role") == "assistant":
+                    _oc_prev_cache[sid] = info["id"]  # 3.42
                 with _part_lock:
                     for pid in list(part_full):
                         if part_full[pid]["mid"] == info["id"]:
@@ -1808,6 +1881,7 @@ def bridge_turn(text, model_id, state, emit):
                     OC_BASE + "/event",
                     headers={"Accept": "text/event-stream"})
                 with urllib.request.urlopen(req, timeout=120) as r:
+                    sse_ready.set()  # 3.42: subscribed, go now
                     for raw in r:
                         if done.is_set() or _current["stopped"]:
                             break
@@ -1829,26 +1903,32 @@ def bridge_turn(text, model_id, state, emit):
                       "\u062f\u06d5\u0633\u062a\u06cc "
                       "\u067e\u06ce \u062f\u06d5\u06a9\u0631\u06ce\u062a\u06d5\u0648\u06d5\u2026"})
                 ensure_opencode(wait=120, emit=emit)
-            time.sleep(2)
-    prev_assistant_id = None
-    try:
-        _, prev_msgs = oc_request("/session/%s/message" % sid, timeout=20)
-        for m in prev_msgs or []:
-            if (m.get("info") or {}).get("role") == "assistant":
-                prev_assistant_id = (m.get("info") or {}).get("id")
-                break
-    except Exception:
-        pass
+            time.sleep(0.4)  # 3.42: was 2s reconnect delay
+    prev_assistant_id = _oc_prev_cache.get(sid)  # 3.42 cache
+    if not prev_assistant_id:
+        # 3.42: full message list only when cache is cold (first
+        # turn after restart); it grows with the whole session
+        try:
+            _, prev_msgs = oc_request(
+                "/session/%s/message" % sid, timeout=20)
+            for m in prev_msgs or []:
+                if (m.get("info") or {}).get("role") == "assistant":
+                    prev_assistant_id = (m.get("info")
+                                         or {}).get("id")
+                    break
+        except Exception:
+            pass
     body = {"model": {"providerID": "opencode", "modelID": model_id},
             "parts": [{"type": "text", "text": text}]}
     sys_prompt = claude_system_prompt()
-    if sys_prompt:
-        body["system"] = sys_prompt
+    body["system"] = ((sys_prompt + "\n\n") if sys_prompt
+                      else "") + SPEED_342  # 3.42
     for attempt in (1, 2):
         done.clear()
+        sse_ready.clear()
         th = threading.Thread(target=event_loop, daemon=True)
         th.start()
-        time.sleep(0.3)  # let /event subscribe before prompting
+        sse_ready.wait(0.5)  # 3.42: was fixed 0.3s sleep
         try:
             oc_request("/session/%s/prompt_async" % sid, body, timeout=30)
             break
@@ -1889,7 +1969,8 @@ def bridge_turn(text, model_id, state, emit):
     # with a named cause. Heartbeat keeps the UI informed.
     _hb = time.time()
     _poll_at = time.time()
-    while not done.wait(1):
+    _msg_at = [0.0]  # 3.42: last full message-list fetch
+    while not done.wait(0.2):  # 3.42: stop/watchdog latency
         if _current["stopped"]:
             abort_oc()  # 3.40: never block the turn on abort
             break
@@ -1963,6 +2044,7 @@ def bridge_turn(text, model_id, state, emit):
         # busy = real work, keep waiting however long it takes.
         if idle > 8 and time.time() - _poll_at > 10:
             _poll_at = time.time()
+            _msg_due = time.time() - _msg_at[0] > 30  # 3.42
             try:
                 _, _sts = oc_request("/session/status", timeout=5)
                 _sv = (_sts or {}).get(sid) if isinstance(_sts, dict) else None
@@ -1974,8 +2056,14 @@ def bridge_turn(text, model_id, state, emit):
                         result["error_status"] = int(_code or 0)
                         abort_oc()
                         break
-                _, _msgs = oc_request("/session/%s/message" % sid,
-                                      timeout=5)
+                _busy = isinstance(_sv, dict) and \
+                    _sv.get("type") == "busy"
+                if _busy and not _msg_due:
+                    _msgs = []  # 3.42: busy = real work, no refetch
+                else:
+                    _msg_at[0] = time.time()
+                    _, _msgs = oc_request(
+                        "/session/%s/message" % sid, timeout=5)
                 _terminal = False
                 for _mm in _msgs or []:
                     _info = _mm.get("info") or {}
@@ -2051,11 +2139,19 @@ def bridge_turn(text, model_id, state, emit):
                 not result["error"].startswith("OpenCode returned"):
             emit({"t": "error", "text": result["error"]})
     # capture the OpenCode user message id (for a true OC revert)
+    _msgs_cache = [None]  # 3.42: one fetch max, reused below
     try:
         # 3.40: after stop, done must emit now, not after a fetch
-        _, msgs = (None, []) if (_current["stopped"]
-                                 or result.get("stuck")) else \
-            oc_request("/session/%s/message" % sid, timeout=30)
+        # 3.42: SSE-complete turn needs no reconcile fetch at all
+        _sse_complete = bool(result["text"]
+                             and result.get("oc_user_msg_id")
+                             and not result["error"])
+        if _current["stopped"] or result.get("stuck")                 or _sse_complete:
+            msgs = []
+        else:
+            _, msgs = oc_request("/session/%s/message" % sid,
+                                 timeout=30)
+            _msgs_cache[0] = msgs
         for m in msgs or []:
             info = m.get("info") or {}
             if info.get("role") == "user":
@@ -2090,8 +2186,15 @@ def bridge_turn(text, model_id, state, emit):
             "OpenCode returned")) and not _current["stopped"] \
             and not result.get("stuck"):  # 3.41
         try:
-            _, _msgs2 = oc_request("/session/%s/message" % sid,
-                                   timeout=10)
+            # 3.42: reuse the reconcile fetch; only fetch when
+            # the turn had an error/empty text (cache empty)
+            if _msgs_cache[0] is not None:
+                _msgs2 = _msgs_cache[0]
+            elif result["text"] and result.get("oc_user_msg_id"):
+                _msgs2 = []  # SSE-complete, no error to find
+            else:
+                _, _msgs2 = oc_request(
+                    "/session/%s/message" % sid, timeout=10)
             for _mm in _msgs2 or []:
                 _info = _mm.get("info") or {}
                 if _info.get("role") != "assistant":
@@ -2601,7 +2704,8 @@ def custom_system():
             "edit_file tools. PHONE-FIRST (owner, v3.22, both OpenCode and Claude): PRIORITY ORDER (owner): 1) the real phone first, 2) server and local Linux system. Your MAIN work is inside/on the user real Android phone. Every command/request is for the real phone (phone bridge 127.0.0.1:4097 via `phone` helper, Shizuku/root host shell, Android permissions, /sdcard) UNLESS the user explicitly says do it in your own Linux system/sandbox. Linux /root/work is only your workbench for code/files the user asks for there. Never answer phone questions from sandbox tools alone; act on the phone first, verify on the phone, report what the phone returned. "
             "Keep answers clear and concise.")
     extra = claude_system_prompt()
-    return base + ("\n\n" + extra if extra else "")
+    return base + ("\n\n" + extra if extra else "") \
+        + "\n\n" + SPEED_342  # 3.42
 
 def _sse_events(resp):
     for raw in resp:
@@ -3503,7 +3607,7 @@ body{background:
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.41</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.42</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -4146,9 +4250,10 @@ function permissionCard(ev){
    const d=b.querySelector('.qdone');d.textContent=QL.sent;
    d.style.display='block'}catch(e){}}});
  scrollEnd();return b}
-function startSpin(){const frames=['✻','✽','✶','✳','✢'];let i=0;
+let spinStart=0;
+function startSpin(){spinStart=Date.now();const frames=['✻','✽','✶','✳','✢'];let i=0;
  spin.style.display='block';
- const tick=()=>{spin.textContent=frames[i++%frames.length]+' بیر دەکاتەوە…'};
+ const tick=()=>{spin.textContent=frames[i++%frames.length]+' بیر دەکاتەوە…'+Math.max(0,Math.round((Date.now()-spinStart)/1000))+'s'};
  tick();spinTimer=setInterval(tick,350)}
 function stopSpin(){spin.style.display='none';if(spinTimer)clearInterval(spinTimer)}
 async function health(){try{const r=await fetch('/health');const j=await r.json();
@@ -4644,7 +4749,7 @@ async function jobRecover(){
      await hist();
      if(keepDraft&&!inp.value)inp.value=keepDraft;
      status.textContent='\u0626\u0627\u0645\u0627\u062f\u06d5\u06cc\u06d5 \u2713';scrollEnd()}}
-   catch(e){/* keep polling: work continues in background */}},1200);
+   catch(e){/* keep polling: work continues in background */}},350);/*3.42 was 1200ms poll*/
  }catch(e){}}
 hist();health();models(false);jobRecover();
 </script>
@@ -4839,6 +4944,7 @@ document.getElementById('sessnew').onclick=async()=>{
 JOB_FILE = os.environ.get("CYBER_JOB_FILE", "/root/.claude-chat-job.json")
 ALERT_FILE = os.environ.get("CYBER_ALERT_FILE", "/root/.claude-alert.json")
 _job_lock = threading.Lock()
+_job_cond = threading.Condition(_job_lock)  # 3.42 wake /send
 _job = {"status": "idle", "queue": [], "pending": {}, "events": [],
         "current": None, "last_done_id": None, "attached": 0,
         "worker": False}
@@ -4854,9 +4960,12 @@ def _job_save_locked():
             json.dump(data, f, ensure_ascii=False)
             f.flush(); os.fsync(f.fileno())
         try:
-            if os.path.exists(JOB_FILE):
-                with open(JOB_FILE, "rb") as a, \
-                        open(JOB_FILE + ".bak", "wb") as b:
+            # 3.42: .bak refresh at most every 10s (was a full
+            # copy on every event save)
+            _bak = JOB_FILE + ".bak"
+            if os.path.exists(JOB_FILE) and (not os.path.exists(_bak)
+                    or time.time() - os.path.getmtime(_bak) > 10):
+                with open(JOB_FILE, "rb") as a, open(_bak, "wb") as b:
                     b.write(a.read())
         except Exception:
             pass
@@ -4965,9 +5074,13 @@ def _job_worker():
                 _job["events"].append(ev)
                 if len(_job["events"]) > 3000:
                     del _job["events"][:1000]
-                # 3.38: persist continuously - every card event
-                # immediately, text deltas at most 0.5s apart
-                if ev.get("t") not in ("delta", "think", "ping") \
+                _job_cond.notify_all()  # 3.42: event-driven /send
+                # 3.42: persist at most 2x/s; terminal/awaiting
+                # events immediately. Job current+queue were
+                # saved at start, so recovery loses nothing.
+                if ev.get("t") in ("done", "error", "stopped",
+                                   "vpn_alert", "question",
+                                   "permission", "notice") \
                         or time.time() - last_save[0] > 0.5:
                     last_save[0] = time.time()
                     _job_save_locked()
@@ -5579,7 +5692,8 @@ class H(BaseHTTPRequestHandler):
                 if time.time() - _hb_at > 25:
                     self.wfile.write(b'{"t":"ping"}\n')
                     self.wfile.flush(); _hb_at = time.time()
-                time.sleep(0.25)
+                with _job_cond:  # 3.42: wake on event, not poll
+                    _job_cond.wait(0.5)
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -5701,8 +5815,11 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
                         ch.isalnum()
                         for ch in (ev.get("text") or ""))):
                     _live.append(ev)  # 3.41: no empty-think replay
-                if ev.get("t") not in ("delta", "think") \
-                        or time.time() - _live_last[0] > 0.25:
+                if ev.get("t") in ("done", "error", "stopped",
+                                   "vpn_alert", "question",
+                                   "permission", "notice") \
+                        or time.time() - _live_last[0] > 0.5:
+                    # 3.42: was whole-store save per tool event
                     _live_last[0] = time.time()
                     state["live_events"] = list(_live)
                     state["live_job_id"] = job_id
@@ -5767,6 +5884,16 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
         state["_live_write"] = True
         save_state(state)
         emit({"t": "user", "id": user_entry["id"]})
+        _fast = instant_fast_do(text)  # 3.42: no model call
+        if _fast is not None:
+            emit({"t": "delta", "text": _fast})
+            state["history"].append(
+                {"id": new_msg_id(), "role": "assistant",
+                 "text": _fast, "model": model})
+            save_state(state)
+            emit({"t": "done", "session_id": None,
+                  "model": model})
+            return
         if model.startswith("custom:"):
             rest = model[len("custom:"):]
             pid, _, cmodel = rest.partition("/")
@@ -6102,6 +6229,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.41 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.42 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
