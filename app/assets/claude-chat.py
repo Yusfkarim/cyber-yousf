@@ -505,7 +505,11 @@ def _new_session_obj(src=None):
             "updated": src.get("updated") or _now(),
             "session_id": src.get("session_id"),
             "oc_session_id": src.get("oc_session_id"),
-            "history": hist[-80:],
+            "history": hist[-1000:],
+            "draft": src.get("draft") or "",
+            "scroll": src.get("scroll") or 0,
+            "live_events": src.get("live_events") or [],
+            "live_job_id": src.get("live_job_id"),
             "seed_claude": src.get("seed_claude"),
             "seed_oc": src.get("seed_oc"),
             "seed_custom": src.get("seed_custom"),
@@ -571,6 +575,11 @@ def save_store(store):
         except Exception:
             pass
         os.replace(tmp, STATE)
+        try:
+            dfd = os.open(os.path.dirname(STATE) or ".", os.O_RDONLY)
+            os.fsync(dfd); os.close(dfd)
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -579,6 +588,13 @@ def _active(store):
         if x.get("id") == store.get("active_id"):
             return x
     return store["sessions"][0]
+
+def _append_once(state, entry):
+    """3.38: user entry is persisted at turn start; final save
+    must not append it a second time (also after kill/recovery)."""
+    hist = state.setdefault("history", [])
+    if not any(m.get("id") == entry.get("id") for m in hist):
+        hist.append(entry)
 
 def load_state():
     with _store_lock:
@@ -611,11 +627,8 @@ def save_state(s):
                 sess = x
                 break
         if sess is None:
-            # no id -> brand-new session, becomes active; prune other
-            # empty unpinned sessions so tapping New cannot pile up
-            store["sessions"] = [
-                x for x in store["sessions"]
-                if x.get("history") or x.get("pinned")]
+            # 3.38: NEVER auto-delete. A session is removed only
+            # when yusf deletes it manually in the sessions list.
             sess = _new_session_obj(s)
             store["sessions"].append(sess)
             store["active_id"] = sess["id"]
@@ -625,8 +638,18 @@ def save_state(s):
                       "continued_from_title", "handoff_path", "model"):
                 if k in s:
                     sess[k] = s[k]
+            # draft/scroll only from an explicit UI-state write, so
+            # a running turn can never clobber a newer draft
+            if s.get("_ui_state_write"):
+                if "draft" in s:
+                    sess["draft"] = s.get("draft") or ""
+                if "scroll" in s:
+                    sess["scroll"] = s.get("scroll") or 0
+            if s.get("_live_write"):
+                sess["live_events"] = (s.get("live_events") or [])[-3000:]
+                sess["live_job_id"] = s.get("live_job_id")
             if "history" in s:
-                sess["history"] = (s.get("history") or [])[-80:]
+                sess["history"] = (s.get("history") or [])[-1000:]
             if (s.get("title") or "").strip():
                 sess["title"] = s["title"].strip()[:80]
             elif sess.get("title") in ("", "دانیشتنی نوێ"):
@@ -802,12 +825,15 @@ def session_action(action, payload):
             save_store(store)
             out = sessions_public(store)
             out["ok"] = True
-            out["history"] = _active(store).get("history", [])
+            _a = _active(store)
+            out["history"] = _a.get("history", [])
+            out["draft"] = _a.get("draft") or ""
+            out["scroll"] = _a.get("scroll") or 0
+            out["active_id"] = _a.get("id")
+            out["live_events"] = _a.get("live_events") or []
             return 200, out
         if action == "new":
-            store["sessions"] = [
-                x for x in store["sessions"]
-                if x.get("history") or x.get("pinned")]
+            # 3.38: manual New keeps every old session (no prune)
             sess = _new_session_obj()
             store["sessions"].append(sess)
             store["active_id"] = sess["id"]
@@ -839,7 +865,12 @@ def session_action(action, payload):
         save_store(store)
         out = sessions_public(store)
         out["ok"] = True
-        out["history"] = _active(store).get("history", [])
+        _a = _active(store)
+        out["history"] = _a.get("history", [])
+        out["draft"] = _a.get("draft") or ""
+        out["scroll"] = _a.get("scroll") or 0
+        out["active_id"] = _a.get("id")
+        out["live_events"] = _a.get("live_events") or []
         return 200, out
 
 def oc_request_method(method, path, data=None, timeout=15):
@@ -3351,7 +3382,7 @@ body{background:
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.37</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.38</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -3681,9 +3712,17 @@ function toolKind(name){const n=String(name||'').toLowerCase();
  if(/search|grep|find|glob/.test(n))
   return['search','گەڕان','search'];
  return['tool','ئامراز','تێخستن']}
+let lastToolSig='',lastToolId=null;
 function toolBlock(id,name,input){
  id=id||('t'+Math.random());
  if(toolBlocks[id])return toolBlocks[id];
+ /* 3.38: same step re-delivered under a new id (identical
+    name+input, consecutive) reuses the one card */
+ const sig=name+'|'+String(input||'');
+ if(input&&sig===lastToolSig&&lastToolId&&toolBlocks[lastToolId]){
+  toolBlocks[id]=toolBlocks[lastToolId];
+  return toolBlocks[id]}
+ if(input){lastToolSig=sig;lastToolId=id}
  const k=toolKind(name);
  const b=line('tool tool-'+k[0],'','');
  /* 3.22: COLLAPSED by default like OpenCode: one short header line
@@ -3757,17 +3796,47 @@ function toolDone(id,err){
  tb.live.textContent='';
  if(tb.body._wrap)tb.body._wrap.classList.add(err?'errd':'done')}
 let thinkBody=null,thinkText='',thinkSegs={},thinkOrder=[],
- lastThinkText='';
+ lastThinkText='',lastThinkBody=null;
 /* 3.37 dedupe: chunks carry part id+offset; a chunk already
    received for that id is dropped, overlap trimmed, replace
    swaps that part segment. Id-less chunks append as before. */
+function dedupeRepeated(t){
+ /* 3.38: "first. first." / "first.first." -> "first." ;
+    cumulative+delta double-delivery collapses to one text */
+ let x=String(t||'');
+ for(let guard=0;guard<8;guard++){
+  const tr=x.trim();let done=true;
+  for(let i=1;i<tr.length;i++){
+   const a=tr.slice(0,i).trim(),rest=tr.slice(i).trim();
+   if(a&&a===rest){x=a;done=false;break}}
+  if(done)break}
+ return x}
 function segAppend(segs,order,id,off,text,replace){
+ text=text||'';
  if(!id){if(!segs.__anon){segs.__anon='';order.push('__anon')}
-  segs.__anon+=text;return}
- if(!(id in segs)){segs[id]='';order.push(id)}
+  /* cumulative anon snapshot replaces, never doubles */
+  if(text&&segs.__anon&&text.indexOf(segs.__anon)===0)
+   segs.__anon=text;
+  else if(!(text&&segs.__anon&&
+      segs.__anon.indexOf(text)===0&&text.length<segs.__anon.length))
+   segs.__anon+=text;
+  return}
+ if(!(id in segs)){
+  /* 3.38: a NEW part id carrying the cumulative text of an
+     existing part (or its prefix) is the SAME step: merge
+     into that part, never a second segment/card */
+  if(text&&!replace&&(off==null||off===0)){
+   for(const k of order){const v=segs[k];
+    if(v&&text.indexOf(v)===0){segs[k]=text;return}
+    if(v&&v.indexOf(text)===0)return}}
+  segs[id]='';order.push(id)}
  if(replace){segs[id]=text;return}
  const cur=segs[id];
- if(off==null||off>=cur.length){segs[id]=cur+text;return}
+ if(off==null||off>=cur.length){
+  /* delta that repeats the tail already shown: drop overlap */
+  if(off==null&&cur&&text&&cur.slice(-text.length)===text&&
+     dedupeRepeated(cur+text)===dedupeRepeated(cur))return;
+  segs[id]=cur+text;return}
  if(off+text.length<=cur.length)return;
  segs[id]=cur+text.slice(cur.length-off)}
 function segText(segs,order){return order.map(k=>segs[k]).join('')}
@@ -3785,17 +3854,31 @@ function thinkDelta(text,id,off,replace){
    const open=tb._wrap.classList.toggle('open');
    tb.querySelector('.thead').setAttribute('aria-expanded',open)}}
  segAppend(thinkSegs,thinkOrder,id,off,text||'',replace);
- thinkText=segText(thinkSegs,thinkOrder);
+ thinkText=dedupeRepeated(segText(thinkSegs,thinkOrder));
  thinkBody.querySelector('.ttext').textContent=thinkText;
  scrollEnd()}
 function thinkDone(){if(thinkBody){
+ thinkText=dedupeRepeated(thinkText);
  thinkBody.querySelector('.ttext').textContent=thinkText;
  const norm=thinkText.trim();
- if(norm&&norm===lastThinkText&&thinkBody._wrap){
-  /* 3.37: identical duplicate thinking card: keep one only */
+ const last=(lastThinkText||'').trim();
+ /* 3.38: ONE thinking card per command. A repeat / prefix /
+    cumulative variant of the previous command thinking merges
+    into that card; different reasoning (next command) keeps
+    its own single card. */
+ if(norm&&last&&thinkBody._wrap&&
+    (norm===last||norm.indexOf(last)===0||
+     last.indexOf(norm)===0)){
+  const merged=dedupeRepeated(
+   norm.length>=last.length?norm:last);
+  if(lastThinkBody)lastThinkBody.querySelector('.ttext')
+   .textContent=merged;
+  lastThinkText=merged;
+  thinkBody._wrap.remove();
+ }else if(!norm&&thinkBody._wrap){
   thinkBody._wrap.remove();
  }else{
-  if(norm)lastThinkText=norm;
+  if(norm){lastThinkText=norm;lastThinkBody=thinkBody}
   if(thinkBody._wrap)thinkBody._wrap.classList.add('done')}
  thinkBody=null;thinkText='';thinkSegs={};thinkOrder=[]}}
 
@@ -3901,14 +3984,44 @@ async function health(){try{const r=await fetch('/health');const j=await r.json(
  status.textContent=j.fcc?'ئامادەیە ✓':'FCC دەست پێ دەکات… چاوەڕێ بکە';
  if(!j.fcc)setTimeout(health,3000)}catch(e){status.textContent='…';setTimeout(health,3000)}}
 function renderHist(hist){
+ /* 3.38: fresh render of a stored session only; callers guard
+    against blanking a live turn. Draft is never touched here. */
+ for(const k in toolBlocks)delete toolBlocks[k];
+ thinkBody=null;thinkText='';thinkSegs={};thinkOrder=[];
+ lastThinkText='';lastThinkBody=null;lastToolSig='';lastToolId=null;
+ replaySeen={};turnCtx=null;
  chat.innerHTML='';
  (hist||[]).forEach(m=>{
   if(m.role==='user')userLine(m);
-  else{const b=line('asst','●','',fmt(m.text));addCopyBtn(b._wrap,m.text)}});
+  else{
+   if(m.think){lastThinkText='';lastThinkBody=null;
+    thinkDelta(m.think,'hist-think-'+Math.random(),0);thinkDone()}
+   (m.tools||[]).forEach(t=>{toolBlock(
+     t.id||('hist-'+Math.random()),t.name,t.input);
+    toolDone(t.id,false)});
+   const b=line('asst','●','',fmt(m.text));
+   addCopyBtn(b._wrap,m.text)}});
  if(!(hist||[]).length)line('sys','✻','سڵاو! لە Claude بپرسە — بە کوردی بنووسە. مۆدێل لە سەرەوە هەڵبژێرە؛ مۆدێلە خۆڕاییەکانی OpenCode کراونەتەوە ✓');
  scrollEnd()}
-async function hist(){try{const r=await fetch('/history');const j=await r.json();
- renderHist(j.history||[])}catch(e){}}
+async function hist(){try{const r=await fetch('/history');
+ const j=await r.json();
+ if(j.active_id)activeSessionId=j.active_id;
+ /* never blank: empty/short history while work is live or the
+    DOM already shows a session means keep what is on screen */
+ if(busy||streamingActive||jobAttached)return j;
+ if(!(j.history||[]).length&&chat.children.length&&
+    !(j.live_events||[]).length)return j;
+ renderHist(j.history||[]);
+ if(j.model&&typeof setCurModel==='function')setCurModel(j.model);
+ if(j.draft&&!inp.value){inp.value=j.draft;
+  inp.dispatchEvent(new Event('input'))}
+ uiRestored=true;
+ if(j.live_events&&j.live_events.length){
+  resetTurnCtx(null);setBusy(true);
+  replayEvents(j.live_events,'live:'+(j.live_job_id||'x'));
+  status.textContent='Claude هێشتا کار دەکات…';startSpin()}
+ else if(j.scroll){term.scrollTop=j.scroll}
+ return j}catch(e){uiRestored=true;return null}}
 document.getElementById('newb').onclick=async()=>{if(busy)return;
  await fetch('/new',{method:'POST'});chat.innerHTML='';
  line('sys','✻','دانیشتنی نوێ دەستی پێکرد ✓')};
@@ -3938,6 +4051,93 @@ function stopReq(){if(!busy||stopping)return;stopping=true;
  fetch('/stop',{method:'POST'}).catch(()=>{})}
 send.onclick=()=>{if(busy){stopReq();return}go()};
 send.innerHTML=ICON.send;
+/* 3.38: session never lost. Draft/scroll saved continuously,
+   restored on reload/restart; running job reattaches by event
+   index; tab/section switching never clears anything. */
+let activeSessionId=null,streamingActive=false,jobAttached=false;
+let uiRestored=false;
+let replaySeen={},turnCtx=null;
+function saveUiState(){
+ if(!uiRestored)return;/* never overwrite stored draft pre-restore */
+ try{const body=JSON.stringify({session_id:activeSessionId,
+  draft:inp.value,scroll:term.scrollTop});
+  if(navigator.sendBeacon)navigator.sendBeacon('/ui-state',
+   new Blob([body],{type:'application/json'}));
+  else fetch('/ui-state',{method:'POST',keepalive:true,
+   headers:{'Content-Type':'application/json'},body})}
+ catch(e){}}
+let uiSaveTimer=null;
+function saveUiSoon(){if(uiSaveTimer)clearTimeout(uiSaveTimer);
+ uiSaveTimer=setTimeout(saveUiState,350)}
+inp.addEventListener('input',saveUiSoon);
+term.addEventListener('scroll',saveUiSoon,{passive:true});
+document.addEventListener('visibilitychange',()=>{
+ if(document.visibilityState==='hidden')saveUiState();
+ else jobRecover()});
+window.addEventListener('pagehide',saveUiState);
+window.addEventListener('pageshow',()=>jobRecover());
+window.addEventListener('focus',()=>jobRecover());
+function resetTurnCtx(revBtn){
+ turnCtx={cur:null,acc:'',segs:{},order:[],revBtn:revBtn||null};
+ lastThinkText='';lastThinkBody=null;lastToolSig='';lastToolId=null}
+function ctxEnsure(){if(!turnCtx)resetTurnCtx(null);
+ if(!turnCtx.cur)turnCtx.cur=line('asst streaming','\u25cf','');
+ return turnCtx.cur}
+function ctxFinish(){if(turnCtx&&turnCtx.cur){
+ turnCtx.cur.innerHTML=fmt(turnCtx.acc);
+ if(turnCtx.cur._wrap){turnCtx.cur._wrap.classList
+  .remove('streaming');addCopyBtn(turnCtx.cur._wrap,turnCtx.acc)}}}
+function ctxClearSeg(){if(turnCtx){turnCtx.cur=null;turnCtx.acc='';
+ turnCtx.segs={};turnCtx.order=[]}}
+function handleEv(ev){
+ if(!turnCtx)resetTurnCtx(null);
+ const revBtn=turnCtx.revBtn;
+ if(ev.t==='user'&&ev.id&&revBtn){revBtn.dataset.id=ev.id;
+  revBtn.disabled=false}
+ else if(ev.t==='think'){thinkDelta(ev.text||'',ev.id,ev.off,
+  ev.replace)}
+ else if(ev.t==='delta'){thinkDone();
+  segAppend(turnCtx.segs,turnCtx.order,ev.id,ev.off,
+   ev.text||'',ev.replace);
+  turnCtx.acc=dedupeRepeated(segText(turnCtx.segs,turnCtx.order));
+  ctxEnsure().innerHTML=fmt(turnCtx.acc);scrollEnd()}
+ else if(ev.t==='tool'){thinkDone();ctxFinish();
+  toolBlock(ev.id,ev.name,ev.input);ctxClearSeg()}
+ else if(ev.t==='tool_input'){toolInput(ev.id,ev.text||'',ev.replace)}
+ else if(ev.t==='tool_input_done'){}
+ else if(ev.t==='tool_output'){toolOutput(ev.id,ev.text||'',false)}
+ else if(ev.t==='tool_result'){thinkDone();
+  if(ev.text)toolOutput(ev.id,ev.text,ev.is_error);
+  else if(ev.is_error)toolOutput(ev.id,'',true);
+  toolDone(ev.id,ev.is_error);ctxFinish();ctxClearSeg()}
+ else if(ev.t==='question'){thinkDone();ctxFinish();
+  questionCard(ev.id,ev.questions,'oc');ctxClearSeg()}
+ else if(ev.t==='permission'){thinkDone();permissionCard(ev)}
+ else if(ev.t==='question_done'){}
+ else if(ev.t==='step'){if(ev.text)line('step','','',
+  '<span class="stepic">'+ICON.info+'</span><span dir="auto">'+
+  esc(ev.text)+'</span>')}
+ else if(ev.t==='error'){thinkDone();ctxFinish();ctxClearSeg();
+  line('err','\u25cf',ev.text);
+  if(ev.restore_input&&!inp.value)inp.value=ev.restore_input}
+ else if(ev.t==='vpn_alert'){thinkDone();ctxFinish();ctxClearSeg();
+  stopSpin();setBusy(false);vpnCard(ev);
+  if(ev.restore_input){inp.value=ev.restore_input;
+   inp.style.height='auto'}}
+ else if(ev.t==='queued'){status.textContent=
+  '\u0644\u06d5 \u0695\u06cc\u0632\u062f\u0627\u06cc\u06d5 ('+ev.pos+')'}
+ else if(ev.t==='notice'){thinkDone();line('sys','\u273b',ev.text);
+  if(ev.restore_input&&!inp.value)inp.value=ev.restore_input}
+ else if(ev.t==='system'&&ev.model){status.textContent=ev.model;
+  var hm=document.getElementById('hdr-model');
+  hm.textContent=ev.model;hm.title=ev.model}
+ else if(ev.t==='wait'){status.textContent=ev.text}
+ else if(ev.t==='done'){thinkDone();stopSpin()}
+}
+function replayEvents(events,source){
+ const from=replaySeen[source]||0;
+ (events||[]).forEach((ev,i)=>{if(i>=from)handleEv(ev)});
+ replaySeen[source]=(events||[]).length}
 async function go(){const text=inp.value.trim();if(!text)return;
  if(busy){try{await fetch('/queue',{method:'POST',
    headers:{'Content-Type':'application/json'},
@@ -3954,13 +4154,11 @@ async function go(){const text=inp.value.trim();if(!text)return;
  if(text==='/model'){inp.value='';inp.style.height='auto';kbBlur();
   term.scrollTo({top:0,behavior:'smooth'});
   status.textContent='مۆدێل لە سەرەوە هەڵبژێرە ↑';return}
- setBusy(true);
- inp.value='';inp.style.height='auto';
+ setBusy(true);streamingActive=true;
+ inp.value='';inp.style.height='auto';saveUiState();
  const revBtn=userLine({text:text});
  status.textContent=curModel||'…';startSpin();
- let cur=null,acc='',accSegs={},accOrder=[];lastThinkText='';
- const ensure=()=>{if(!cur){cur=line('asst streaming','●','')}return cur};
- const finishSeg=()=>{if(cur){cur.innerHTML=fmt(acc);if(cur._wrap){cur._wrap.classList.remove('streaming');addCopyBtn(cur._wrap,acc)}}};
+ resetTurnCtx(revBtn);
  try{const r=await fetch('/send',{method:'POST',
    headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});
   const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
@@ -3968,49 +4166,16 @@ async function go(){const text=inp.value.trim();if(!text)return;
    buf+=dec.decode(value,{stream:true});let i;
    while((i=buf.indexOf('\n'))>=0){const l=buf.slice(0,i);buf=buf.slice(i+1);
     if(!l.trim())continue;let ev;try{ev=JSON.parse(l)}catch(e){continue}
-    if(ev.t==='user'&&ev.id){revBtn.dataset.id=ev.id;revBtn.disabled=false}
-    else if(ev.t==='think'){thinkDelta(ev.text||'',ev.id,ev.off,
-     ev.replace)}
-    else if(ev.t==='delta'){thinkDone();
-     segAppend(accSegs,accOrder,ev.id,ev.off,ev.text||'',ev.replace);
-     acc=segText(accSegs,accOrder);
-     ensure().innerHTML=fmt(acc);scrollEnd()}
-    else if(ev.t==='tool'){thinkDone();finishSeg();
-     toolBlock(ev.id,ev.name,ev.input);cur=null;acc='';accSegs={};accOrder=[]}
-    else if(ev.t==='tool_input'){toolInput(ev.id,ev.text||'',ev.replace)}
-    else if(ev.t==='tool_input_done'){}
-    else if(ev.t==='tool_output'){toolOutput(ev.id,ev.text||'',false)}
-    else if(ev.t==='tool_result'){thinkDone();
-     if(ev.text)toolOutput(ev.id,ev.text,ev.is_error);
-     else if(ev.is_error)toolOutput(ev.id,'',true);
-     toolDone(ev.id,ev.is_error);finishSeg();cur=null;acc='';accSegs={};accOrder=[]}
-    else if(ev.t==='question'){thinkDone();finishSeg();
-     questionCard(ev.id,ev.questions,'oc');cur=null;acc='';accSegs={};accOrder=[]}
-    else if(ev.t==='permission'){thinkDone();permissionCard(ev)}
-    else if(ev.t==='question_done'){}
-    else if(ev.t==='step'){if(ev.text)line('step','','',
-     '<span class="stepic">'+ICON.info+'</span><span dir="auto">'+
-     esc(ev.text)+'</span>')}
-    else if(ev.t==='error'){thinkDone();finishSeg();cur=null;acc='';accSegs={};accOrder=[];line('err','●',ev.text)}
-     else if(ev.t==='vpn_alert'){thinkDone();finishSeg();cur=null;acc='';accSegs={};accOrder=[];stopSpin();setBusy(false);
-      vpnCard(ev);
-      if(ev.restore_input){inp.value=ev.restore_input;
-       inp.style.height='auto'}}
-     else if(ev.t==='queued'){status.textContent='\u0644\u06d5 \u0695\u06cc\u0632\u062f\u0627\u06cc\u06d5 ('+ev.pos+') \u2014 \u0628\u06d5\u062e\u06c6\u06a9\u0627\u0631 \u062f\u06d5\u0646\u06ce\u0631\u062f\u0631\u06ce\u062a'}
-    else if(ev.t==='notice'){thinkDone();line('sys','✻',ev.text);
-     if(ev.restore_input){const inp=document.getElementById('inp');
-      if(inp&&!inp.value)inp.value=ev.restore_input}}
-     else if(ev.t==='error'&&ev.restore_input){inp.value=ev.restore_input}
-    else if(ev.t==='system'&&ev.model){status.textContent=ev.model;
-     var hm=document.getElementById('hdr-model');hm.textContent=ev.model;hm.title=ev.model}
-    else if(ev.t==='wait'){status.textContent=ev.text}
-    else if(ev.t==='done'){thinkDone();stopSpin()}
+    handleEv(ev)
    }}
-  thinkDone();finishSeg()}
- catch(e){thinkDone();finishSeg();
-   status.textContent='Claude \u0647\u06ce\u0634\u062a\u0627 \u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026';
-   jobRecover()}
- setBusy(false);stopSpin();
+  thinkDone();ctxFinish()}
+ catch(e){/* 3.38: fetch abort (tab switch/reload) never
+   stops work and never clears the session: reattach */
+   streamingActive=false;await jobRecover();
+   if(jobAttached){scrollEnd();return}}
+ streamingActive=false;
+ if(!jobAttached)setBusy(false);
+ stopSpin();
  if(pendingAnswer){const t=pendingAnswer;pendingAnswer=null;
   inp.value=t;go()}
  if(revBtn.parentElement)revBtn.parentElement.classList.add('show');
@@ -4259,16 +4424,34 @@ function vpnCard(ev){
  d.querySelector('.vs').textContent=sub;
  chat.appendChild(d);scrollEnd()}
 async function jobRecover(){
+ if(streamingActive||jobAttached)return;
  try{const r=await fetch('/job');const j=await r.json();
   if(j.pending_sessions&&j.pending_sessions.length&&!inp.value){
    inp.value='\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5'}
-  if(j.status==='running'){
-   status.textContent='Claude \u0647\u06ce\u0634\u062a\u0627 \u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026';
-   const iv=setInterval(async()=>{
-    try{const r2=await fetch('/job');const j2=await r2.json();
-     if(j2.status!=='running'){clearInterval(iv);hist();
-      status.textContent='\u0626\u0627\u0645\u0627\u062f\u06d5\u06cc\u06d5 \u2713'}}
-    catch(e){}},4000)}
+  if(j.status!=='running')return;
+  /* 3.38: reattach to the SAME running turn: replay every
+     event not yet shown, then poll for new ones. Repeated
+     tab/section switching lands here and changes nothing. */
+  jobAttached=true;setBusy(true);startSpin();
+  status.textContent='Claude \u0647\u06ce\u0634\u062a\u0627 \u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026';
+  if(!turnCtx)resetTurnCtx(null);
+  const src='job:'+(j.current_id||'x');
+  replayEvents(j.events||[],src);
+  let seen=(j.events||[]).length;
+  const iv=setInterval(async()=>{
+   try{const r2=await fetch('/job?since='+seen);
+    const j2=await r2.json();
+    if(j2.events&&j2.events.length){
+     j2.events.forEach(ev=>handleEv(ev));
+     seen+=j2.events.length}
+    if(j2.status!=='running'){clearInterval(iv);
+     jobAttached=false;thinkDone();ctxFinish();
+     setBusy(false);stopSpin();
+     const keepDraft=inp.value;
+     await hist();
+     if(keepDraft&&!inp.value)inp.value=keepDraft;
+     status.textContent='\u0626\u0627\u0645\u0627\u062f\u06d5\u06cc\u06d5 \u2713';scrollEnd()}}
+   catch(e){/* keep polling: work continues in background */}},1200);
  }catch(e){}}
 hist();health();models(false);jobRecover();
 </script>
@@ -4387,7 +4570,12 @@ function render(){
   main.onclick=async()=>{
    if(tab==='claude'){
     const j=await act('open',{id:r.id},true);
-    if(j){renderHist(j.history||[]);closeSess()}}
+    if(j){renderHist(j.history||[]);
+     if(j.active_id)activeSessionId=j.active_id;
+     inp.value=j.draft||'';
+     if(j.live_events&&j.live_events.length){
+      resetTurnCtx(null);replayEvents(j.live_events,'live:open')}
+     closeSess()}}
    else{await act('open',{id:r.id})}};
   const acts=document.createElement('div');acts.className='sessacts';
   const pin=document.createElement('button');
@@ -4403,7 +4591,8 @@ function render(){
    del.onclick=async()=>{
     const wasActive=r.active;
     const j=await act('delete',{id:r.id},true);
-    if(j&&tab==='claude'&&wasActive)renderHist(j.history||[])};
+    if(j&&tab==='claude'&&wasActive){renderHist(j.history||[]);
+     inp.value=j.draft||''}};
   }else{
    del.className='sessbtn danger';del.innerHTML=ICONS.trash;
    del.title='سڕینەوە';
@@ -4471,14 +4660,37 @@ def _job_save_locked():
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
             f.flush(); os.fsync(f.fileno())
+        try:
+            if os.path.exists(JOB_FILE):
+                with open(JOB_FILE, "rb") as a, \
+                        open(JOB_FILE + ".bak", "wb") as b:
+                    b.write(a.read())
+        except Exception:
+            pass
         os.replace(tmp, JOB_FILE)
+        try:
+            dfd = os.open(os.path.dirname(JOB_FILE) or ".",
+                          os.O_RDONLY)
+            os.fsync(dfd); os.close(dfd)
+        except Exception:
+            pass
     except Exception:
         pass
 
 def _job_load():
+    d = None
+    for cand in (JOB_FILE, JOB_FILE + ".bak"):
+        try:
+            with open(cand, encoding="utf-8") as f:
+                d = json.load(f)
+            break
+        except Exception:
+            continue
     try:
-        with open(JOB_FILE, encoding="utf-8") as f:
-            d = json.load(f)
+        if d is None:
+            return
+        _job["events"] = d.get("events") or []
+        _job["last_events"] = d.get("events") or []
         _job["queue"] = d.get("queue") or []
         _job["pending"] = d.get("pending") or {}
         _job["last_done_id"] = d.get("last_done_id")
@@ -4560,14 +4772,18 @@ def _job_worker():
                 _job["events"].append(ev)
                 if len(_job["events"]) > 3000:
                     del _job["events"][:1000]
-                if time.time() - last_save[0] > 5:
+                # 3.38: persist continuously - every card event
+                # immediately, text deltas at most 0.5s apart
+                if ev.get("t") not in ("delta", "think", "ping") \
+                        or time.time() - last_save[0] > 0.5:
                     last_save[0] = time.time()
                     _job_save_locked()
         with _lock:
             try:
                 _run_send_turn(item["text"], emit,
                                item.get("session_id"),
-                               item.get("model"))
+                               item.get("model"),
+                               job_id=item.get("id"))
             except Exception as e:
                 emit({"t": "error", "text": redact(str(e))[:500]})
                 emit({"t": "done", "model": item.get("model")})
@@ -4747,6 +4963,11 @@ class H(BaseHTTPRequestHandler):
                 {"history": s.get("history", []),
                  "session_id": s.get("session_id"),
                  "oc_session_id": s.get("oc_session_id"),
+                 "active_id": s.get("id"),
+                 "draft": s.get("draft") or "",
+                 "scroll": s.get("scroll") or 0,
+                 "live_events": s.get("live_events") or [],
+                 "live_job_id": s.get("live_job_id"),
                  "model": s.get("model")}, ensure_ascii=False))
         else:
             self._send(404, "{}")
@@ -4931,6 +5152,25 @@ class H(BaseHTTPRequestHandler):
                     {"error": redact(str(e))[:300]},
                     ensure_ascii=False))
             return
+        if self.path == "/ui-state":
+            # 3.38: draft/scroll persist continuously, atomic via
+            # save_state; never touches history or sessions
+            try:
+                d = json.loads(raw or b"{}")
+            except Exception:
+                d = {}
+            st = load_state_for(d.get("session_id")) or load_state()
+            if "draft" in d:
+                st["draft"] = str(d.get("draft") or "")[:20000]
+            if "scroll" in d:
+                try:
+                    st["scroll"] = max(0, int(d.get("scroll") or 0))
+                except Exception:
+                    pass
+            st["_ui_state_write"] = True
+            save_state(st)
+            self._send(200, '{"ok":true}')
+            return
         if self.path == "/new":
             st = load_state()
             save_state({"session_id": None, "oc_session_id": None,
@@ -5114,10 +5354,78 @@ class H(BaseHTTPRequestHandler):
                 _job["attached"] = max(0, _job["attached"] - 1)
         return
 
-def _run_send_turn(text, emit, session_id=None, model_override=None):
+def _run_send_turn(text, emit, session_id=None, model_override=None,
+                   job_id=None):
     try:
         state = load_state_for(session_id) or load_state()
         session_id = state.get("id")
+        # 3.38: record every event into the session continuously
+        # so tab switch / reload / restart / kill restores the
+        # exact cards. Cleared only on done, after the final
+        # assistant entry is already saved in history.
+        _orig_emit = emit
+        _live = list(state.get("live_events") or []) \
+            if job_id and state.get("live_job_id") == job_id else []
+        _live_last = [0.0]
+        _cards = {"think": "", "tools": []}
+        def _dedupe_rep(t):
+            x = (t or "").strip()
+            for _ in range(8):
+                done = True
+                for i in range(1, len(x)):
+                    a, rest = x[:i].strip(), x[i:].strip()
+                    if a and a == rest:
+                        x = a; done = False; break
+                if done:
+                    break
+            return x
+        def emit(ev):
+            _orig_emit(ev)
+            try:
+                if ev.get("t") == "ping":
+                    return
+                if ev.get("t") == "think" and ev.get("text"):
+                    t = ev["text"]
+                    cur = _cards["think"]
+                    if cur and t.startswith(cur):
+                        _cards["think"] = t
+                    elif not (cur and cur.startswith(t)):
+                        _cards["think"] = cur + t
+                    _cards["think"] = _dedupe_rep(_cards["think"])
+                if ev.get("t") == "tool":
+                    sig = (ev.get("name"), ev.get("input"))
+                    if not any((x.get("name"), x.get("input")) == sig
+                               or x.get("id") == ev.get("id")
+                               for x in _cards["tools"]):
+                        _cards["tools"].append(
+                            {"id": ev.get("id"),
+                             "name": ev.get("name"),
+                             "input": ev.get("input") or ""})
+                if ev.get("t") == "done":
+                    # thinking/tool cards become part of history:
+                    # they survive restart exactly like messages
+                    for m in reversed(state.get("history") or []):
+                        if m.get("role") == "assistant":
+                            if _cards["think"]:
+                                m["think"] = _cards["think"]
+                            if _cards["tools"]:
+                                m["tools"] = _cards["tools"]
+                            break
+                    state["live_events"] = []
+                    state["live_job_id"] = None
+                    state["_live_write"] = True
+                    save_state(state)
+                    return
+                _live.append(ev)
+                if ev.get("t") not in ("delta", "think") \
+                        or time.time() - _live_last[0] > 0.25:
+                    _live_last[0] = time.time()
+                    state["live_events"] = list(_live)
+                    state["live_job_id"] = job_id
+                    state["_live_write"] = True
+                    save_state(state)
+            except Exception:
+                pass
         model = model_override or state.get("model") or "gpt-6.1-sol"
         state["model"] = model
         # 3.35 resume: «بەردەوام بە» in the SAME session resumes the
@@ -5147,9 +5455,26 @@ def _run_send_turn(text, emit, session_id=None, model_override=None):
                 return
         _current["stopped"] = False
         _current["resp"] = None
-        user_entry = {"id": new_msg_id(), "role": "user",
-                      "text": text, "model": model,
-                      "ts": int(time.time())}
+        # kill/recovery: same job re-runs - reuse its user entry
+        user_entry = None
+        if job_id:
+            for m in reversed(state.get("history") or []):
+                if m.get("job_id") == job_id and \
+                        m.get("role") == "user":
+                    user_entry = m
+                    break
+        if user_entry is None:
+            user_entry = {"id": new_msg_id(), "role": "user",
+                          "text": text, "model": model,
+                          "job_id": job_id,
+                          "ts": int(time.time())}
+        # 3.38: persist the user message BEFORE the backend runs;
+        # a switch/restart/kill mid-turn can never erase it
+        _append_once(state, user_entry)
+        state["live_events"] = list(_live)
+        state["live_job_id"] = job_id
+        state["_live_write"] = True
+        save_state(state)
         emit({"t": "user", "id": user_entry["id"]})
         if model.startswith("custom:"):
             rest = model[len("custom:"):]
@@ -5196,7 +5521,7 @@ def _run_send_turn(text, emit, session_id=None, model_override=None):
             _current["resp"] = None
             if _current["stopped"]:
                 emit({"t": "error", "text": "وەستێنرا ■"})
-            state.setdefault("history", []).append(user_entry)
+            _append_once(state, user_entry)
             if reply:
                 state["history"].append(
                     {"id": new_msg_id(), "role": "assistant",
@@ -5246,7 +5571,7 @@ def _run_send_turn(text, emit, session_id=None, model_override=None):
                 # when it is a rollover-class limit.
                 target_sid = session_id
                 if reply:
-                    state.setdefault("history", []).append(user_entry)
+                    _append_once(state, user_entry)
                     state["history"].append(
                         {"id": new_msg_id(), "role": "assistant",
                          "text": reply, "model": model})
@@ -5296,7 +5621,7 @@ def _run_send_turn(text, emit, session_id=None, model_override=None):
                 user_entry["oc_message_id"] = oc_mid
                 user_entry["oc_session_id"] = oc_sid_used
             if reply or not oc_kind:
-                state.setdefault("history", []).append(user_entry)
+                _append_once(state, user_entry)
             if reply:
                 state["history"].append(
                     {"id": new_msg_id(), "role": "assistant",
@@ -5445,7 +5770,7 @@ def _run_send_turn(text, emit, session_id=None, model_override=None):
             emit({"t": "error", "text": "Claude هەڵەی دا (exit %s) %s"
                   % (rc, tail)})
         state["session_id"] = ctx.get("session_id") or state.get("session_id")
-        state.setdefault("history", []).append(user_entry)
+        _append_once(state, user_entry)
         if ctx["text"]:
             state["history"].append(
                 {"id": new_msg_id(), "role": "assistant",

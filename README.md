@@ -18,6 +18,10 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.38 (2026-12-22) - session never lost
+
+- Claude session/transcript/draft/model/scroll persist continuously (atomic + backup) and restore exactly after tab/section switching, WebView reload, app restart and process kill; running work reattaches, never stops on switch. Sessions are deleted only manually. One thinking card per command (cumulative/delta duplicates merged).
+
 ## v3.37 (2026-12-22) - duplicate thinking cards fixed only
 
 OpenCode part.updated (cumulative) and part.delta (same increment) were added together, emitting fragments twice and swallowing the rest. Now tracked separately per part id and prefix-merged; UI dedupes by id+offset and drops an identical duplicate thinking card. No other behaviour change from 3.36.

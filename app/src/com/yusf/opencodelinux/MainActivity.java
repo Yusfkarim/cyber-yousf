@@ -253,6 +253,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 3.38: resume never reloads/clears the Claude WebView;
+        // the page reattaches to its persisted session itself
+        try {
+            if (claudeWebView != null) claudeWebView.onResume();
+        } catch (Exception ignored) { }
         startKeepAlive();
         ensureShizukuReady();
         refreshAccess();
@@ -977,6 +982,23 @@ public class MainActivity extends Activity {
                     if (claudeLoadingView != null)
                         claudeLoadingView.setVisibility(View.GONE);
                 }
+            }
+            @Override
+            public boolean onRenderProcessGone(WebView view,
+                    android.webkit.RenderProcessGoneDetail detail) {
+                // 3.38: renderer death (tab switch / memory) must
+                // not erase the session: reload the chat page,
+                // which rehydrates transcript+draft+live work
+                // from disk and reattaches to the running job
+                log("Claude WebView renderer gone - reloading "
+                        + "persisted session (3.38)");
+                claudePendingUrl = null;
+                loadClaudeWhenReady("http://127.0.0.1:"
+                        + CLAUDE_CHAT_PORT + "/?lang=" + appLang,
+                        CLAUDE_CHAT_PORT, "/health",
+                        "Claude \u062f\u06d5\u0633\u062a \u067e\u06ce "
+                        + "\u062f\u06d5\u06a9\u0627\u062a\u2026");
+                return true;
             }
         });
         // v3.33: copy-answer button bridge. The chat page copies
