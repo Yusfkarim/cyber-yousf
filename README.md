@@ -18,6 +18,10 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.39 (2026-12-22) - no empty thinking cards, bash always shows
+
+- Empty/whitespace/signature-only reasoning parts never render a thinking card (backend emits no empty think, UI creates the card only on visible text, restore drops empty thinking); consecutive reasoning parts merge into one card per command/step, text open by default. Bash/tool cards always render with command, running/done state and expandable output: dedupe only while running, command text always re-sent, history keeps input+output per tool id. All 3.30/3.36/3.37/3.38 fixes kept.
+
 ## v3.38 (2026-12-22) - session never lost
 
 - Claude session/transcript/draft/model/scroll persist continuously (atomic + backup) and restore exactly after tab/section switching, WebView reload, app restart and process kill; running work reattaches, never stops on switch. Sessions are deleted only manually. One thinking card per command (cumulative/delta duplicates merged).

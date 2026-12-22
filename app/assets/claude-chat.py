@@ -1322,8 +1322,9 @@ def parse_stream_line(line, ctx):
                 ctx["think_seq"] = ctx.get("think_seq", 0) + 1
                 ctx["think_id"] = "claude-think-%d" % ctx["think_seq"]
                 ctx["think_off"] = 0
-                out.append({"t": "think", "text": "",
-                            "id": ctx["think_id"], "off": 0})
+                # 3.39: NO empty think event here. An empty /
+                # signature-only thinking block must never create
+                # a card; the first real delta creates it.
             elif b.get("type") == "tool_use":
                 tid = b.get("id") or ("tool-%s" % idx)
                 ctx["tools"][idx] = {"id": tid, "name": b.get("name")}
@@ -1363,6 +1364,7 @@ def parse_stream_line(line, ctx):
             if not isinstance(b, dict):
                 continue
             if b.get("type") == "thinking" and b.get("thinking") \
+                    and b["thinking"].strip() \
                     and not ctx.get("think_partial"):
                 ctx["think_seq"] = ctx.get("think_seq", 0) + 1
                 out.append({"t": "think", "text": b["thinking"],
@@ -1387,6 +1389,10 @@ def parse_stream_line(line, ctx):
             elif b.get("type") == "text" and b.get("text") and not ctx["partial"]:
                 ctx["text"] += b["text"]
                 out.append({"t": "delta", "text": b["text"]})
+        # 3.39: next step starts fresh; a final-only thinking
+        # block after a streamed one is not swallowed.
+        ctx["think_partial"] = False
+        ctx["think_id"] = None
     elif typ == "user":
         msg = obj.get("message") or {}
         content = msg.get("content")
@@ -2312,6 +2318,13 @@ def run_bash_tool(command, emit, tool_id=None, announced=False):
         emit({"t": "tool", "id": tool_id or "bash", "name": "bash",
               "input": redact(json.dumps({"command": command},
                                          ensure_ascii=False))[:2000]})
+    else:
+        # 3.39: bash card must always show its command, even if
+        # the streamed input_json never arrived / was empty.
+        emit({"t": "tool_input", "id": tool_id or "bash",
+              "text": redact(json.dumps({"command": command},
+                                        ensure_ascii=False))[:2000],
+              "replace": True})
     rc = 0
     try:
         os.makedirs(WORK, exist_ok=True)
@@ -2415,6 +2428,10 @@ def run_file_tool(name, args, emit, tool_id=None, announced=False):
     if not announced:
         emit({"t": "tool", "id": tool_id or name, "name": name,
               "input": redact(json.dumps(args, ensure_ascii=False))[:4000]})
+    else:
+        emit({"t": "tool_input", "id": tool_id or name,
+              "text": redact(json.dumps(args, ensure_ascii=False))[:4000],
+              "replace": True})
     try:
         path = _work_path(str(args.get("path") or ""))
         if name == "write_file":
@@ -2551,7 +2568,7 @@ def custom_turn(text, p, model_id, state, emit):
                                 "type": b.get("type"), "id": b.get("id"),
                                 "name": b.get("name"), "json": ""}
                             if b.get("type") == "thinking":
-                                emit({"t": "think", "text": ""})
+                                pass  # 3.39: empty thinking, no card
                             elif b.get("type") == "tool_use":
                                 emit({"t": "tool",
                                       "id": b.get("id") or "tool",
@@ -3382,7 +3399,7 @@ body{background:
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.38</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.39</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -3715,11 +3732,20 @@ function toolKind(name){const n=String(name||'').toLowerCase();
 let lastToolSig='',lastToolId=null;
 function toolBlock(id,name,input){
  id=id||('t'+Math.random());
- if(toolBlocks[id])return toolBlocks[id];
- /* 3.38: same step re-delivered under a new id (identical
-    name+input, consecutive) reuses the one card */
+ if(toolBlocks[id]){const ex=toolBlocks[id];
+  /* 3.39: a placeholder card (input/output arrived first) gets
+     its real name + command when the tool event lands */
+  if(name&&name!=='tool'&&ex.name==='tool'){ex.name=name;
+   const tn=ex.body.querySelector('.tname');
+   if(tn)tn.textContent=name}
+  if(input)toolInput(id,input,true);
+  return ex}
+ /* 3.38/3.39: same step re-delivered under a new id reuses the
+    one card ONLY while it is still running. The same bash
+    command run again after finishing is a new, visible card. */
  const sig=name+'|'+String(input||'');
- if(input&&sig===lastToolSig&&lastToolId&&toolBlocks[lastToolId]){
+ if(input&&sig===lastToolSig&&lastToolId&&toolBlocks[lastToolId]
+    &&!toolBlocks[lastToolId].done){
   toolBlocks[id]=toolBlocks[lastToolId];
   return toolBlocks[id]}
  if(input){lastToolSig=sig;lastToolId=id}
@@ -3788,7 +3814,7 @@ function toolOutput(id,text,err){
   if(lines.length)tb.live.textContent=lines[lines.length-1].slice(0,140)}
  if(err)tb.out.style.color='#e07a5f'}
 function toolDone(id,err){
- const tb=toolBlocks[id];if(!tb)return;
+ const tb=toolBlocks[id];if(!tb)return;tb.done=true;
  if(tb.timer)clearInterval(tb.timer);
  const secs=Math.max(0,Math.round((Date.now()-tb.start)/1000));
  tb.state.innerHTML=(err?ICON.x:ICON.check)+'<span>'+secs+'s</span>';
@@ -3840,47 +3866,65 @@ function segAppend(segs,order,id,off,text,replace){
  if(off+text.length<=cur.length)return;
  segs[id]=cur+text.slice(cur.length-off)}
 function segText(segs,order){return order.map(k=>segs[k]).join('')}
+function thinkVisible(t){
+ return String(t||'').replace(/[\u200b-\u200f\ufeff]/g,'').trim()}
+function thinkCard(){
+ if(thinkBody)return thinkBody;
+ thinkBody=line('think','','');
+ /* 3.39: open by default so real reasoning text is seen, not
+    an empty-looking collapsed header */
+ if(thinkBody._wrap)thinkBody._wrap.classList.add('open');
+ thinkBody.innerHTML='<span class="tprog"></span>'+
+  '<span class="thead" role="button" aria-expanded="true">'+
+  '<span class="ticon">'+ICON.think+'</span>'+
+  '<span class="tlabel">'+esc(L.think||'\u0628\u06cc\u0631\u06a9\u0631\u062f\u0646\u06d5\u0648\u06d5')+
+  '<span class="tdots2"><i></i><i></i><i></i></span></span>'+
+  '<span class="tchev">'+ICON.chev+'</span></span>'+
+  '<div class="ttext" dir="auto"></div>';
+ const tb=thinkBody;
+ tb.querySelector('.thead').onclick=()=>{
+  const open=tb._wrap.classList.toggle('open');
+  tb.querySelector('.thead').setAttribute('aria-expanded',open)};
+ return thinkBody}
 function thinkDelta(text,id,off,replace){
- if(!thinkBody){thinkBody=line('think','','');thinkText='';
-  thinkBody.innerHTML='<span class="tprog"></span>'+
-   '<span class="thead" role="button" aria-expanded="false">'+
-   '<span class="ticon">'+ICON.think+'</span>'+
-   '<span class="tlabel">'+esc(L.think||'بیرکردنەوە')+
-   '<span class="tdots2"><i></i><i></i><i></i></span></span>'+
-   '<span class="tchev">'+ICON.chev+'</span></span>'+
-   '<div class="ttext" dir="auto"></div>';
-  const tb=thinkBody;
-  tb.querySelector('.thead').onclick=()=>{
-   const open=tb._wrap.classList.toggle('open');
-   tb.querySelector('.thead').setAttribute('aria-expanded',open)}}
+ /* 3.39 ROOT FIX: buffer segments first; create the card ONLY
+    when actual reasoning text exists. Empty / whitespace /
+    zero-width parts (DeepSeek signature-only blocks, replayed
+    empty events) render NOTHING. Consecutive parts merge into
+    the one card for this command/step. */
  segAppend(thinkSegs,thinkOrder,id,off,text||'',replace);
  thinkText=dedupeRepeated(segText(thinkSegs,thinkOrder));
+ if(!thinkVisible(thinkText)){
+  if(thinkBody&&thinkBody._wrap)thinkBody._wrap.remove();
+  thinkBody=null;return}
+ thinkCard();
  thinkBody.querySelector('.ttext').textContent=thinkText;
  scrollEnd()}
-function thinkDone(){if(thinkBody){
- thinkText=dedupeRepeated(thinkText);
- thinkBody.querySelector('.ttext').textContent=thinkText;
- const norm=thinkText.trim();
- const last=(lastThinkText||'').trim();
- /* 3.38: ONE thinking card per command. A repeat / prefix /
-    cumulative variant of the previous command thinking merges
-    into that card; different reasoning (next command) keeps
-    its own single card. */
- if(norm&&last&&thinkBody._wrap&&
-    (norm===last||norm.indexOf(last)===0||
-     last.indexOf(norm)===0)){
-  const merged=dedupeRepeated(
-   norm.length>=last.length?norm:last);
-  if(lastThinkBody)lastThinkBody.querySelector('.ttext')
-   .textContent=merged;
-  lastThinkText=merged;
-  thinkBody._wrap.remove();
- }else if(!norm&&thinkBody._wrap){
-  thinkBody._wrap.remove();
- }else{
-  if(norm){lastThinkText=norm;lastThinkBody=thinkBody}
-  if(thinkBody._wrap)thinkBody._wrap.classList.add('done')}
- thinkBody=null;thinkText='';thinkSegs={};thinkOrder=[]}}
+function thinkDone(){
+ const norm=thinkVisible(thinkText);
+ const last=thinkVisible(lastThinkText);
+ if(thinkBody&&norm){
+  thinkText=dedupeRepeated(thinkText);
+  thinkBody.querySelector('.ttext').textContent=thinkText;
+  /* 3.38: ONE thinking card per command. A repeat / prefix /
+     cumulative variant of the previous command thinking merges
+     into that card; different reasoning (next command) keeps
+     its own single card. Tool cards are never touched here. */
+  if(last&&thinkBody._wrap&&
+     (norm===last||norm.indexOf(last)===0||
+      last.indexOf(norm)===0)){
+   const merged=dedupeRepeated(
+    norm.length>=last.length?norm:last);
+   if(lastThinkBody)lastThinkBody.querySelector('.ttext')
+    .textContent=merged;
+   lastThinkText=merged;
+   thinkBody._wrap.remove();
+  }else{
+   lastThinkText=norm;lastThinkBody=thinkBody;
+   if(thinkBody._wrap)thinkBody._wrap.classList.add('done')}}
+ else if(thinkBody&&thinkBody._wrap){
+  thinkBody._wrap.remove()}/* 3.39: empty card never survives */
+ thinkBody=null;thinkText='';thinkSegs={};thinkOrder=[]}
 
 const QL={ku:{q:'پرسیار',send:'وەڵام بنێرە',custom:'وەڵامی خۆت بنووسە…',
   sent:'وەڵامەکە نێردرا ✓',cancel:'هەڵوەشاندنەوە',
@@ -3994,11 +4038,16 @@ function renderHist(hist){
  (hist||[]).forEach(m=>{
   if(m.role==='user')userLine(m);
   else{
-   if(m.think){lastThinkText='';lastThinkBody=null;
+   /* 3.39: restored sessions never resurrect empty thinking */
+   if(m.think&&thinkVisible(m.think)){
+    lastThinkText='';lastThinkBody=null;
     thinkDelta(m.think,'hist-think-'+Math.random(),0);thinkDone()}
-   (m.tools||[]).forEach(t=>{toolBlock(
-     t.id||('hist-'+Math.random()),t.name,t.input);
-    toolDone(t.id,false)});
+   (m.tools||[]).forEach(t=>{
+    if(!t||(!t.name&&!t.input&&!t.output))return;
+    const tid=t.id||('hist-'+Math.random());
+    toolBlock(tid,t.name||'bash',t.input||'');
+    if(t.output)toolOutput(tid,t.output,!!t.is_error);
+    toolDone(tid,!!t.is_error)});
    const b=line('asst','●','',fmt(m.text));
    addCopyBtn(b._wrap,m.text)}});
  if(!(hist||[]).length)line('sys','✻','سڵاو! لە Claude بپرسە — بە کوردی بنووسە. مۆدێل لە سەرەوە هەڵبژێرە؛ مۆدێلە خۆڕاییەکانی OpenCode کراونەتەوە ✓');
@@ -5384,7 +5433,9 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
             try:
                 if ev.get("t") == "ping":
                     return
-                if ev.get("t") == "think" and ev.get("text"):
+                if ev.get("t") == "think" and ev.get("text") \
+                        and ev["text"].strip(" \t\r\n\u200b\ufeff"):
+                    # 3.39: empty/whitespace reasoning never stored
                     t = ev["text"]
                     cur = _cards["think"]
                     if cur and t.startswith(cur):
@@ -5393,30 +5444,67 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
                         _cards["think"] = cur + t
                     _cards["think"] = _dedupe_rep(_cards["think"])
                 if ev.get("t") == "tool":
-                    sig = (ev.get("name"), ev.get("input"))
-                    if not any((x.get("name"), x.get("input")) == sig
-                               or x.get("id") == ev.get("id")
-                               for x in _cards["tools"]):
+                    # 3.39: dedupe by id ONLY. The same bash
+                    # command run again is its own card; name+input
+                    # dedupe swallowed real bash steps.
+                    if not (ev.get("id") and any(
+                            x.get("id") == ev.get("id")
+                            for x in _cards["tools"])):
                         _cards["tools"].append(
                             {"id": ev.get("id"),
-                             "name": ev.get("name"),
-                             "input": ev.get("input") or ""})
+                             "name": ev.get("name") or "tool",
+                             "input": ev.get("input") or "",
+                             "output": ""})
+                if ev.get("t") in ("tool_input", "tool_output",
+                                   "tool_result"):
+                    # 3.39: command text streams in AFTER the tool
+                    # announce; keep updating the stored card so a
+                    # restored bash card shows command + output.
+                    _hit = None
+                    for x in _cards["tools"]:
+                        if ev.get("id") and x.get("id") == ev.get("id"):
+                            _hit = x
+                            break
+                    if _hit is None and ev.get("id"):
+                        _hit = {"id": ev.get("id"), "name": "tool",
+                                "input": "", "output": ""}
+                        _cards["tools"].append(_hit)
+                    if _hit is not None:
+                        if ev["t"] == "tool_input":
+                            if ev.get("replace"):
+                                _hit["input"] = ev.get("text") or ""
+                            else:
+                                _hit["input"] = (_hit.get("input")
+                                                 or "") + \
+                                    (ev.get("text") or "")
+                        elif ev.get("text"):
+                            _hit["output"] = (_hit.get("output")
+                                              or "") + ev["text"]
+                        if ev["t"] == "tool_result":
+                            _hit["is_error"] = bool(
+                                ev.get("is_error"))
                 if ev.get("t") == "done":
                     # thinking/tool cards become part of history:
                     # they survive restart exactly like messages
                     for m in reversed(state.get("history") or []):
                         if m.get("role") == "assistant":
-                            if _cards["think"]:
+                            if _cards["think"].strip():
                                 m["think"] = _cards["think"]
-                            if _cards["tools"]:
-                                m["tools"] = _cards["tools"]
+                            _tools = [x for x in _cards["tools"]
+                                      if x.get("name")
+                                      or x.get("input")
+                                      or x.get("output")]
+                            if _tools:
+                                m["tools"] = _tools
                             break
                     state["live_events"] = []
                     state["live_job_id"] = None
                     state["_live_write"] = True
                     save_state(state)
                     return
-                _live.append(ev)
+                if not (ev.get("t") == "think"
+                        and not (ev.get("text") or "").strip()):
+                    _live.append(ev)  # 3.39: no empty-think replay
                 if ev.get("t") not in ("delta", "think") \
                         or time.time() - _live_last[0] > 0.25:
                     _live_last[0] = time.time()
