@@ -18,6 +18,21 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.36 (2026-12-22) - genuine limit during thinking shows VPN
+- Root cause: OpenCode limit shapes were missed (session.status
+  retry / retry-part error ignored, session.error without
+  sessionID ignored, nested/responseBody error shapes, uncertain
+  words vetoing real quota text, bare 429, limit text in reply),
+  so thinking spun forever and the VPN card never showed.
+- Fix: widened genuine-limit detection (limit evidence wins),
+  every error shape extracted, retry/status/error events stop the
+  turn immediately + abort OpenCode internal retry, 10s watchdog
+  poll of session status/messages (busy keeps waiting, terminal
+  evidence ends it), spinner stops on vpn_alert/done at once.
+- Negatives kept: timeout/kill/empty-without-evidence/overloaded/
+  stream-drop auto-recover silently, NO VPN alert. VPN card,
+  notification, pending work and resume word unchanged.
+
 ## v3.35 (2026-12-22) - Claude never stops
 - Turn decoupled from the WebView/HTTP connection: background job
   worker + persisted per-session queue/pending; disconnect, swipe

@@ -145,26 +145,139 @@ def is_resume_word(text):
     return t in RESUME_WORDS
 
 def is_genuine_oc_limit(msg, status=0, name=""):
-    t = ((msg or "") + " " + (name or "")).lower()
-    uncertain = ("timeout", "timed out", "killed", "empty", "silent",
-                 "no reply", "connection", "econn", "socket", "dropped",
-                 "overloaded", "not running", "background", "abort",
-                 "502", "503", "504", "internal server")
-    if any(k in t for k in uncertain):
-        return False
-    strong = ("rate limit", "rate_limit", "ratelimit",
-              "quota exceeded", "quota_exceeded", "insufficient_quota",
-              "exceeded your current quota", "usage limit reached",
-              "limit reached", "reached your limit",
-              "too many requests", "free usage exceeded",
-              "credits exhausted", "credit balance is too low",
-              "daily limit", "monthly limit")
-    if any(k in t for k in strong):
+    """3.36 widened: ANY real limit evidence counts. Quota/usage/
+    free/daily/credits evidence always wins, even if the same
+    payload also says connection/empty/abort/502 (3.35 veto bug).
+    Rate-limit wording / HTTP 429 from OpenCode is a verified
+    rate limit unless it is really overloaded/timeout/kill.
+    Timeout/kill/empty-without-evidence/overloaded/stream-drop
+    stay uncertain -> auto-recover, NO VPN alert."""
+    raw = ((msg or "") + " " + (name or "")).lower()
+    t = raw.replace("_", " ").replace("-", " ")
+    compact = re.sub(r"[^a-z0-9]", "", raw)
+    try:
+        status = int(status or 0)
+    except Exception:
+        status = 0
+    quota = (
+        "quota exceeded", "quota exhausted", "quota reached",
+        "quota limit", "insufficient quota", "exceeded your quota",
+        "exceeded your current quota", "usage limit", "usage exceeded",
+        "free usage exceeded", "free usage limit", "free tier limit",
+        "free plan limit", "daily limit", "monthly limit",
+        "hourly limit", "weekly limit", "limit reached",
+        "limit exceeded", "reached your limit", "reached the limit",
+        "exceeded your limit", "exceeded the limit",
+        "hit your limit", "hit the limit", "you have reached",
+        "allowance exceeded", "credits exhausted", "credits depleted",
+        "out of credits", "no credits", "insufficient credits",
+        "insufficient balance", "credit balance is too low",
+        "balance is too low", "billing limit", "spending limit",
+        "plan limit", "request limit exceeded", "token limit reached",
+        "tokens per minute", "tokens per day", "requests per minute",
+        "requests per day", "limit resets", "limit will reset",
+        "exhausted your", "quotaexceeded", "insufficientquota",
+        "usagelimit", "limitexceeded", "creditexhausted")
+    if any(k in t or k in compact for k in quota):
+        # 'you have reached' alone is too weak; needs limit/quota
+        if "you have reached" in t and not (
+                "limit" in t or "quota" in t or "maximum" in t):
+            pass
+        else:
+            return True
+    if status == 402 and any(k in t for k in (
+            "quota", "credit", "billing", "limit", "balance",
+            "payment", "plan")):
         return True
-    # 429 counts only with explicit limit/quota wording in payload
-    if status == 429 and ("limit" in t or "quota" in t):
+    if status == 403 and any(k in t for k in (
+            "quota", "limit", "rate", "credit", "usage")):
         return True
+    uncertain = ("timeout", "timed out", "killed", "overloaded",
+                 "overload", "background kill", "was killed")
+    rate = ("rate limit", "ratelimit", "too many requests",
+            "rate exceeded", "request rate", "throttl")
+    if any(k in t or k in compact for k in rate):
+        return not any(k in t for k in uncertain)
+    if status == 429:
+        return not any(k in t for k in uncertain)
+    if "limit" in t and any(k in t for k in (
+            "try again", "reset", "upgrade", "exceeded", "reached",
+            "exhausted", "free", "daily", "monthly")):
+        return not any(k in t for k in uncertain)
     return False
+
+def extract_oc_error(err):
+    """3.36: every OpenCode/provider error shape -> (msg,name,status).
+    Handles err.data.message, err.message, nested error.message,
+    data.responseBody/body JSON strings, statusCode/status/
+    status_code/code, cause chains, plain strings."""
+    msgs, names, status = [], [], [0]
+    def walk(x, depth=0):
+        if depth > 6 or x is None:
+            return
+        if isinstance(x, str):
+            xs = x.strip()
+            if xs.startswith("{") or xs.startswith("["):
+                try:
+                    walk(json.loads(xs), depth + 1)
+                    return
+                except Exception:
+                    pass
+            if xs and xs not in msgs:
+                msgs.append(xs)
+            return
+        if isinstance(x, list):
+            for i in x[:8]:
+                walk(i, depth + 1)
+            return
+        if not isinstance(x, dict):
+            return
+        for k in ("statusCode", "status_code", "status", "code",
+                  "httpStatus", "http_status"):
+            v = x.get(k)
+            if isinstance(v, int) and 100 <= v <= 599 and not status[0]:
+                status[0] = v
+            elif isinstance(v, str) and v.isdigit() and not status[0]:
+                if 100 <= int(v) <= 599:
+                    status[0] = int(v)
+        nm = x.get("name") or x.get("type") or x.get("errorType")
+        if isinstance(nm, str) and nm and nm not in names:
+            names.append(nm)
+        for k in ("message", "detail", "description", "reason",
+                  "error_description", "title"):
+            v = x.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() not in msgs:
+                msgs.append(v.strip())
+        for k in ("data", "error", "cause", "responseBody", "body",
+                  "response", "payload", "info"):
+            if k in x:
+                walk(x.get(k), depth + 1)
+    walk(err)
+    msg = " | ".join(m for m in msgs if m)[:1500]
+    name = " ".join(names)[:200]
+    if not msg:
+        msg = name or "OpenCode error"
+    return msg, name, status[0]
+
+def limit_text_in_reply(text):
+    """Limit wording delivered as the (partial) reply text itself.
+    Short provider-style message, or a limit tail after partial
+    work. A normal long answer discussing limits is not this."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    pats = ("rate limit exceeded", "rate limit reached",
+            "usage limit reached", "usage limit exceeded",
+            "quota exceeded", "free usage exceeded",
+            "too many requests", "limit reached",
+            "reached your limit", "credits exhausted",
+            "insufficient quota", "daily limit", "free tier limit")
+    low = t.lower()
+    if len(t) <= 800 and any(p in low for p in pats):
+        return True
+    tail = low[-400:]
+    return (any(p in tail for p in pats) and any(k in tail for k in (
+        "try again", "reset", "upgrade", "later", "vpn")))
 
 def _handoff_summary(history, pending, reason):
     hist = [m for m in (history or []) if isinstance(m, dict)]
@@ -1328,7 +1441,21 @@ def bridge_turn(text, model_id, state, emit):
     done = threading.Event()
     result = {"text": "", "error": None, "oc_user_msg_id": None,
               "last_activity": time.time(), "saw_event": False,
-              "error_name": "", "error_status": 0}
+              "error_name": "", "error_status": 0,
+              "turn_start": time.time()}
+    def abort_oc():
+        def _a():
+            try:
+                oc_request("/session/%s/abort" % sid, {}, timeout=10)
+            except Exception:
+                pass
+        threading.Thread(target=_a, daemon=True).start()
+    def set_error(err):
+        _m, _n, _st = extract_oc_error(err)
+        result["error"] = redact(_m)[:1500]
+        result["error_name"] = _n
+        result["error_status"] = _st
+        done.set()
     seen_parts = {}
     roles = {}          # messageID -> role (filter out the user echo part)
     part_full = {}      # partID -> [messageID, full text so far, kind]
@@ -1401,14 +1528,8 @@ def bridge_turn(text, model_id, state, emit):
                 for pid in list(part_full):
                     if part_full[pid][0] == info["id"]:
                         emit_part_text(pid)
-                if info.get("error") and info.get("sessionID") == sid:
-                    err = info["error"]
-                    msg = (err.get("data") or {}).get("message") or err.get("name") or "error"
-                    result["error"] = redact(str(msg))[:1000]
-                    result["error_name"] = str(err.get("name") or "")
-                    result["error_status"] = int(
-                        (err.get("data") or {}).get("statusCode") or 0)
-                    done.set()  # 3.27: never wait 900s after an error
+                if info.get("error"):
+                    set_error(info["error"])  # 3.36: any shape, stop now
         elif typ == "message.part.delta":
             if props.get("sessionID") != sid:
                 return
@@ -1446,8 +1567,18 @@ def bridge_turn(text, model_id, state, emit):
                 handle_tool(part)
             elif ptype in ("patch", "subtask", "agent", "retry",
                            "compaction", "snapshot"):
-                if pid in step_seen:
+                if ptype == "retry" and part.get("error"):
+                    # 3.36: OpenCode retries internally on a limit;
+                    # a genuine limit must stop NOW, not spin.
+                    _m, _n, _st = extract_oc_error(part["error"])
+                    if is_genuine_oc_limit(_m, _st, _n):
+                        set_error(part["error"])
+                        abort_oc()
+                        return
+                if pid in step_seen and ptype != "retry":
                     return
+                if ptype == "retry":
+                    step_seen.discard(pid)
                 step_seen.add(pid)
                 if ptype == "patch":
                     files = ", ".join(part.get("files") or [])
@@ -1466,14 +1597,30 @@ def bridge_turn(text, model_id, state, emit):
             elif ptype == "step-start":
                 emit({"t": "step", "text": ""})
         elif typ == "session.error":
-            if props.get("sessionID") == sid:
-                err = props.get("error") or {}
-                msg = (err.get("data") or {}).get("message") or err.get("name") or "OpenCode error"
-                result["error"] = redact(str(msg))[:1000]
-                result["error_name"] = str(err.get("name") or "")
-                result["error_status"] = int(
-                    (err.get("data") or {}).get("statusCode") or 0)
-                done.set()
+            # 3.36: sessionID may be missing; only another
+            # session's error is ignored, never ours.
+            if props.get("sessionID") in (None, sid):
+                set_error(props.get("error") or props)
+        elif typ == "session.status":
+            if props.get("sessionID") in (None, sid):
+                _stt = props.get("status") or {}
+                if isinstance(_stt, str):
+                    _stt = {"type": _stt}
+                _ty = _stt.get("type") or ""
+                if _ty == "retry":
+                    _m = str(_stt.get("message") or "")
+                    _code = _stt.get("statusCode") or _stt.get("status") or 0
+                    if is_genuine_oc_limit(_m, _code, str(_stt.get("name") or "")):
+                        # genuine limit: stop spinner/thinking NOW
+                        set_error({"message": _m or "rate limit",
+                                   "statusCode": _code})
+                        abort_oc()
+                    elif _m:
+                        emit({"t": "wait", "text": redact(_m)[:300]})
+                elif _ty == "idle":
+                    for pid in list(part_full):
+                        emit_part_text(pid, force=True)
+                    done.set()
         elif typ in ("question.asked", "question.v2.asked"):
             if props.get("sessionID") in (None, sid):
                 emit({"t": "question",
@@ -1491,7 +1638,7 @@ def bridge_turn(text, model_id, state, emit):
                       "patterns": props.get("patterns") or [],
                       "metadata": props.get("metadata") or {}})
         elif typ == "session.idle":
-            if props.get("sessionID") == sid:
+            if props.get("sessionID") in (None, sid):
                 for pid in list(part_full):
                     emit_part_text(pid, force=True)
                 done.set()
@@ -1560,13 +1707,24 @@ def bridge_turn(text, model_id, state, emit):
                 state["oc_session_id"] = sid
                 _current["oc_session"] = sid
                 continue
-            state["_last_error"] = (_ebody or ("HTTP %s" % e.code))
-            if classify_limit(state["_last_error"], e.code) != "rollover":
+            _m, _n, _st = extract_oc_error(_ebody)
+            state["_last_error"] = (_m if _ebody else
+                                    ("HTTP %s" % e.code))
+            state["_last_error_name"] = _n
+            state["_last_error_status"] = e.code or _st
+            state["_last_error_kind"] = None
+            if classify_limit(state["_last_error"], e.code) != "rollover" \
+                    and not is_genuine_oc_limit(
+                        state["_last_error"], e.code, _n):
                 emit({"t": "error",
                       "text": "OpenCode هەڵەی دا (HTTP %s) %s"
                               % (e.code, redact(_ebody)[:300])})
             return result["text"]
         except Exception as e:
+            state["_last_error"] = redact(str(e))[:1000]
+            state["_last_error_name"] = ""
+            state["_last_error_status"] = 0
+            state["_last_error_kind"] = "empty"
             emit({"t": "error", "text": "پردی OpenCode هەڵەی دا: " + redact(str(e))[:500]})
             return result["text"]
     # 3.34: no hard total cap and no 180s abort while work runs.
@@ -1574,6 +1732,7 @@ def bridge_turn(text, model_id, state, emit):
     # very long total silence (30 min, backend checked) ends the turn,
     # with a named cause. Heartbeat keeps the UI informed.
     _hb = time.time()
+    _poll_at = time.time()
     while not done.wait(1):
         if _current["stopped"]:
             try:
@@ -1582,6 +1741,54 @@ def bridge_turn(text, model_id, state, emit):
                 pass
             break
         idle = time.time() - result["last_activity"]
+        # 3.36 watchdog: spinner tied to real activity. Every 10s
+        # of silence ask OpenCode directly: retry-with-limit,
+        # message error, completed or idle all END the turn (a
+        # missed SSE terminal event can never spin forever);
+        # busy = real work, keep waiting however long it takes.
+        if idle > 8 and time.time() - _poll_at > 10:
+            _poll_at = time.time()
+            try:
+                _, _sts = oc_request("/session/status", timeout=5)
+                _sv = (_sts or {}).get(sid) if isinstance(_sts, dict) else None
+                if isinstance(_sv, dict) and _sv.get("type") == "retry":
+                    _m = str(_sv.get("message") or "")
+                    _code = _sv.get("statusCode") or _sv.get("status") or 0
+                    if is_genuine_oc_limit(_m, _code):
+                        result["error"] = redact(_m or "rate limit")[:1500]
+                        result["error_status"] = int(_code or 0)
+                        abort_oc()
+                        break
+                _, _msgs = oc_request("/session/%s/message" % sid,
+                                      timeout=5)
+                _terminal = False
+                for _mm in _msgs or []:
+                    _info = _mm.get("info") or {}
+                    if _info.get("role") != "assistant":
+                        continue
+                    _created = ((_info.get("time") or {}).get("created")
+                                or 0) / 1000.0
+                    if _created and _created < result["turn_start"] - 5:
+                        continue
+                    if _info.get("id") == prev_assistant_id:
+                        continue
+                    if _info.get("error"):
+                        _m, _n, _st = extract_oc_error(_info["error"])
+                        result["error"] = redact(_m)[:1500]
+                        result["error_name"] = _n
+                        result["error_status"] = _st
+                        _terminal = True
+                        break
+                    if ((_info.get("time") or {}).get("completed")
+                            or _info.get("finish")):
+                        _terminal = True
+                        break
+                if _terminal:
+                    break
+                if isinstance(_sv, dict) and _sv.get("type") == "idle":
+                    break
+            except Exception:
+                pass
         if idle > 120 and time.time() - _hb > 120:
             _hb = time.time()
             emit({"t": "wait", "text":
@@ -1622,6 +1829,9 @@ def bridge_turn(text, model_id, state, emit):
         # 3.27: limit errors are handled by the caller (stop + new
         # seeded session + ready), not shown as a raw error here
         if classify_limit(result["error"]) != "rollover" and \
+                not is_genuine_oc_limit(result["error"],
+                                        result.get("error_status") or 0,
+                                        result.get("error_name") or "") and \
                 not result["error"].startswith("OpenCode returned"):
             emit({"t": "error", "text": result["error"]})
     # capture the OpenCode user message id (for a true OC revert)
@@ -1655,6 +1865,40 @@ def bridge_turn(text, model_id, state, emit):
                     break
     except Exception:
         pass
+    # 3.36: empty/partial stream whose assistant message carries
+    # info.error, or limit wording as the reply text itself.
+    if (not result["error"] or str(result["error"]).startswith(
+            "OpenCode returned")) and not _current["stopped"]:
+        try:
+            _, _msgs2 = oc_request("/session/%s/message" % sid,
+                                   timeout=10)
+            for _mm in _msgs2 or []:
+                _info = _mm.get("info") or {}
+                if _info.get("role") != "assistant":
+                    continue
+                _created = ((_info.get("time") or {}).get("created")
+                            or 0) / 1000.0
+                if _created and _created < result["turn_start"] - 5:
+                    continue
+                if _info.get("id") == prev_assistant_id:
+                    continue
+                if _info.get("error"):
+                    _m, _n, _st = extract_oc_error(_info["error"])
+                    result["error"] = redact(_m)[:1500]
+                    result["error_name"] = _n
+                    result["error_status"] = _st
+                    state["_last_error"] = result["error"]
+                    state["_last_error_name"] = _n
+                    state["_last_error_status"] = _st
+                    state["_last_error_kind"] = None
+                    break
+        except Exception:
+            pass
+    if not result["error"] and limit_text_in_reply(result["text"]):
+        result["error"] = result["text"].strip()[:1500]
+        state["_last_error"] = result["error"]
+        state["_last_error_name"] = ""
+        state["_last_error_status"] = 0
     state["_oc_user_msg_id"] = result["oc_user_msg_id"]
     state["_oc_session_used"] = sid
     _current["oc_session"] = None
@@ -3028,7 +3272,7 @@ body{background:
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.35</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.36</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -3645,7 +3889,7 @@ async function go(){const text=inp.value.trim();if(!text)return;
      '<span class="stepic">'+ICON.info+'</span><span dir="auto">'+
      esc(ev.text)+'</span>')}
     else if(ev.t==='error'){thinkDone();finishSeg();cur=null;acc='';line('err','●',ev.text)}
-     else if(ev.t==='vpn_alert'){thinkDone();finishSeg();cur=null;acc='';
+     else if(ev.t==='vpn_alert'){thinkDone();finishSeg();cur=null;acc='';stopSpin();setBusy(false);
       vpnCard(ev);
       if(ev.restore_input){inp.value=ev.restore_input;
        inp.style.height='auto'}}
@@ -3657,6 +3901,7 @@ async function go(){const text=inp.value.trim();if(!text)return;
     else if(ev.t==='system'&&ev.model){status.textContent=ev.model;
      var hm=document.getElementById('hdr-model');hm.textContent=ev.model;hm.title=ev.model}
     else if(ev.t==='wait'){status.textContent=ev.text}
+    else if(ev.t==='done'){thinkDone();stopSpin()}
    }}
   thinkDone();finishSeg()}
  catch(e){thinkDone();finishSeg();
@@ -4872,7 +5117,8 @@ def _run_send_turn(text, emit, session_id=None, model_override=None):
                 oc_name = state.pop("_last_error_name", "")
                 oc_status = state.pop("_last_error_status", 0)
                 genuine = is_genuine_oc_limit(oc_err, oc_status,
-                                              oc_name)
+                                              oc_name) or \
+                    limit_text_in_reply(reply)
                 if reply or _current["stopped"] or genuine:
                     break
                 if attempt == 3:
@@ -5111,6 +5357,7 @@ def _run_send_turn(text, emit, session_id=None, model_override=None):
     except Exception as e:
         try:
             emit({"t": "error", "text": redact(str(e))[:500]})
+            emit({"t": "done", "model": None})
         except Exception:
             pass
     finally:
@@ -5124,6 +5371,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.35 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.36 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
