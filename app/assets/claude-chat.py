@@ -39,7 +39,7 @@ OC_BASE = "http://127.0.0.1:%d" % OC_PORT
 
 _lock = threading.Lock()
 _current = {"proc": None, "stopped": False, "oc_session": None,
-            "resp": None}
+            "resp": None, "stopped_job": None}  # 3.40
 _oc_proc = {"proc": None}
 _oc_spawn_lock = threading.Lock()
 _last_models = {"ts": 0, "oc": None, "source": "", "stale": True}
@@ -1851,10 +1851,7 @@ def bridge_turn(text, model_id, state, emit):
     _poll_at = time.time()
     while not done.wait(1):
         if _current["stopped"]:
-            try:
-                oc_request("/session/%s/abort" % sid, {}, timeout=10)
-            except Exception:
-                pass
+            abort_oc()  # 3.40: never block the turn on abort
             break
         idle = time.time() - result["last_activity"]
         # 3.36 watchdog: spinner tied to real activity. Every 10s
@@ -1952,7 +1949,9 @@ def bridge_turn(text, model_id, state, emit):
             emit({"t": "error", "text": result["error"]})
     # capture the OpenCode user message id (for a true OC revert)
     try:
-        _, msgs = oc_request("/session/%s/message" % sid, timeout=30)
+        # 3.40: after stop, done must emit now, not after a fetch
+        _, msgs = (None, []) if _current["stopped"] else \
+            oc_request("/session/%s/message" % sid, timeout=30)
         for m in msgs or []:
             info = m.get("info") or {}
             if info.get("role") == "user":
@@ -3399,7 +3398,7 @@ body{background:
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.39</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.40</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -4086,7 +4085,7 @@ inp.addEventListener('keydown',e=>{
    if(slashItems.length){e.preventDefault();
     pickSlash(slashItems[slashSel]);return}}}
  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();go()}});
-let stopping=false;
+let stopping=false,turnStopped=false;/*3.40*/
 function setBusy(v){busy=v;stopping=false;
  send.classList.toggle('stopmode',v);
  send.classList.remove('stopping');send.disabled=false;
@@ -4094,10 +4093,14 @@ function setBusy(v){busy=v;stopping=false;
  send.title=v?(L.stop||'Stop'):'\u0628\u0646\u06ce\u0631\u06d5';
  send.setAttribute('aria-label',send.title)}
 function stopReq(){if(!busy||stopping)return;stopping=true;
+ turnStopped=true;thinkDone();ctxFinish();stopSpin();
  send.classList.add('stopping');send.innerHTML=ICON.spin;
  send.title=L.stopping||'\u2026';
  status.textContent=L.stopping||'\u2026';
- fetch('/stop',{method:'POST'}).catch(()=>{})}
+ fetch('/stop',{method:'POST'}).then(()=>{
+  setBusy(false);stopSpin();
+  status.textContent=L.stopped||'\u0648\u06d5\u0633\u062a\u06ce\u0646\u0631\u0627';
+  inp.focus()}).catch(()=>{setBusy(false);stopSpin()})}
 send.onclick=()=>{if(busy){stopReq();return}go()};
 send.innerHTML=ICON.send;
 /* 3.38: session never lost. Draft/scroll saved continuously,
@@ -4139,6 +4142,8 @@ function ctxFinish(){if(turnCtx&&turnCtx.cur){
 function ctxClearSeg(){if(turnCtx){turnCtx.cur=null;turnCtx.acc='';
  turnCtx.segs={};turnCtx.order=[]}}
 function handleEv(ev){
+ if(turnStopped&&['think','delta','tool','tool_input',
+  'tool_output','tool_result','wait'].includes(ev.t))return;
  if(!turnCtx)resetTurnCtx(null);
  const revBtn=turnCtx.revBtn;
  if(ev.t==='user'&&ev.id&&revBtn){revBtn.dataset.id=ev.id;
@@ -4181,7 +4186,11 @@ function handleEv(ev){
   var hm=document.getElementById('hdr-model');
   hm.textContent=ev.model;hm.title=ev.model}
  else if(ev.t==='wait'){status.textContent=ev.text}
- else if(ev.t==='done'){thinkDone();stopSpin()}
+ else if(ev.t==='stopped'){turnStopped=true;thinkDone();
+  ctxFinish();stopSpin();setBusy(false);
+  status.textContent=L.stopped||'\u0648\u06d5\u0633\u062a\u06ce\u0646\u0631\u0627'}
+ else if(ev.t==='done'){thinkDone();stopSpin();
+  if(turnStopped)setBusy(false)}
 }
 function replayEvents(events,source){
  const from=replaySeen[source]||0;
@@ -4203,7 +4212,7 @@ async function go(){const text=inp.value.trim();if(!text)return;
  if(text==='/model'){inp.value='';inp.style.height='auto';kbBlur();
   term.scrollTo({top:0,behavior:'smooth'});
   status.textContent='مۆدێل لە سەرەوە هەڵبژێرە ↑';return}
- setBusy(true);streamingActive=true;
+ turnStopped=false;setBusy(true);streamingActive=true;
  inp.value='';inp.style.height='auto';saveUiState();
  const revBtn=userLine({text:text});
  status.textContent=curModel||'…';startSpin();
@@ -4229,7 +4238,7 @@ async function go(){const text=inp.value.trim();if(!text)return;
   inp.value=t;go()}
  if(revBtn.parentElement)revBtn.parentElement.classList.add('show');
  scrollEnd();
- status.textContent='ئامادەیە ✓';kbEndTurn()}
+ status.textContent=turnStopped?(L.stopped||'وەستێنرا'):'ئامادەیە ✓';kbEndTurn()}
 const SLASH=[['/help','Show commands',1],['/clear','New conversation',1],
 ['/model','Choose model',1],['/compact','Compact conversation'],
 ['/cost','Token cost and usage'],['/status','Session status'],
@@ -4481,7 +4490,7 @@ async function jobRecover(){
   /* 3.38: reattach to the SAME running turn: replay every
      event not yet shown, then poll for new ones. Repeated
      tab/section switching lands here and changes nothing. */
-  jobAttached=true;setBusy(true);startSpin();
+  jobAttached=true;turnStopped=false;setBusy(true);startSpin();
   status.textContent='Claude \u0647\u06ce\u0634\u062a\u0627 \u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026';
   if(!turnCtx)resetTurnCtx(null);
   const src='job:'+(j.current_id||'x');
@@ -4860,15 +4869,76 @@ def _job_public(since=0):
                 "events": _job["events"][since:],
                 "event_count": len(_job["events"])}
 
+def _request_stop():
+    """3.40: stop the running turn AND clear this session queue.
+
+    Records the stopped job id so its own start/recovery code can
+    never reset the flag; a later new message is a different job
+    and runs normally. Partial answer/session are untouched."""
+    with _job_lock:
+        cur = _job["current"] or {}
+        sid = cur.get("session_id")
+        before = len(_job["queue"])
+        if sid:
+            _job["queue"] = [q for q in _job["queue"]
+                             if q.get("session_id") != sid]
+        else:
+            _job["queue"] = []
+        cleared = before - len(_job["queue"])
+        _current["stopped"] = True
+        _current["stopped_job"] = cur.get("id")
+        if _job["status"] == "running":
+            _job["events"].append({"t": "stopped"})
+        _job_save_locked()
+    resp = _current.get("resp")
+    if resp is not None:
+        try:
+            resp.fp.raw._sock.shutdown(2)
+        except Exception:
+            pass
+        try:
+            resp.close()
+        except Exception:
+            pass
+    proc = _current.get("proc")
+    if proc is not None:
+        def _kill():
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            time.sleep(2)
+            if proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        threading.Thread(target=_kill, daemon=True).start()
+    oc_sid = _current.get("oc_session")
+    if oc_sid:
+        threading.Thread(target=lambda: _oc_abort(oc_sid),
+                         daemon=True).start()
+    return cleared
+
 def _custom_turn_retry(text, prov, cmodel, state, emit):
     # stream drop / 5xx: silent retry with backoff; limit: no retry
     for attempt in range(4):
+        if _current["stopped"]:  # 3.40
+            return ""
         try:
             return custom_turn(text, prov, cmodel, state, emit)
         except ProvError as e:
             if classify_limit(e.msg, e.status) or attempt == 3 or \
                     e.status not in (0, 502, 503, 504):
                 raise
+            if _current["stopped"]:  # 3.40
+                return ""
             emit({"t": "wait", "text":
                   "\u067e\u06d5\u06cc\u0648\u06d5\u0646\u062f\u06cc\u06cc\u06d5\u06a9\u06d5 \u067e\u0686\u0695\u0627\u060c \u0628\u06d5\u062e\u06c6\u06a9\u0627\u0631 \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u062f\u06d5\u0628\u0645\u2026"})
             time.sleep(3 * (attempt + 1))
@@ -5304,30 +5374,9 @@ class H(BaseHTTPRequestHandler):
                 _lock.release()
             return
         if self.path == "/stop":
-            _current["stopped"] = True
-            resp = _current.get("resp")
-            if resp is not None:
-                # custom provider: shut the upstream socket down so
-                # the blocked stream read aborts immediately
-                try:
-                    sock = resp.fp.raw._sock
-                    sock.shutdown(2)
-                except Exception:
-                    pass
-                try: resp.close()
-                except Exception: pass
-            p = _current.get("proc")
-            if p is not None:
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                except Exception:
-                    try: p.terminate()
-                    except Exception: pass
-            sid = _current.get("oc_session")
-            if sid:
-                threading.Thread(target=lambda: _oc_abort(sid),
-                                 daemon=True).start()
-            self._send(200, '{"ok":true}')
+            cleared = _request_stop()  # 3.40
+            self._send(200, json.dumps(
+                {"ok": True, "cleared_queue": cleared}))
             return
         if self.path == "/queue":
             try:
@@ -5514,6 +5563,11 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
                     save_state(state)
             except Exception:
                 pass
+        if job_id and _current.get("stopped_job") == job_id:
+            # 3.40: stop was pressed for THIS job before it ran
+            emit({"t": "error", "text": "\u0648\u06d5\u0633\u062a\u06ce\u0646\u0631\u0627 \u25a0"})
+            emit({"t": "done", "model": model_override})
+            return
         model = model_override or state.get("model") or "gpt-6.1-sol"
         state["model"] = model
         # 3.35 resume: «بەردەوام بە» in the SAME session resumes the
@@ -5541,7 +5595,9 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
                 emit({"t": "done", "session_id": None,
                       "model": model})
                 return
-        _current["stopped"] = False
+        if _current.get("stopped_job") != job_id:
+            _current["stopped"] = False  # 3.40: new job only
+            _current["stopped_job"] = None
         _current["resp"] = None
         # kill/recovery: same job re-runs - reuse its user entry
         user_entry = None
@@ -5756,7 +5812,7 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
             elif cont:
                 cmd.append("--continue")
             cmd.append(prompt_text)
-            _current["stopped"] = False
+            # 3.40: never erase a stop between recovery attempts
             proc = subprocess.Popen(
                 cmd, cwd=WORK, env=wrapper_env(), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -5887,6 +5943,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.37 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.40 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
