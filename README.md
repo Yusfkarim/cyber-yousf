@@ -18,6 +18,19 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.33 (2026-12-22) - copy button under each Claude answer
+- Small neat pill under every completed AI answer in Claude Code
+  chat (terracotta/cream on warm charcoal, inline SVG copy icon,
+  label in the app language ku/ar/en): one tap copies ONLY the
+  exact answer text itself - line breaks and markdown as
+  written - never thinking, tool cards or UI labels. The label
+  briefly changes to "copied" in the app language. Works for
+  streamed answers (button appears when the answer segment
+  finishes) and restored/history answers. Copy goes through a
+  native CyberCopy bridge (ClipboardManager) with clipboard-API
+  and textarea fallbacks. Streaming, scroll buttons, sessions
+  and question cards unchanged.
+
 ## v3.28 (2026-12-22) - scroll buttons
 - Two small translucent round buttons on the right side near the
   bottom of the Claude chat (and sessions list): chevron up

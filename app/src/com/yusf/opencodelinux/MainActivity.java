@@ -24,6 +24,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -728,6 +729,23 @@ public class MainActivity extends Activity {
                 }
             }
         });
+        // v3.33: copy-answer button bridge. The chat page copies
+        // ONLY the exact answer text through here (ClipboardManager
+        // is reliable on the phone; the WebView clipboard API on
+        // http://127.0.0.1 is not guaranteed).
+        claudeWebView.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void copy(String text) {
+                if (text == null) return;
+                ui.post(() -> {
+                    ClipboardManager cm = (ClipboardManager)
+                            getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(
+                            android.content.ClipData.newPlainText(
+                                    "Cyber Yousf answer", text));
+                });
+            }
+        }, "CyberCopy");
         claudeWebView.setWebChromeClient(new WebChromeClient());
         FrameLayout claudeFrame = new FrameLayout(this);
         claudeFrame.setLayoutParams(new LinearLayout.LayoutParams(

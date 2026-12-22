@@ -2753,6 +2753,20 @@ body{background:radial-gradient(130% 55% at 50% -8%,#20150e 0%,#0c0c0c 58%)}
 .revbtn svg{width:15px;height:15px;flex:none}
 .revbtn:active{transform:scale(.95);background:#38220f;border-color:#d97757}
 .revbtn:disabled{opacity:.35}
+.copyrow{display:flex;justify-content:flex-start;margin:2px 2px 8px;
+ padding-inline-start:31px;animation:cyrev .32s cubic-bezier(.2,.9,.3,1.2)}
+.copybtn{display:inline-flex;align-items:center;gap:6px;
+ background:linear-gradient(180deg,#261b12,#171210);
+ border:1px solid #4a3423;color:#f0c9b4;border-radius:999px;
+ padding:5px 13px;font-size:13.5px;line-height:1.5;cursor:pointer;
+ font-family:inherit;box-shadow:0 4px 14px rgba(0,0,0,.4),
+ inset 0 1px 0 rgba(255,255,255,.05);
+ transition:transform .15s ease,background .18s ease,border-color .18s ease}
+.copybtn svg{width:14px;height:14px;flex:none;color:#d97757}
+.copybtn:active{transform:scale(.95);background:#38220f;border-color:#d97757}
+.copybtn.done{border-color:#7a9a5b;color:#cfe3b8}
+.copybtn.done svg{color:#a3c585}
+@media (prefers-reduced-motion:reduce){.copyrow{animation:none}}
 #promptwrap{padding:8px 12px 4px}
 #promptbox{border-radius:18px;padding:9px 10px 9px 15px;gap:11px;
  background:linear-gradient(180deg,#171412,#0f0e0d);border:1px solid #3a332e;
@@ -2974,21 +2988,21 @@ const L={
   revText:'ئەم پەیامە و هەموو ئەوەی دوای دێت لە دانیشتنەکە دەسڕدرێتەوە و دەگەڕێیتەوە بۆ پێش ئەم پەیامە، وەک OpenCode. دەقی پەیامەکە دەگەڕێتەوە ناو بۆکسی نووسین بۆ دەستکاری و ناردنەوە.',
   cancel:'هەڵوەشاندنەوە',revOk:'بەڵێ، بگەڕێوە ➥',
   revDone:'گەڕایتەوە بۆ پێش پەیامەکە ➥ دەقەکە لە بۆکسی نووسینە',
-  running:'کاردەکات…'},
+  running:'کاردەکات…',copy:'کۆپیکردنی وەڵام',copied:'کۆپی کرا ✓'},
  ar:{stop:'■ إيقاف',stopping:'جارٍ الإيقاف…',stopped:'تم الإيقاف ■',
   think:'التفكير',revert:'الرجوع إلى ما قبل هذه الرسالة',
   revTitle:'➥ الرجوع إلى هذه الرسالة؟',
   revText:'ستُحذف هذه الرسالة وكل ما بعدها من الجلسة وستعود إلى ما قبلها، مثل OpenCode. سيعود نص الرسالة إلى مربع الكتابة للتعديل وإعادة الإرسال.',
   cancel:'إلغاء',revOk:'نعم، ارجع ➥',
   revDone:'رجعت إلى ما قبل الرسالة ➥ النص في مربع الكتابة',
-  running:'يعمل…'},
+  running:'يعمل…',copy:'نسخ الرد',copied:'تم النسخ ✓'},
  en:{stop:'■ Stop',stopping:'Stopping…',stopped:'Stopped ■',
   think:'Thinking',revert:'Revert to before this message',
   revTitle:'➥ Revert to this message?',
   revText:'This message and everything after it will be removed from the session and you will go back to before it, like OpenCode. The message text returns to the writing box for editing and resending.',
   cancel:'Cancel',revOk:'Yes, revert ➥',
   revDone:'Reverted to before the message ➥ text is in the writing box',
-  running:'Running…'}}[LANG]||{};
+  running:'Running…',copy:'Copy answer',copied:'Copied ✓'}}[LANG]||{};
 
 /* 3.24 i18n: each language fully itself (proper names kept) */
 const I18N={
@@ -3111,6 +3125,40 @@ function line(cls,mark,text,html){
  if(html)b.innerHTML=html;else b.textContent=text;
  d.appendChild(mk);d.appendChild(b);chat.appendChild(d);
  b._wrap=d;scrollEnd();return b}
+/* 3.33: copy button under each completed AI answer. Copies ONLY
+   the exact raw answer text of that message segment (line breaks
+   and markdown preserved) - never thinking, tool cards or labels. */
+function addCopyBtn(wrap,text){
+ if(!wrap||!text||!String(text).trim()||wrap._copyDone)return;
+ wrap._copyDone=true;
+ const row=document.createElement('div');row.className='copyrow';
+ const btn=document.createElement('button');btn.className='copybtn';
+ btn.type='button';
+ btn.innerHTML=ICON.copy+'<span></span>';
+ const lab=btn.querySelector('span');
+ lab.textContent=L.copy||'Copy answer';
+ btn.title=L.copy||'Copy answer';
+ btn.setAttribute('aria-label',btn.title);
+ let timer=0;
+ btn.onclick=async()=>{
+  const t=String(text);let ok=false;
+  try{if(window.CyberCopy&&CyberCopy.copy){CyberCopy.copy(t);ok=true}}
+  catch(e){}
+  if(!ok){try{await navigator.clipboard.writeText(t);ok=true}catch(e){}}
+  if(!ok){try{const ta=document.createElement('textarea');
+   ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
+   document.body.appendChild(ta);ta.focus();ta.select();
+   ok=document.execCommand('copy');ta.remove()}catch(e){}}
+  if(ok){btn.classList.add('done');
+   btn.innerHTML=ICON.check+'<span></span>';
+   btn.querySelector('span').textContent=L.copied||'Copied \u2713';
+   clearTimeout(timer);
+   timer=setTimeout(()=>{btn.classList.remove('done');
+    btn.innerHTML=ICON.copy+'<span></span>';
+    btn.querySelector('span').textContent=L.copy||'Copy answer'},1600)}};
+ row.appendChild(btn);
+ if(wrap.after)wrap.after(row);else chat.appendChild(row);
+ return btn}
 function userLine(m){
  const b=line('userline','>',m.text);
  const row=document.createElement('div');
@@ -3193,6 +3241,7 @@ const ICON={
  send:_svg('<path d="M12 19V5"/><path d="M5 12l7-7 7 7"/>'),
  stop:'<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'+'<rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>',
  chev:_svg('<path d="M6 9l6 6 6-6"/>'),
+ copy:_svg('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
  revert:_svg('<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>')};
 const toolBlocks={};
 function toolKind(name){const n=String(name||'').toLowerCase();
@@ -3407,7 +3456,7 @@ function renderHist(hist){
  chat.innerHTML='';
  (hist||[]).forEach(m=>{
   if(m.role==='user')userLine(m);
-  else line('asst','●','',fmt(m.text))});
+  else{const b=line('asst','●','',fmt(m.text));addCopyBtn(b._wrap,m.text)}});
  if(!(hist||[]).length)line('sys','✻','سڵاو! لە Claude بپرسە — بە کوردی بنووسە. مۆدێل لە سەرەوە هەڵبژێرە؛ مۆدێلە خۆڕاییەکانی OpenCode کراونەتەوە ✓');
  scrollEnd()}
 async function hist(){try{const r=await fetch('/history');const j=await r.json();
@@ -3457,6 +3506,7 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
  status.textContent=curModel||'…';startSpin();
  let cur=null,acc='';
  const ensure=()=>{if(!cur){cur=line('asst streaming','●','')}return cur};
+ const finishSeg=()=>{if(cur){cur.innerHTML=fmt(acc);if(cur._wrap){cur._wrap.classList.remove('streaming');addCopyBtn(cur._wrap,acc)}}};
  try{const r=await fetch('/send',{method:'POST',
    headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});
   const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
@@ -3468,7 +3518,7 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
     else if(ev.t==='think'){thinkDelta(ev.text||'')}
     else if(ev.t==='delta'){thinkDone();acc+=ev.text;
      ensure().innerHTML=fmt(acc);scrollEnd()}
-    else if(ev.t==='tool'){thinkDone();
+    else if(ev.t==='tool'){thinkDone();finishSeg();
      toolBlock(ev.id,ev.name,ev.input);cur=null;acc=''}
     else if(ev.t==='tool_input'){toolInput(ev.id,ev.text||'',ev.replace)}
     else if(ev.t==='tool_input_done'){}
@@ -3476,15 +3526,15 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
     else if(ev.t==='tool_result'){thinkDone();
      if(ev.text)toolOutput(ev.id,ev.text,ev.is_error);
      else if(ev.is_error)toolOutput(ev.id,'',true);
-     toolDone(ev.id,ev.is_error);cur=null;acc=''}
-    else if(ev.t==='question'){thinkDone();
+     toolDone(ev.id,ev.is_error);finishSeg();cur=null;acc=''}
+    else if(ev.t==='question'){thinkDone();finishSeg();
      questionCard(ev.id,ev.questions,'oc');cur=null;acc=''}
     else if(ev.t==='permission'){thinkDone();permissionCard(ev)}
     else if(ev.t==='question_done'){}
     else if(ev.t==='step'){if(ev.text)line('step','','',
      '<span class="stepic">'+ICON.info+'</span><span dir="auto">'+
      esc(ev.text)+'</span>')}
-    else if(ev.t==='error'){thinkDone();line('err','●',ev.text)}
+    else if(ev.t==='error'){thinkDone();finishSeg();cur=null;acc='';line('err','●',ev.text)}
     else if(ev.t==='notice'){thinkDone();line('sys','✻',ev.text);
      if(ev.restore_input){const inp=document.getElementById('inp');
       if(inp&&!inp.value)inp.value=ev.restore_input}}
@@ -3492,8 +3542,8 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
      var hm=document.getElementById('hdr-model');hm.textContent=ev.model;hm.title=ev.model}
     else if(ev.t==='wait'){status.textContent=ev.text}
    }}
-  thinkDone();if(cur){cur.innerHTML=fmt(acc);if(cur._wrap)cur._wrap.classList.remove('streaming')}}
- catch(e){thinkDone();line('err','●','هەڵە: '+e)}
+  thinkDone();finishSeg()}
+ catch(e){thinkDone();finishSeg();line('err','●','هەڵە: '+e)}
  setBusy(false);stopSpin();
  if(pendingAnswer){const t=pendingAnswer;pendingAnswer=null;
   inp.value=t;go()}
