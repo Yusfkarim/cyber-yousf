@@ -1287,7 +1287,12 @@ def parse_stream_line(line, ctx):
             b = ev.get("content_block") or {}
             if b.get("type") == "thinking":
                 ctx["think_partial"] = True
-                out.append({"t": "think", "text": ""})
+                # 3.37: id+offset so the UI can dedupe this block
+                ctx["think_seq"] = ctx.get("think_seq", 0) + 1
+                ctx["think_id"] = "claude-think-%d" % ctx["think_seq"]
+                ctx["think_off"] = 0
+                out.append({"t": "think", "text": "",
+                            "id": ctx["think_id"], "off": 0})
             elif b.get("type") == "tool_use":
                 tid = b.get("id") or ("tool-%s" % idx)
                 ctx["tools"][idx] = {"id": tid, "name": b.get("name")}
@@ -1302,7 +1307,15 @@ def parse_stream_line(line, ctx):
                 out.append({"t": "delta", "text": d["text"]})
             elif d.get("type") == "thinking_delta" and d.get("thinking"):
                 ctx["think_partial"] = True
-                out.append({"t": "think", "text": d["thinking"]})
+                if not ctx.get("think_id"):
+                    ctx["think_seq"] = ctx.get("think_seq", 0) + 1
+                    ctx["think_id"] = "claude-think-%d" % ctx["think_seq"]
+                    ctx["think_off"] = 0
+                out.append({"t": "think", "text": d["thinking"],
+                            "id": ctx["think_id"],
+                            "off": ctx.get("think_off", 0)})
+                ctx["think_off"] = ctx.get("think_off", 0) + \
+                    len(d["thinking"])
             elif d.get("type") == "input_json_delta":
                 tool = ctx["tools"].get(idx) or {}
                 if d.get("partial_json"):
@@ -1320,7 +1333,10 @@ def parse_stream_line(line, ctx):
                 continue
             if b.get("type") == "thinking" and b.get("thinking") \
                     and not ctx.get("think_partial"):
-                out.append({"t": "think", "text": b["thinking"]})
+                ctx["think_seq"] = ctx.get("think_seq", 0) + 1
+                out.append({"t": "think", "text": b["thinking"],
+                            "id": "claude-think-%d" % ctx["think_seq"],
+                            "off": 0})
             elif b.get("type") == "tool_use":
                 tid = b.get("id") or "tool"
                 inp = redact(json.dumps(b.get("input") or {},
@@ -1456,30 +1472,71 @@ def bridge_turn(text, model_id, state, emit):
         result["error_name"] = _n
         result["error_status"] = _st
         done.set()
-    seen_parts = {}
     roles = {}          # messageID -> role (filter out the user echo part)
-    part_full = {}      # partID -> [messageID, full text so far, kind]
+    # 3.37 dedupe: partID -> {mid, kind, known, upd, delta_acc,
+    # seen, replay, replay_seen}. upd = cumulative text from
+    # message.part.updated, delta_acc = concatenated
+    # message.part.delta increments. They describe the SAME text,
+    # so they must never be added together (3.36 did exactly
+    # that: fragment emitted twice, then divergence swallowed
+    # the rest). full text = prefix-merge of the two.
+    part_full = {}
     tool_out_seen = {}  # partID -> output already streamed
     tool_in_seen = {}   # partID -> input JSON already shown
     tool_done = set()
     step_seen = set()
+    _part_lock = threading.Lock()
+    def _part(pid, mid=None):
+        p = part_full.get(pid)
+        if p is None:
+            p = {"mid": mid, "kind": "text", "known": False,
+                 "upd": "", "delta_acc": "", "seen": "",
+                 "replay": False, "replay_seen": 0}
+            part_full[pid] = p
+        elif mid:
+            p["mid"] = mid
+        return p
+    def _merged(p):
+        upd, acc = p["upd"], p["delta_acc"]
+        if upd.startswith(acc):
+            return upd
+        if acc.startswith(upd):
+            return acc
+        return upd  # diverged: updated text is authoritative
     def emit_part_text(pid, force=False):
-        mid, full, kind, known = part_full.get(
-            pid, (None, "", "text", True))
-        if not known and not force:
+        p = part_full.get(pid)
+        if p is None:
+            return
+        if not p["known"] and not force:
             return  # 3.29: delta arrived before part type known;
             # hold it so reasoning never leaks as a chat message
-        if roles.get(mid) != "assistant":
+        if roles.get(p["mid"]) != "assistant":
             return
-        prev = seen_parts.get(pid, "")
+        full = _merged(p)
+        prev = p["seen"]
         if full.startswith(prev) and len(full) > len(prev):
             chunk = full[len(prev):]
-            seen_parts[pid] = full
-            if kind == "reasoning":
-                emit({"t": "think", "text": chunk})
+            p["seen"] = full
+            if p["kind"] == "reasoning":
+                emit({"t": "think", "text": chunk, "id": pid,
+                      "off": len(prev)})
             else:
                 result["text"] += chunk
-                emit({"t": "delta", "text": chunk})
+                emit({"t": "delta", "text": chunk, "id": pid,
+                      "off": len(prev)})
+        elif prev and not prev.startswith(full) and \
+                not full.startswith(prev):
+            # diverged from what was already shown (duplicated
+            # deltas): correct this part to the authoritative
+            # full text; the UI swaps only this part segment
+            p["seen"] = full
+            p["delta_acc"] = full
+            if p["kind"] == "reasoning":
+                emit({"t": "think", "text": full, "id": pid,
+                      "off": 0, "replace": True})
+            else:
+                emit({"t": "delta", "text": full, "id": pid,
+                      "off": 0, "replace": True})
     def handle_tool(part):
         if (part.get("tool") or "") in ("question", "AskUserQuestion"):
             return  # 3.29: rendered as tappable question card
@@ -1525,9 +1582,10 @@ def bridge_turn(text, model_id, state, emit):
                 return  # 3.35: another session, never mix
             if info.get("sessionID") == sid and info.get("id"):
                 roles[info["id"]] = info.get("role")
-                for pid in list(part_full):
-                    if part_full[pid][0] == info["id"]:
-                        emit_part_text(pid)
+                with _part_lock:
+                    for pid in list(part_full):
+                        if part_full[pid]["mid"] == info["id"]:
+                            emit_part_text(pid)
                 if info.get("error"):
                     set_error(info["error"])  # 3.36: any shape, stop now
         elif typ == "message.part.delta":
@@ -1537,12 +1595,14 @@ def bridge_turn(text, model_id, state, emit):
             mid = props.get("messageID")
             if props.get("field") != "text" or not props.get("delta"):
                 return
-            cur = part_full.get(pid)
-            if cur is None:
-                part_full[pid] = [mid, props["delta"], "text", False]
-            else:
-                cur[1] += props["delta"]
-            emit_part_text(pid)
+            with _part_lock:
+                p = _part(pid, mid)
+                if p["replay"]:
+                    # 3.37: replayed stream; the authoritative
+                    # updated text will deliver anything new
+                    return
+                p["delta_acc"] += props["delta"]
+                emit_part_text(pid)
         elif typ == "message.part.updated":
             part = props.get("part") or {}
             if part.get("sessionID") != sid:
@@ -1555,12 +1615,29 @@ def bridge_turn(text, model_id, state, emit):
                         result["oc_user_msg_id"] = part.get("messageID")
                     return
                 kind = "reasoning" if ptype == "reasoning" else "text"
-                prev = part_full.get(pid)
                 full = part.get("text") or ""
-                if prev and len(prev[1]) > len(full):
-                    full = prev[1]
-                part_full[pid] = [part.get("messageID"), full, kind, True]
-                emit_part_text(pid)
+                with _part_lock:
+                    p = _part(pid, part.get("messageID"))
+                    p["kind"] = kind
+                    p["known"] = True
+                    seen = p["seen"]
+                    if seen and len(full) < len(seen) and \
+                            seen.startswith(full):
+                        # 3.37: stale/replayed snapshot of text
+                        # already shown; hold deltas until the
+                        # updated text catches up past it
+                        p["replay"] = True
+                        p["replay_seen"] = len(seen)
+                        return
+                    if p["replay"] and len(full) <= p["replay_seen"] \
+                            and seen.startswith(full):
+                        return
+                    p["replay"] = False
+                    p["upd"] = full
+                    if not full.startswith(p["delta_acc"]) and \
+                            not p["delta_acc"].startswith(full):
+                        p["delta_acc"] = full  # resync to authority
+                    emit_part_text(pid)
             elif ptype == "tool":
                 if roles.get(part.get("messageID")) == "user":
                     return
@@ -1618,8 +1695,9 @@ def bridge_turn(text, model_id, state, emit):
                     elif _m:
                         emit({"t": "wait", "text": redact(_m)[:300]})
                 elif _ty == "idle":
-                    for pid in list(part_full):
-                        emit_part_text(pid, force=True)
+                    with _part_lock:
+                        for pid in list(part_full):
+                            emit_part_text(pid, force=True)
                     done.set()
         elif typ in ("question.asked", "question.v2.asked"):
             if props.get("sessionID") in (None, sid):
@@ -1639,8 +1717,9 @@ def bridge_turn(text, model_id, state, emit):
                       "metadata": props.get("metadata") or {}})
         elif typ == "session.idle":
             if props.get("sessionID") in (None, sid):
-                for pid in list(part_full):
-                    emit_part_text(pid, force=True)
+                with _part_lock:
+                    for pid in list(part_full):
+                        emit_part_text(pid, force=True)
                 done.set()
     def event_loop():
         # 3.34: a dropped SSE stream (background freeze, backend
@@ -3272,7 +3351,7 @@ body{background:
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.36</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.37</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -3677,8 +3756,22 @@ function toolDone(id,err){
  tb.state.className='tstate '+(err?'bad':'ok');
  tb.live.textContent='';
  if(tb.body._wrap)tb.body._wrap.classList.add(err?'errd':'done')}
-let thinkBody=null,thinkText='';
-function thinkDelta(text){
+let thinkBody=null,thinkText='',thinkSegs={},thinkOrder=[],
+ lastThinkText='';
+/* 3.37 dedupe: chunks carry part id+offset; a chunk already
+   received for that id is dropped, overlap trimmed, replace
+   swaps that part segment. Id-less chunks append as before. */
+function segAppend(segs,order,id,off,text,replace){
+ if(!id){if(!segs.__anon){segs.__anon='';order.push('__anon')}
+  segs.__anon+=text;return}
+ if(!(id in segs)){segs[id]='';order.push(id)}
+ if(replace){segs[id]=text;return}
+ const cur=segs[id];
+ if(off==null||off>=cur.length){segs[id]=cur+text;return}
+ if(off+text.length<=cur.length)return;
+ segs[id]=cur+text.slice(cur.length-off)}
+function segText(segs,order){return order.map(k=>segs[k]).join('')}
+function thinkDelta(text,id,off,replace){
  if(!thinkBody){thinkBody=line('think','','');thinkText='';
   thinkBody.innerHTML='<span class="tprog"></span>'+
    '<span class="thead" role="button" aria-expanded="false">'+
@@ -3691,13 +3784,20 @@ function thinkDelta(text){
   tb.querySelector('.thead').onclick=()=>{
    const open=tb._wrap.classList.toggle('open');
    tb.querySelector('.thead').setAttribute('aria-expanded',open)}}
- thinkText+=text;
+ segAppend(thinkSegs,thinkOrder,id,off,text||'',replace);
+ thinkText=segText(thinkSegs,thinkOrder);
  thinkBody.querySelector('.ttext').textContent=thinkText;
  scrollEnd()}
 function thinkDone(){if(thinkBody){
  thinkBody.querySelector('.ttext').textContent=thinkText;
- if(thinkBody._wrap)thinkBody._wrap.classList.add('done');
- thinkBody=null;thinkText=''}}
+ const norm=thinkText.trim();
+ if(norm&&norm===lastThinkText&&thinkBody._wrap){
+  /* 3.37: identical duplicate thinking card: keep one only */
+  thinkBody._wrap.remove();
+ }else{
+  if(norm)lastThinkText=norm;
+  if(thinkBody._wrap)thinkBody._wrap.classList.add('done')}
+ thinkBody=null;thinkText='';thinkSegs={};thinkOrder=[]}}
 
 const QL={ku:{q:'پرسیار',send:'وەڵام بنێرە',custom:'وەڵامی خۆت بنووسە…',
   sent:'وەڵامەکە نێردرا ✓',cancel:'هەڵوەشاندنەوە',
@@ -3858,7 +3958,7 @@ async function go(){const text=inp.value.trim();if(!text)return;
  inp.value='';inp.style.height='auto';
  const revBtn=userLine({text:text});
  status.textContent=curModel||'…';startSpin();
- let cur=null,acc='';
+ let cur=null,acc='',accSegs={},accOrder=[];lastThinkText='';
  const ensure=()=>{if(!cur){cur=line('asst streaming','●','')}return cur};
  const finishSeg=()=>{if(cur){cur.innerHTML=fmt(acc);if(cur._wrap){cur._wrap.classList.remove('streaming');addCopyBtn(cur._wrap,acc)}}};
  try{const r=await fetch('/send',{method:'POST',
@@ -3869,27 +3969,30 @@ async function go(){const text=inp.value.trim();if(!text)return;
    while((i=buf.indexOf('\n'))>=0){const l=buf.slice(0,i);buf=buf.slice(i+1);
     if(!l.trim())continue;let ev;try{ev=JSON.parse(l)}catch(e){continue}
     if(ev.t==='user'&&ev.id){revBtn.dataset.id=ev.id;revBtn.disabled=false}
-    else if(ev.t==='think'){thinkDelta(ev.text||'')}
-    else if(ev.t==='delta'){thinkDone();acc+=ev.text;
+    else if(ev.t==='think'){thinkDelta(ev.text||'',ev.id,ev.off,
+     ev.replace)}
+    else if(ev.t==='delta'){thinkDone();
+     segAppend(accSegs,accOrder,ev.id,ev.off,ev.text||'',ev.replace);
+     acc=segText(accSegs,accOrder);
      ensure().innerHTML=fmt(acc);scrollEnd()}
     else if(ev.t==='tool'){thinkDone();finishSeg();
-     toolBlock(ev.id,ev.name,ev.input);cur=null;acc=''}
+     toolBlock(ev.id,ev.name,ev.input);cur=null;acc='';accSegs={};accOrder=[]}
     else if(ev.t==='tool_input'){toolInput(ev.id,ev.text||'',ev.replace)}
     else if(ev.t==='tool_input_done'){}
     else if(ev.t==='tool_output'){toolOutput(ev.id,ev.text||'',false)}
     else if(ev.t==='tool_result'){thinkDone();
      if(ev.text)toolOutput(ev.id,ev.text,ev.is_error);
      else if(ev.is_error)toolOutput(ev.id,'',true);
-     toolDone(ev.id,ev.is_error);finishSeg();cur=null;acc=''}
+     toolDone(ev.id,ev.is_error);finishSeg();cur=null;acc='';accSegs={};accOrder=[]}
     else if(ev.t==='question'){thinkDone();finishSeg();
-     questionCard(ev.id,ev.questions,'oc');cur=null;acc=''}
+     questionCard(ev.id,ev.questions,'oc');cur=null;acc='';accSegs={};accOrder=[]}
     else if(ev.t==='permission'){thinkDone();permissionCard(ev)}
     else if(ev.t==='question_done'){}
     else if(ev.t==='step'){if(ev.text)line('step','','',
      '<span class="stepic">'+ICON.info+'</span><span dir="auto">'+
      esc(ev.text)+'</span>')}
-    else if(ev.t==='error'){thinkDone();finishSeg();cur=null;acc='';line('err','●',ev.text)}
-     else if(ev.t==='vpn_alert'){thinkDone();finishSeg();cur=null;acc='';stopSpin();setBusy(false);
+    else if(ev.t==='error'){thinkDone();finishSeg();cur=null;acc='';accSegs={};accOrder=[];line('err','●',ev.text)}
+     else if(ev.t==='vpn_alert'){thinkDone();finishSeg();cur=null;acc='';accSegs={};accOrder=[];stopSpin();setBusy(false);
       vpnCard(ev);
       if(ev.restore_input){inp.value=ev.restore_input;
        inp.style.height='auto'}}
@@ -5371,6 +5474,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.36 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.37 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

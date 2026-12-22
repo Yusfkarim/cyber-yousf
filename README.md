@@ -18,6 +18,10 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.37 (2026-12-22) - duplicate thinking cards fixed only
+
+OpenCode part.updated (cumulative) and part.delta (same increment) were added together, emitting fragments twice and swallowing the rest. Now tracked separately per part id and prefix-merged; UI dedupes by id+offset and drops an identical duplicate thinking card. No other behaviour change from 3.36.
+
 ## v3.36 (2026-12-22) - genuine limit during thinking shows VPN
 - Root cause: OpenCode limit shapes were missed (session.status
   retry / retry-part error ignored, session.error without
