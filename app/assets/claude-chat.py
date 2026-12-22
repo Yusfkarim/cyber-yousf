@@ -1495,7 +1495,21 @@ def bridge_turn(text, model_id, state, emit):
     result = {"text": "", "error": None, "oc_user_msg_id": None,
               "last_activity": time.time(), "saw_event": False,
               "error_name": "", "error_status": 0,
-              "turn_start": time.time()}
+              "turn_start": time.time(),
+              # 3.41: progress = meaningful work only; empty
+              # reasoning/status events must not keep it alive
+              "last_progress": time.time(), "stuck": False,
+              "awaiting": False}
+    try:
+        NO_PROGRESS = float(os.environ.get(
+            "CYBER_NO_PROGRESS_S") or 180)
+    except Exception:
+        NO_PROGRESS = 180.0
+    if NO_PROGRESS <= 0:
+        NO_PROGRESS = 180.0
+    running_tools = set()  # 3.41: tool ids currently running
+    def _progress():
+        result["last_progress"] = time.time()
     def abort_oc():
         def _a():
             try:
@@ -1554,6 +1568,8 @@ def bridge_turn(text, model_id, state, emit):
         if full.startswith(prev) and len(full) > len(prev):
             chunk = full[len(prev):]
             p["seen"] = full
+            if any(ch.isalnum() for ch in chunk):
+                _progress()  # 3.41
             if p["kind"] == "reasoning":
                 emit({"t": "think", "text": chunk, "id": pid,
                       "off": len(prev)})
@@ -1568,6 +1584,8 @@ def bridge_turn(text, model_id, state, emit):
             # full text; the UI swaps only this part segment
             p["seen"] = full
             p["delta_acc"] = full
+            if any(ch.isalnum() for ch in full):
+                _progress()  # 3.41
             if p["kind"] == "reasoning":
                 emit({"t": "think", "text": full, "id": pid,
                       "off": 0, "replace": True})
@@ -1581,6 +1599,15 @@ def bridge_turn(text, model_id, state, emit):
         st = part.get("state") or {}
         status = st.get("status") or ""
         name = part.get("tool") or "tool"
+        # 3.41: a running tool exempts the no-progress watchdog;
+        # a long bash must never be killed by it
+        if status in ("running", "pending"):
+            if pid not in running_tools:
+                running_tools.add(pid)
+                _progress()
+        elif status in ("completed", "error"):
+            running_tools.discard(pid)
+            _progress()
         inp = redact(json.dumps(st.get("input") or {},
                                 ensure_ascii=False))[:6000]
         if pid not in tool_in_seen:
@@ -1589,6 +1616,7 @@ def bridge_turn(text, model_id, state, emit):
         elif tool_in_seen[pid] != inp and inp not in ("{}", ""):
             emit({"t": "tool_input", "id": pid, "text": inp,
                   "replace": True})
+            _progress()  # 3.41
             tool_in_seen[pid] = inp
         meta = st.get("metadata") or {}
         live_out = meta.get("output") or st.get("output") or ""
@@ -1597,6 +1625,7 @@ def bridge_turn(text, model_id, state, emit):
             if live_out.startswith(prev) and len(live_out) > len(prev):
                 emit({"t": "tool_output", "id": pid,
                       "text": redact(live_out[len(prev):])[:6000]})
+                _progress()  # 3.41
                 tool_out_seen[pid] = live_out
         if status in ("completed", "error") and pid not in tool_done:
             tool_done.add(pid)
@@ -1694,6 +1723,7 @@ def bridge_turn(text, model_id, state, emit):
                 if ptype == "retry":
                     step_seen.discard(pid)
                 step_seen.add(pid)
+                _progress()  # 3.41: step with text
                 if ptype == "patch":
                     files = ", ".join(part.get("files") or [])
                     emit({"t": "step", "text": "✎ گۆڕانکاری فایل: " + files[:300]})
@@ -1738,20 +1768,30 @@ def bridge_turn(text, model_id, state, emit):
                     done.set()
         elif typ in ("question.asked", "question.v2.asked"):
             if props.get("sessionID") in (None, sid):
+                result["awaiting"] = True  # 3.41
+                _progress()
                 emit({"t": "question",
                       "id": props.get("id") or props.get("requestID"),
                       "questions": props.get("questions") or []})
         elif typ in ("question.replied", "question.rejected",
                      "question.v2.replied", "question.v2.rejected"):
+            result["awaiting"] = False  # 3.41
+            _progress()
             emit({"t": "question_done",
                   "id": props.get("id") or props.get("requestID")})
         elif typ in ("permission.asked", "permission.v2.asked"):
             if props.get("sessionID") in (None, sid):
+                result["awaiting"] = True  # 3.41
+                _progress()
                 emit({"t": "permission",
                       "id": props.get("id") or props.get("requestID"),
                       "permission": props.get("permission") or "",
                       "patterns": props.get("patterns") or [],
                       "metadata": props.get("metadata") or {}})
+        elif typ in ("permission.replied", "permission.v2.replied",
+                     "permission.rejected"):
+            result["awaiting"] = False  # 3.41
+            _progress()
         elif typ == "session.idle":
             if props.get("sessionID") in (None, sid):
                 with _part_lock:
@@ -1853,6 +1893,68 @@ def bridge_turn(text, model_id, state, emit):
         if _current["stopped"]:
             abort_oc()  # 3.40: never block the turn on abort
             break
+        # 3.41 no-progress watchdog: >180s without meaningful
+        # progress, no tool running, not awaiting the user ->
+        # end the turn with a named cause. A genuine retry-limit
+        # keeps the VPN path; a completed message ends normally.
+        if (time.time() - result["last_progress"] > NO_PROGRESS
+                and not running_tools and not result["awaiting"]):
+            _limit = None
+            _terminal = False
+            try:
+                _, _sts2 = oc_request("/session/status", timeout=5)
+                _sv2 = ((_sts2 or {}).get(sid)
+                        if isinstance(_sts2, dict) else None)
+                if (isinstance(_sv2, dict)
+                        and _sv2.get("type") == "retry"):
+                    _m2 = str(_sv2.get("message") or "")
+                    _c2 = (_sv2.get("statusCode")
+                           or _sv2.get("status") or 0)
+                    if is_genuine_oc_limit(
+                            _m2, _c2,
+                            str(_sv2.get("name") or "")):
+                        _limit = (_m2 or "rate limit",
+                                  int(_c2 or 0))
+                if _limit is None:
+                    _, _msgs3 = oc_request(
+                        "/session/%s/message" % sid, timeout=5)
+                    for _mm3 in _msgs3 or []:
+                        _info3 = _mm3.get("info") or {}
+                        if _info3.get("role") != "assistant":
+                            continue
+                        _cr3 = (((_info3.get("time") or {})
+                                 .get("created") or 0) / 1000.0)
+                        if _cr3 and _cr3 < result["turn_start"] - 5:
+                            continue
+                        if _info3.get("id") == prev_assistant_id:
+                            continue
+                        if _info3.get("error"):
+                            _m3, _n3, _s3 = extract_oc_error(
+                                _info3["error"])
+                            result["error"] = redact(_m3)[:1500]
+                            result["error_name"] = _n3
+                            result["error_status"] = _s3
+                            _terminal = True
+                            break
+                        if ((_info3.get("time") or {})
+                                .get("completed")
+                                or _info3.get("finish")):
+                            _terminal = True
+                            break
+            except Exception:
+                pass
+            if not _terminal:
+                abort_oc()
+                if _limit:
+                    result["error"] = redact(_limit[0])[:1500]
+                    result["error_status"] = _limit[1]
+                else:
+                    result["stuck"] = True
+                    state["_last_error_kind"] = "stuck"
+                    result["error"] = (
+                        "OpenCode model stuck: no progress "
+                        "for %ds" % int(NO_PROGRESS))
+            break
         idle = time.time() - result["last_activity"]
         # 3.36 watchdog: spinner tied to real activity. Every 10s
         # of silence ask OpenCode directly: retry-with-limit,
@@ -1945,12 +2047,14 @@ def bridge_turn(text, model_id, state, emit):
                 not is_genuine_oc_limit(result["error"],
                                         result.get("error_status") or 0,
                                         result.get("error_name") or "") and \
+                not result.get("stuck") and \
                 not result["error"].startswith("OpenCode returned"):
             emit({"t": "error", "text": result["error"]})
     # capture the OpenCode user message id (for a true OC revert)
     try:
         # 3.40: after stop, done must emit now, not after a fetch
-        _, msgs = (None, []) if _current["stopped"] else \
+        _, msgs = (None, []) if (_current["stopped"]
+                                 or result.get("stuck")) else \
             oc_request("/session/%s/message" % sid, timeout=30)
         for m in msgs or []:
             info = m.get("info") or {}
@@ -1983,7 +2087,8 @@ def bridge_turn(text, model_id, state, emit):
     # 3.36: empty/partial stream whose assistant message carries
     # info.error, or limit wording as the reply text itself.
     if (not result["error"] or str(result["error"]).startswith(
-            "OpenCode returned")) and not _current["stopped"]:
+            "OpenCode returned")) and not _current["stopped"] \
+            and not result.get("stuck"):  # 3.41
         try:
             _, _msgs2 = oc_request("/session/%s/message" % sid,
                                    timeout=10)
@@ -3398,7 +3503,7 @@ body{background:
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.40</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.41</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -3822,6 +3927,14 @@ function toolDone(id,err){
  if(tb.body._wrap)tb.body._wrap.classList.add(err?'errd':'done')}
 let thinkBody=null,thinkText='',thinkSegs={},thinkOrder=[],
  lastThinkText='',lastThinkBody=null;
+/* 3.41: ONE thinking card per TURN. Steps append into it with a
+   separator; it is closed by default, tap toggles. Reset only
+   on a new turn / fresh history render. */
+let turnThinkBody=null,turnThinkParts=[];
+function pruneEmptyThink(){
+ document.querySelectorAll('.think').forEach(w=>{
+  const t=w.querySelector('.ttext');
+  if(!t||!thinkVisible(t.textContent))w.remove()})}
 /* 3.37 dedupe: chunks carry part id+offset; a chunk already
    received for that id is dropped, overlap trimmed, replace
    swaps that part segment. Id-less chunks append as before. */
@@ -3866,15 +3979,23 @@ function segAppend(segs,order,id,off,text,replace){
  segs[id]=cur+text.slice(cur.length-off)}
 function segText(segs,order){return order.map(k=>segs[k]).join('')}
 function thinkVisible(t){
- return String(t||'').replace(/[\u200b-\u200f\ufeff]/g,'').trim()}
+ /* 3.41: a card needs a real letter/digit; punctuation or
+    newline-only reasoning renders nothing */
+ const s=String(t||'').replace(/[\u200b-\u200f\ufeff]/g,'').trim();
+ return /[\p{L}\p{N}]/u.test(s)?s:''}
 function thinkCard(){
  if(thinkBody)return thinkBody;
+ if(turnThinkBody&&turnThinkBody._wrap&&
+    turnThinkBody._wrap.isConnected){
+  thinkBody=turnThinkBody;/* 3.41: reuse the one turn card */
+  thinkBody._wrap.classList.remove('done');
+  return thinkBody}
  thinkBody=line('think','','');
- /* 3.39: open by default so real reasoning text is seen, not
-    an empty-looking collapsed header */
- if(thinkBody._wrap)thinkBody._wrap.classList.add('open');
+ turnThinkBody=thinkBody;
+ /* 3.41: CLOSED by default always (live/history/restored);
+    tap the header to open, tap again to close */
  thinkBody.innerHTML='<span class="tprog"></span>'+
-  '<span class="thead" role="button" aria-expanded="true">'+
+  '<span class="thead" role="button" aria-expanded="false">'+
   '<span class="ticon">'+ICON.think+'</span>'+
   '<span class="tlabel">'+esc(L.think||'\u0628\u06cc\u0631\u06a9\u0631\u062f\u0646\u06d5\u0648\u06d5')+
   '<span class="tdots2"><i></i><i></i><i></i></span></span>'+
@@ -3885,44 +4006,51 @@ function thinkCard(){
   const open=tb._wrap.classList.toggle('open');
   tb.querySelector('.thead').setAttribute('aria-expanded',open)};
  return thinkBody}
+function thinkRender(extra){
+ const parts=turnThinkParts.slice();
+ if(extra&&thinkVisible(extra)&&
+    !parts.some(x=>x===extra||x.indexOf(extra)>=0))
+  parts.push(extra);
+ if(turnThinkBody)
+  turnThinkBody.querySelector('.ttext').textContent=
+   parts.join('\n\n\u2014\n\n')}
 function thinkDelta(text,id,off,replace){
- /* 3.39 ROOT FIX: buffer segments first; create the card ONLY
-    when actual reasoning text exists. Empty / whitespace /
-    zero-width parts (DeepSeek signature-only blocks, replayed
-    empty events) render NOTHING. Consecutive parts merge into
-    the one card for this command/step. */
+ /* 3.41: buffer first; card ONLY for letter/digit reasoning.
+    Empty/punct parts render NOTHING and never remove a turn
+    card that already holds real reasoning. */
  segAppend(thinkSegs,thinkOrder,id,off,text||'',replace);
  thinkText=dedupeRepeated(segText(thinkSegs,thinkOrder));
  if(!thinkVisible(thinkText)){
-  if(thinkBody&&thinkBody._wrap)thinkBody._wrap.remove();
-  thinkBody=null;return}
+  if(!turnThinkParts.length&&thinkBody&&thinkBody._wrap){
+   thinkBody._wrap.remove();
+   if(turnThinkBody===thinkBody)turnThinkBody=null;
+   thinkBody=null}
+  return}
  thinkCard();
- thinkBody.querySelector('.ttext').textContent=thinkText;
+ thinkRender(thinkVisible(thinkText));
  scrollEnd()}
 function thinkDone(){
- const norm=thinkVisible(thinkText);
- const last=thinkVisible(lastThinkText);
- if(thinkBody&&norm){
-  thinkText=dedupeRepeated(thinkText);
-  thinkBody.querySelector('.ttext').textContent=thinkText;
-  /* 3.38: ONE thinking card per command. A repeat / prefix /
-     cumulative variant of the previous command thinking merges
-     into that card; different reasoning (next command) keeps
-     its own single card. Tool cards are never touched here. */
-  if(last&&thinkBody._wrap&&
-     (norm===last||norm.indexOf(last)===0||
-      last.indexOf(norm)===0)){
-   const merged=dedupeRepeated(
-    norm.length>=last.length?norm:last);
-   if(lastThinkBody)lastThinkBody.querySelector('.ttext')
-    .textContent=merged;
-   lastThinkText=merged;
-   thinkBody._wrap.remove();
-  }else{
-   lastThinkText=norm;lastThinkBody=thinkBody;
-   if(thinkBody._wrap)thinkBody._wrap.classList.add('done')}}
- else if(thinkBody&&thinkBody._wrap){
-  thinkBody._wrap.remove()}/* 3.39: empty card never survives */
+ /* 3.41: finalize this step INTO the one turn card (closed);
+    the card survives for the next command in the same turn.
+    Empty/punct steps leave no card behind. */
+ const norm=thinkVisible(dedupeRepeated(thinkText));
+ if(norm){
+  thinkCard();
+  let merged=false;
+  for(let i=0;i<turnThinkParts.length;i++){
+   const x=turnThinkParts[i];
+   if(x===norm||x.indexOf(norm)>=0){merged=true;break}
+   if(norm.indexOf(x)===0){turnThinkParts[i]=norm;
+    merged=true;break}}
+  if(!merged)turnThinkParts.push(norm);
+  thinkRender(null);
+  lastThinkText=norm;lastThinkBody=turnThinkBody;
+  if(turnThinkBody._wrap)
+   turnThinkBody._wrap.classList.add('done')}
+ else if(!turnThinkParts.length&&thinkBody&&thinkBody._wrap){
+  thinkBody._wrap.remove();/* empty card never survives */
+  if(turnThinkBody===thinkBody)turnThinkBody=null}
+ pruneEmptyThink();
  thinkBody=null;thinkText='';thinkSegs={};thinkOrder=[]}
 
 const QL={ku:{q:'پرسیار',send:'وەڵام بنێرە',custom:'وەڵامی خۆت بنووسە…',
@@ -4032,12 +4160,15 @@ function renderHist(hist){
  for(const k in toolBlocks)delete toolBlocks[k];
  thinkBody=null;thinkText='';thinkSegs={};thinkOrder=[];
  lastThinkText='';lastThinkBody=null;lastToolSig='';lastToolId=null;
+ turnThinkBody=null;turnThinkParts=[];/*3.41*/
  replaySeen={};turnCtx=null;
  chat.innerHTML='';
  (hist||[]).forEach(m=>{
   if(m.role==='user')userLine(m);
   else{
-   /* 3.39: restored sessions never resurrect empty thinking */
+   /* 3.41: one closed card per stored message; empty/punct
+      thinking never resurrects */
+   turnThinkBody=null;turnThinkParts=[];
    if(m.think&&thinkVisible(m.think)){
     lastThinkText='';lastThinkBody=null;
     thinkDelta(m.think,'hist-think-'+Math.random(),0);thinkDone()}
@@ -4049,6 +4180,8 @@ function renderHist(hist){
     toolDone(tid,!!t.is_error)});
    const b=line('asst','●','',fmt(m.text));
    addCopyBtn(b._wrap,m.text)}});
+ pruneEmptyThink();/*3.41*/
+ turnThinkBody=null;turnThinkParts=[];
  if(!(hist||[]).length)line('sys','✻','سڵاو! لە Claude بپرسە — بە کوردی بنووسە. مۆدێل لە سەرەوە هەڵبژێرە؛ مۆدێلە خۆڕاییەکانی OpenCode کراونەتەوە ✓');
  scrollEnd()}
 async function hist(){try{const r=await fetch('/history');
@@ -4131,7 +4264,8 @@ window.addEventListener('pageshow',()=>jobRecover());
 window.addEventListener('focus',()=>jobRecover());
 function resetTurnCtx(revBtn){
  turnCtx={cur:null,acc:'',segs:{},order:[],revBtn:revBtn||null};
- lastThinkText='';lastThinkBody=null;lastToolSig='';lastToolId=null}
+ lastThinkText='';lastThinkBody=null;lastToolSig='';lastToolId=null;
+ turnThinkBody=null;turnThinkParts=[]/*3.41: new turn, new card*/}
 function ctxEnsure(){if(!turnCtx)resetTurnCtx(null);
  if(!turnCtx.cur)turnCtx.cur=line('asst streaming','\u25cf','');
  return turnCtx.cur}
@@ -4195,7 +4329,8 @@ function handleEv(ev){
 function replayEvents(events,source){
  const from=replaySeen[source]||0;
  (events||[]).forEach((ev,i)=>{if(i>=from)handleEv(ev)});
- replaySeen[source]=(events||[]).length}
+ replaySeen[source]=(events||[]).length;
+ pruneEmptyThink()/*3.41: replay never leaves empty cards*/}
 async function go(){const text=inp.value.trim();if(!text)return;
  if(busy){try{await fetch('/queue',{method:'POST',
    headers:{'Content-Type':'application/json'},
@@ -5483,14 +5618,24 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
                 if ev.get("t") == "ping":
                     return
                 if ev.get("t") == "think" and ev.get("text") \
-                        and ev["text"].strip(" \t\r\n\u200b\ufeff"):
+                        and any(ch.isalnum()
+                                for ch in ev["text"]):  # 3.41
                     # 3.39: empty/whitespace reasoning never stored
                     t = ev["text"]
                     cur = _cards["think"]
                     if cur and t.startswith(cur):
                         _cards["think"] = t
                     elif not (cur and cur.startswith(t)):
+                        # 3.41: new step appends with a separator
+                        # into the ONE stored thinking text
+                        if (cur and ev.get("id")
+                                and _cards.get("think_id")
+                                and ev["id"] != _cards["think_id"]
+                                and not cur.endswith("\n")):
+                            cur += "\n\n\u2014\n\n"
                         _cards["think"] = cur + t
+                    if ev.get("id"):
+                        _cards["think_id"] = ev["id"]
                     _cards["think"] = _dedupe_rep(_cards["think"])
                 if ev.get("t") == "tool":
                     # 3.39: dedupe by id ONLY. The same bash
@@ -5537,7 +5682,8 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
                     # they survive restart exactly like messages
                     for m in reversed(state.get("history") or []):
                         if m.get("role") == "assistant":
-                            if _cards["think"].strip():
+                            if any(ch.isalnum() for ch in
+                                   _cards["think"]):  # 3.41
                                 m["think"] = _cards["think"]
                             _tools = [x for x in _cards["tools"]
                                       if x.get("name")
@@ -5551,9 +5697,10 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
                     state["_live_write"] = True
                     save_state(state)
                     return
-                if not (ev.get("t") == "think"
-                        and not (ev.get("text") or "").strip()):
-                    _live.append(ev)  # 3.39: no empty-think replay
+                if not (ev.get("t") == "think" and not any(
+                        ch.isalnum()
+                        for ch in (ev.get("text") or ""))):
+                    _live.append(ev)  # 3.41: no empty-think replay
                 if ev.get("t") not in ("delta", "think") \
                         or time.time() - _live_last[0] > 0.25:
                     _live_last[0] = time.time()
@@ -5752,6 +5899,18 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
                     return
             if _current["stopped"]:
                 emit({"t": "error", "text": "\u0648\u06d5\u0633\u062a\u06ce\u0646\u0631\u0627 \u25a0"})
+            elif oc_kind == "stuck":
+                # 3.41: model stuck, NOT a limit: no VPN card,
+                # work preserved, input restored to resend
+                _set_pending(session_id, text, model)
+                emit({"t": "error", "text":
+                      "\u0645\u06c6\u062f\u06ce\u0644\u06d5\u06a9\u06d5 \u0648\u06d5\u0633\u062a\u0627 \u2014 "
+                      "180 \u0686\u0631\u06a9\u06d5 \u0647\u06cc\u0686 \u067e\u06ce\u0634\u06a9\u06d5\u0648\u062a\u0646\u06ce\u06a9 \u0646\u06d5\u0628\u0648\u0648 "
+                      "(\u0626\u06d5\u0645\u06d5 \u0633\u0646\u0648\u0648\u0631\u06cc \u0628\u06d5\u06a9\u0627\u0631\u0647\u06ce\u0646\u0627\u0646 \u0646\u06cc\u06cc\u06d5). "
+                      "\u06a9\u0627\u0631\u06d5\u06a9\u06d5 \u067e\u0627\u0631\u06ce\u0632\u0631\u0627\u0648\u06d5\u060c "
+                      "\u0628\u06b5\u06ce \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5 \u06cc\u0627\u0646 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u0628\u0646\u06ce\u0631\u06d5.",
+                      "restore_input":
+                      "\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5"})
             elif not reply and oc_kind in ("kill", "empty"):
                 # recovery exhausted: honest named cause, NO VPN
                 # alert, pending preserved for «بەردەوام بە»
@@ -5943,6 +6102,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.40 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.41 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
