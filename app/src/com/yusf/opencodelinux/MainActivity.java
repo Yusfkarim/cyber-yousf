@@ -194,6 +194,10 @@ public class MainActivity extends Activity {
     private OutputStream termStdin;
     private volatile boolean setupDone = false;
     private volatile boolean destroyed = false;
+    // 3.35 never-stop: alert poller + backend supervisor guards
+    private volatile boolean alertPollerStarted = false;
+    private volatile boolean backendSupervisorStarted = false;
+    private volatile String lastAlertId = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -239,6 +243,9 @@ public class MainActivity extends Activity {
         });
         startKeepAlive();
         maybeBatteryPrompt();
+        requestNotificationPermission();
+        startAlertPoller();
+        startBackendSupervisor();
         startBridge();
         new Thread(this::setupAndStart, "setup").start();
     }
@@ -255,13 +262,195 @@ public class MainActivity extends Activity {
     // opens (not only when a stack starts), re-asserted on resume, so
     // background turns are not killed by Android/battery savers.
     private void startKeepAlive() {
+        KeepAliveService.start(this, null);
+    }
+
+    private void startKeepAlive(String status) {
+        KeepAliveService.start(this, status);
+    }
+
+    // 3.35: completion + genuine-limit alerts need notifications.
+    private void requestNotificationPermission() {
         try {
-            Intent fg = new Intent(this, KeepAliveService.class);
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(fg);
-            else startService(fg);
-        } catch (Exception e) {
-            log("foreground service failed: " + e);
-        }
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
+                    Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(new String[]{
+                        Manifest.permission.POST_NOTIFICATIONS}, 335);
+        } catch (Exception ignored) { }
+    }
+
+    private boolean batteryUnrestricted() {
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager)
+                    getSystemService(POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(
+                    getPackageName());
+        } catch (Exception e) { return false; }
+    }
+
+    private boolean notificationsEnabled() {
+        try {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager)
+                    getSystemService(NOTIFICATION_SERVICE);
+            return nm != null && nm.areNotificationsEnabled();
+        } catch (Exception e) { return false; }
+    }
+
+    // 3.35: claude-chat (inside Linux) writes .claude-alert.json for
+    // a finished long turn or the genuine OpenCode limit; poll it and
+    // post a real system notification in the app language. The VPN
+    // alert fires ONLY for that verified limit (python decides).
+    private void startAlertPoller() {
+        if (alertPollerStarted) return;
+        alertPollerStarted = true;
+        new Thread(() -> {
+            while (true) {
+                try {
+                    File f = new File(rootfsDir, "root/.claude-alert.json");
+                    if (f.exists()) {
+                        String t = readText(f);
+                        String id = jsonField(t, "id");
+                        if (!id.isEmpty() && !id.equals(lastAlertId)) {
+                            lastAlertId = id;
+                            String type = jsonField(t, "type");
+                            String ku = jsonField(t, "ku");
+                            String ar = jsonField(t, "ar");
+                            String en = jsonField(t, "en");
+                            String text = "ar".equals(appLang) && !ar.isEmpty()
+                                    ? ar : "en".equals(appLang)
+                                    && !en.isEmpty() ? en : ku;
+                            postAlertNotification(type, text);
+                            log("alert: " + type + " " + text);
+                        }
+                    }
+                    // FGS status follows the running job
+                    File jf = new File(rootfsDir,
+                            "root/.claude-chat-job.json");
+                    if (jf.exists()) {
+                        String jt = readText(jf);
+                        if (jt.contains("\"status\": \"running\"")
+                                || jt.contains("\"status\":\"running\""))
+                            startKeepAlive("Claude \u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026 \u0644\u06d5 \u0628\u0627\u06a9\u06af\u0631\u0627\u0648\u0646\u062f\u062f\u0627 \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645\u06d5");
+                    }
+                } catch (Exception ignored) { }
+                try { Thread.sleep(5000); }
+                catch (InterruptedException e) { return; }
+            }
+        }, "alert-poller").start();
+    }
+
+    private String jsonField(String json, String key) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(json);
+            return o.optString(key, "");
+        } catch (Exception e) { return ""; }
+    }
+
+    private void postAlertNotification(String type, String text) {
+        try {
+            String channelId = "cyber-alerts";
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager)
+                    getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                android.app.NotificationChannel ch =
+                        new android.app.NotificationChannel(channelId,
+                                "Cyber Yousf alerts",
+                                android.app.NotificationManager
+                                        .IMPORTANCE_HIGH);
+                nm.createNotificationChannel(ch);
+            }
+            Intent open = new Intent(this, MainActivity.class);
+            open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                    | (Build.VERSION.SDK_INT >= 23
+                            ? android.app.PendingIntent.FLAG_IMMUTABLE : 0);
+            android.app.PendingIntent pi =
+                    android.app.PendingIntent.getActivity(
+                            this, 9, open, flags);
+            android.app.Notification.Builder b =
+                    Build.VERSION.SDK_INT >= 26
+                    ? new android.app.Notification.Builder(this, channelId)
+                    : new android.app.Notification.Builder(this);
+            String title = "vpn".equals(type)
+                    ? "OpenCode" : "Cyber Yousf \u2014 Claude";
+            nm.notify("vpn".equals(type) ? 3351 : 3352,
+                    b.setContentTitle(title)
+                     .setContentText(text)
+                     .setStyle(new android.app.Notification
+                             .BigTextStyle().bigText(text))
+                     .setSmallIcon(android.R.drawable
+                             .stat_sys_download_done)
+                     .setContentIntent(pi)
+                     .setAutoCancel(true)
+                     .build());
+        } catch (Exception ignored) { }
+    }
+
+    // 3.35: backend supervisor. Claude chat server and OpenCode are
+    // restarted with backoff if Android/OEM kills them, as long as
+    // their agent mode is enabled. FCC has its own supervisor.
+    private void startBackendSupervisor() {
+        if (backendSupervisorStarted) return;
+        backendSupervisorStarted = true;
+        new Thread(() -> {
+            int ocFails = 0, chatFails = 0;
+            while (true) {
+                try { Thread.sleep(10000); }
+                catch (InterruptedException e) { return; }
+                try {
+                    if (!setupDone) continue;
+                    startKeepAlive();
+                    if (modeIncludesOpenCode()
+                            && !httpOkQuick("http://127.0.0.1:" + PORT
+                                    + "/global/health")) {
+                        ocFails++;
+                        if (ocFails >= 3) {
+                            ocFails = 0;
+                            log("supervisor: OpenCode dead, restarting");
+                            opencodeProcess = null;
+                            startOpenCode();
+                        }
+                    } else ocFails = 0;
+                    if (modeIncludesClaude()
+                            && !httpOkQuick("http://127.0.0.1:"
+                                    + CLAUDE_CHAT_PORT + "/health")) {
+                        chatFails++;
+                        if (chatFails >= 3 && !claudeStarting) {
+                            chatFails = 0;
+                            log("supervisor: Claude chat dead, "
+                                    + "restarting stack");
+                            claudeChatProcess = null;
+                            if (!fccSupervisorRunning) startClaudeStack();
+                            else {
+                                // FCC alive: only respawn chat server
+                                File chatBin = new File(rootfsDir,
+                                        "usr/local/bin/claude-chat");
+                                try (InputStream in = getAssets()
+                                        .open("claude-chat.py");
+                                     OutputStream os =
+                                        new FileOutputStream(chatBin)) {
+                                    copy(in, os);
+                                }
+                                chmod(chatBin, 0755);
+                                claudeChatProcess = prootBuilder(
+                                        "/bin/sh", "-c",
+                                        "exec python3 "
+                                        + "/usr/local/bin/claude-chat")
+                                        .start();
+                                pumpOutput(claudeChatProcess, false);
+                            }
+                        }
+                    } else chatFails = 0;
+                } catch (Exception e) {
+                    log("supervisor: " + e);
+                }
+            }
+        }, "backend-supervisor").start();
     }
 
     // 3.34: if battery optimization still applies, explain once per
@@ -274,8 +463,8 @@ public class MainActivity extends Activity {
                 return;
             android.content.SharedPreferences sp =
                     getSharedPreferences("cyber", MODE_PRIVATE);
-            if (sp.getInt("batteryPrompt334", 0) >= 1) return;
-            sp.edit().putInt("batteryPrompt334", 1).apply();
+            if (sp.getInt("batteryPrompt335", 0) >= 1) return;
+            sp.edit().putInt("batteryPrompt335", 1).apply();
             new android.app.AlertDialog.Builder(this)
                 .setTitle("\u067e\u0627\u062a\u0631\u06cc")
                 .setMessage("\u0628\u06c6 \u0626\u06d5\u0648\u06d5\u06cc \u06a9\u06b5\u0627\u0648\u062f \u0644\u06d5 \u0628\u0627\u06a9\u06af\u0631\u0627\u0648\u0646\u062f\u062f\u0627 \u0646\u06d5\u0628\u0695\u06ce\u062a\u060c \u067e\u0627\u062a\u0631\u06cc\u06cc\u06d5\u06a9\u06d5 \u0628\u06a9\u06d5 \u0628\u06d5 \u0628\u06ce\u0633\u0646\u0648\u0648\u0631 (Unrestricted) \u0628\u06c6 \u0626\u06d5\u0645 \u0626\u06d5\u067e\u06d5.")
@@ -318,6 +507,29 @@ public class MainActivity extends Activity {
                 java.io.FileWriter w = new java.io.FileWriter(f, false);
                 w.write(new java.util.Date().toString() + "\n" + sw.toString());
                 w.close();
+            } catch (Throwable ignored) { }
+            // 3.35: crash recovery - restart keep-alive + app so
+            // persisted Claude work resumes instead of dying.
+            try {
+                KeepAliveService.start(getApplicationContext(), null);
+                Intent relaunch = new Intent(getApplicationContext(),
+                        MainActivity.class);
+                relaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                int fl = android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                        | (Build.VERSION.SDK_INT >= 23
+                                ? android.app.PendingIntent.FLAG_IMMUTABLE
+                                : 0);
+                android.app.PendingIntent pi =
+                        android.app.PendingIntent.getActivity(
+                                getApplicationContext(), 10, relaunch, fl);
+                android.app.AlarmManager am =
+                        (android.app.AlarmManager)
+                        getSystemService(ALARM_SERVICE);
+                if (am != null) am.set(
+                        android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        android.os.SystemClock.elapsedRealtime() + 1500,
+                        pi);
             } catch (Throwable ignored) { }
             if (prev != null) prev.uncaughtException(t, e);
         });
@@ -1309,7 +1521,8 @@ public class MainActivity extends Activity {
                 {"\u067e\u06cc\u0634\u0627\u0646\u062f\u0627\u0646 \u0644\u06d5\u0633\u06d5\u0631 \u0626\u06d5\u067e\u06d5\u06a9\u0627\u0646\u06cc \u062a\u0631", "overlay"},
                 {"\u062f\u0627\u0645\u06d5\u0632\u0631\u0627\u0646\u062f\u0646\u06cc \u0626\u06d5\u067e\u06cc \u0646\u06d5\u0646\u0627\u0633\u0631\u0627\u0648", "install"},
                 {"\u06af\u06c6\u0695\u06cc\u0646\u06cc \u0695\u06ce\u06a9\u062e\u0633\u062a\u0646\u06d5\u06a9\u0627\u0646\u06cc \u0633\u06cc\u0633\u062a\u06d5\u0645", "writesettings"},
-                {"\u067e\u0634\u062a\u06af\u0648\u06ce\u062e\u0633\u062a\u0646\u06cc \u0628\u0627\u0634\u06a9\u0631\u062f\u0646\u06cc \u0628\u0627\u062a\u0631\u06cc", "battery"},
+                {"\u067e\u0627\u062a\u0631\u06cc: Unrestricted (\u0628\u06c6 \u0626\u06d5\u0648\u06d5\u06cc \u06a9\u06b5\u0627\u0648\u062f \u0646\u06d5\u0648\u06d5\u0633\u062a\u06ce\u062a)", "battery"},
+                {"\u062f\u06d5\u0633\u062a\u067e\u06ce\u06a9\u0631\u062f\u0646\u06cc \u062e\u06c6\u06a9\u0627\u0631 (Autostart)", "autostart"},
                 {"\u0695\u06ce\u06a9\u062e\u0633\u062a\u0646\u06cc \u0626\u0627\u06af\u0627\u062f\u0627\u0631\u06cc\u06cc\u06d5\u06a9\u0627\u0646", "notifications"},
                 {"\u062f\u06d5\u0633\u062a\u06af\u06d5\u06cc\u0634\u062a\u0646\u06cc \u0628\u06d5\u06a9\u0627\u0631\u0647\u06ce\u0646\u0627\u0646", "usage"},
                 {"\u0686\u0627\u0644\u0627\u06a9\u06a9\u0631\u062f\u0646\u06cc \u062e\u0632\u0645\u06d5\u062a\u06af\u0648\u0632\u0627\u0631\u06cc\u06cc \u062f\u06d5\u0633\u062a\u06af\u06d5\u06cc\u0634\u062a\u0646", "accessibility"},
@@ -3635,7 +3848,12 @@ public class MainActivity extends Activity {
                 virtMacInput.setText(nc[1]);
             }
             if (shizukuStatusView != null) shizukuStatusView.setText(shizukuStatus());
-            accessView.setText("Shizuku: " + shizukuStatus() + "\n"
+            accessView.setText(
+                    "\u067e\u0627\u062a\u0631\u06cc Unrestricted: "
+                    + (batteryUnrestricted() ? "\u2713" : "\u2717 \u2014 \u0644\u06d5 \u062e\u0648\u0627\u0631\u06d5\u0648\u06d5 \u0686\u0627\u0644\u0627\u06a9\u06cc \u0628\u06a9\u06d5")
+                    + "\n\u0626\u0627\u06af\u0627\u062f\u0627\u0631\u06cc: "
+                    + (notificationsEnabled() ? "\u2713" : "\u2717 \u2014 \u0686\u0627\u0644\u0627\u06a9\u06cc \u0628\u06a9\u06d5")
+                    + "\nShizuku: " + shizukuStatus() + "\n"
                     + "Root: " + rootStatus() + "\n"
                     + "\u062f\u06d5\u0633\u062a\u06af\u06d5\u06cc\u0634\u062a\u0646: " + (PhoneAccessibilityService.instance != null
                         ? "\u0686\u0627\u0644\u0627\u06a9\u06d5" : "\u0646\u0627\u0686\u0627\u0644\u0627\u06a9\u06d5"));
@@ -4187,6 +4405,40 @@ public class MainActivity extends Activity {
                 i = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, pkgUri); break;
             case "battery":
                 i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri); break;
+            case "autostart":
+                // 3.35: OEM autostart screens (Xiaomi/Oppo/Vivo/
+                // Huawei/Samsung/OnePlus...), fallback app settings.
+                String[][] oem = {
+                    {"com.miui.securitycenter",
+                     "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+                    {"com.coloros.safecenter",
+                     "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+                    {"com.oppo.safe",
+                     "com.oppo.safe.permission.startup.StartupAppListActivity"},
+                    {"com.vivo.permissionmanager",
+                     "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+                    {"com.huawei.systemmanager",
+                     "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                    {"com.samsung.android.lool",
+                     "com.samsung.android.sm.ui.battery.BatteryActivity"},
+                    {"com.oneplus.security",
+                     "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"},
+                };
+                i = null;
+                for (String[] c : oem) {
+                    try {
+                        Intent cand = new Intent();
+                        cand.setComponent(new ComponentName(c[0], c[1]));
+                        cand.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(cand);
+                        i = cand;
+                        break;
+                    } catch (Exception ignored) { }
+                }
+                if (i != null) return;
+                i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        pkgUri);
+                break;
             case "notifications":
                 i = Build.VERSION.SDK_INT >= 26
                         ? new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
@@ -5172,12 +5424,10 @@ public class MainActivity extends Activity {
                             last = last.substring(last.length() - 160);
                         deathDetail = reason + " \u2014 " + last;
                     }
-                    if (deaths >= 12) {
-                        setClaudeStatusRaw("FCC دەستی پێ نەکرد — " + deathDetail
-                                + ". لۆگ ببینە، پاشان Restart دابگرە.");
-                        status("FCC دەستی پێ نەکرد — لۆگ ببینە.");
-                        break;
-                    }
+                    // 3.35: FCC supervisor NEVER gives up (was: stop
+                    // after 12 deaths). Backoff caps at 60s; a stable
+                    // run resets the death count.
+                    if (upSecs >= 120) deaths = 0;
                     int backoff = Math.min(60, 2 << Math.min(deaths - 1, 5));
                     setClaudeStatusRaw("FCC وەستا (" + deathDetail + ") — دووبارە "
                             + "دەست پێ دەکاتەوە لە " + backoff + "s…");
@@ -5585,15 +5835,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        destroyed = true;
-        fccGen++;
-        if (opencodeProcess != null) opencodeProcess.destroy();
-        if (jarvisProcess != null) jarvisProcess.destroy();
-        if (claudeTermProcess != null) claudeTermProcess.destroy();
-        if (claudeChatProcess != null) claudeChatProcess.destroy();
-        if (fccProcess != null) fccProcess.destroy();
-        if (termProcess != null) termProcess.destroy();
-        if (bridge != null) bridge.stop();
+        // 3.35: activity destroyed (swipe/rotation/OEM) must NOT
+        // kill Claude/OpenCode/FCC/chat/bridge. The foreground
+        // service keeps the process; supervisors keep backends
+        // alive; explicit mode change / Restart still stops stacks.
+        log("onDestroy: stacks kept running (3.35 never-stop)");
+        startKeepAlive();
         super.onDestroy();
     }
 }

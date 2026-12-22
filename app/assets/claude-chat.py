@@ -126,6 +126,46 @@ def classify_limit(msg, status=0):
         return "transient"
     return None
 
+# 3.35: VPN alert ONLY for a VERIFIED genuine OpenCode limit while
+# using an OpenCode model inside Claude chat. Strict: explicit
+# quota/rate-limit payload required. Timeout, background kill, empty
+# reply, stream drop, overloaded, 5xx, bare "limit", bare 429 with
+# no limit wording = uncertain -> NO alert, auto-recover silently.
+VPN_ALERT = {
+    "ku": "\u0628\u0695\u06c6 VPN \u062f\u0627\u06af\u06cc\u0631\u0633\u06ce\u0646\u06d5 \u0648 \u0628\u06b5\u06ce \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5",
+    "ar": "\u0634\u063a\u0651\u0644 VPN \u0648\u0642\u0644 \u0627\u0633\u062a\u0645\u0631",
+    "en": "Turn on VPN and say continue",
+}
+RESUME_WORDS = ("\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5",
+                "\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645",
+                "\u0627\u0633\u062a\u0645\u0631", "continue", "resume")
+
+def is_resume_word(text):
+    t = (text or "").strip().strip(".!\u060c").lower()
+    return t in RESUME_WORDS
+
+def is_genuine_oc_limit(msg, status=0, name=""):
+    t = ((msg or "") + " " + (name or "")).lower()
+    uncertain = ("timeout", "timed out", "killed", "empty", "silent",
+                 "no reply", "connection", "econn", "socket", "dropped",
+                 "overloaded", "not running", "background", "abort",
+                 "502", "503", "504", "internal server")
+    if any(k in t for k in uncertain):
+        return False
+    strong = ("rate limit", "rate_limit", "ratelimit",
+              "quota exceeded", "quota_exceeded", "insufficient_quota",
+              "exceeded your current quota", "usage limit reached",
+              "limit reached", "reached your limit",
+              "too many requests", "free usage exceeded",
+              "credits exhausted", "credit balance is too low",
+              "daily limit", "monthly limit")
+    if any(k in t for k in strong):
+        return True
+    # 429 counts only with explicit limit/quota wording in payload
+    if status == 429 and ("limit" in t or "quota" in t):
+        return True
+    return False
+
 def _handoff_summary(history, pending, reason):
     hist = [m for m in (history or []) if isinstance(m, dict)]
     users = [m.get("text") or "" for m in hist if m.get("role") == "user"]
@@ -356,6 +396,7 @@ def _new_session_obj(src=None):
             "seed_claude": src.get("seed_claude"),
             "seed_oc": src.get("seed_oc"),
             "seed_custom": src.get("seed_custom"),
+            "model": src.get("model"),
             "continued_from": src.get("continued_from"),
             "continued_from_title": src.get("continued_from_title"),
             "handoff_path": src.get("handoff_path")}
@@ -430,8 +471,20 @@ def load_state():
     with _store_lock:
         store = load_store()
         out = dict(_active(store))
-        out["model"] = store.get("model")
+        out["model"] = out.get("model") or store.get("model")
         return out
+
+def load_state_for(sid):
+    """3.35 isolation: load ONE named session, never the active one
+    by accident. Returns None if it no longer exists."""
+    with _store_lock:
+        store = load_store()
+        for x in store["sessions"]:
+            if x.get("id") == sid:
+                out = dict(x)
+                out["model"] = out.get("model") or store.get("model")
+                return out
+        return None
 
 def save_state(s):
     with _store_lock:
@@ -456,7 +509,7 @@ def save_state(s):
         else:
             for k in ("session_id", "oc_session_id", "seed_claude",
                       "seed_oc", "seed_custom", "continued_from",
-                      "continued_from_title", "handoff_path"):
+                      "continued_from_title", "handoff_path", "model"):
                 if k in s:
                     sess[k] = s[k]
             if "history" in s:
@@ -1274,7 +1327,8 @@ def bridge_turn(text, model_id, state, emit):
             pass
     done = threading.Event()
     result = {"text": "", "error": None, "oc_user_msg_id": None,
-              "last_activity": time.time(), "saw_event": False}
+              "last_activity": time.time(), "saw_event": False,
+              "error_name": "", "error_status": 0}
     seen_parts = {}
     roles = {}          # messageID -> role (filter out the user echo part)
     part_full = {}      # partID -> [messageID, full text so far, kind]
@@ -1340,15 +1394,20 @@ def bridge_turn(text, model_id, state, emit):
         props = ev.get("properties") or ev.get("data") or {}
         if typ == "message.updated":
             info = props.get("info") or {}
+            if info.get("sessionID") not in (None, sid):
+                return  # 3.35: another session, never mix
             if info.get("sessionID") == sid and info.get("id"):
                 roles[info["id"]] = info.get("role")
                 for pid in list(part_full):
                     if part_full[pid][0] == info["id"]:
                         emit_part_text(pid)
-                if info.get("error"):
+                if info.get("error") and info.get("sessionID") == sid:
                     err = info["error"]
                     msg = (err.get("data") or {}).get("message") or err.get("name") or "error"
                     result["error"] = redact(str(msg))[:1000]
+                    result["error_name"] = str(err.get("name") or "")
+                    result["error_status"] = int(
+                        (err.get("data") or {}).get("statusCode") or 0)
                     done.set()  # 3.27: never wait 900s after an error
         elif typ == "message.part.delta":
             if props.get("sessionID") != sid:
@@ -1407,10 +1466,13 @@ def bridge_turn(text, model_id, state, emit):
             elif ptype == "step-start":
                 emit({"t": "step", "text": ""})
         elif typ == "session.error":
-            if props.get("sessionID") in (None, sid):
+            if props.get("sessionID") == sid:
                 err = props.get("error") or {}
                 msg = (err.get("data") or {}).get("message") or err.get("name") or "OpenCode error"
                 result["error"] = redact(str(msg))[:1000]
+                result["error_name"] = str(err.get("name") or "")
+                result["error_status"] = int(
+                    (err.get("data") or {}).get("statusCode") or 0)
                 done.set()
         elif typ in ("question.asked", "question.v2.asked"):
             if props.get("sessionID") in (None, sid):
@@ -1533,25 +1595,9 @@ def bridge_turn(text, model_id, state, emit):
                       "\u062f\u06d5\u0633\u062a\u06cc "
                       "\u067e\u06ce \u062f\u06d5\u06a9\u0631\u06ce\u062a\u06d5\u0648\u06d5\u2026"})
                 ensure_opencode(wait=120, emit=emit)
-        if idle > 1800:
-            result["error"] = result["error"] or (
-                "OpenCode silent for 1800s (backend alive: %s)"
-                % oc_health(2))
-            emit({"t": "error", "text":
-                  "OpenCode 30 \u062e\u0648\u0644\u06d5\u06a9\u06d5 "
-                  "\u0628\u06ce\u062f\u06d5\u0646\u06af\u06d5 \u2014 "
-                  "\u0644\u06d5\u0648\u0627\u0646\u06d5\u06cc\u06d5 "
-                  "\u0645\u06c6\u062f\u06cc\u0644\u06d5\u06a9\u06d5 "
-                  "\u06af\u06d5\u06cc\u0634\u062a\u0628\u06ce\u062a\u06d5 "
-                  "\u0633\u0646\u0648\u0648\u0631. "
-                  "\u0645\u06c6\u062f\u06cc\u0644\u06ce\u06a9\u06cc "
-                  "\u062a\u0631 \u062a\u0627\u0642\u06cc "
-                  "\u0628\u06a9\u06d5\u0631\u06d5\u0648\u06d5."})
-            try:
-                oc_request("/session/%s/abort" % sid, {}, timeout=10)
-            except Exception:
-                pass
-            break
+        # 3.35: long silence alone NEVER aborts (long tool steps).
+        # Heartbeat above + dead-backend restart; only user Stop or
+        # a real session error/idle ends the turn.
     if not result["text"] and not result["error"] and \
             not _current["stopped"]:
         # 3.34: distinguish the real cause, never blame the free-model
@@ -1570,6 +1616,8 @@ def bridge_turn(text, model_id, state, emit):
             result["error"] = "OpenCode returned no reply (no events received)"
             state["_last_error_kind"] = "empty"
     state["_last_error"] = result["error"]
+    state["_last_error_name"] = result.get("error_name") or ""
+    state["_last_error_status"] = result.get("error_status") or 0
     if result["error"] and not _current["stopped"]:
         # 3.27: limit errors are handled by the caller (stop + new
         # seeded session + ready), not shown as a raw error here
@@ -1922,8 +1970,8 @@ def run_bash_tool(command, emit, tool_id=None, announced=False):
                                 stderr=subprocess.STDOUT,
                                 start_new_session=True)
         _current["proc"] = proc
-        deadline = time.time() + 3600
         last_out = time.time()
+        last_hb = time.time()
         out = ""
         fd = proc.stdout.fileno()
         os.set_blocking(fd, False)
@@ -1936,14 +1984,13 @@ def run_bash_tool(command, emit, tool_id=None, announced=False):
                 emit({"t": "tool_output", "id": tool_id or "bash",
                       "text": "\n[stopped]"})
                 break
-            if time.time() > deadline or \
-                    time.time() - last_out > 900:
-                try: os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception: pass
-                out += "\n[timeout: no output for 900s]"
-                emit({"t": "tool_output", "id": tool_id or "bash",
-                      "text": "\n[timeout: no output for 900s]"})
-                break
+            if time.time() - last_out > 300 and \
+                    time.time() - last_hb > 300:
+                # 3.35: silent long command keeps running; heartbeat
+                last_hb = time.time()
+                emit({"t": "wait", "text":
+                      "\u0641\u06d5\u0631\u0645\u0627\u0646\u06d5\u06a9\u06d5 \u0647\u06ce\u0634\u062a\u0627 \u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026 (" +
+                      str(int(time.time() - last_out)) + "s)"})
             r, _, _ = select.select([fd], [], [], 0.25)
             if r:
                 try:
@@ -2125,7 +2172,7 @@ def custom_turn(text, p, model_id, state, emit):
                                "input_schema": t["params"]}
                               for t in CUSTOM_TOOLS]}
             blocks = {}
-            with prov_open(p, "/messages", body, timeout=900) as r:
+            with prov_open(p, "/messages", body, timeout=3600) as r:
                 _current["resp"] = r
                 if "text/event-stream" not in (r.headers.get(
                         "Content-Type") or ""):
@@ -2192,7 +2239,7 @@ def custom_turn(text, p, model_id, state, emit):
                                "parameters": t["params"]}
                               for t in CUSTOM_TOOLS]}
             calls = {}
-            with prov_open(p, "/responses", body, timeout=900) as r:
+            with prov_open(p, "/responses", body, timeout=3600) as r:
                 _current["resp"] = r
                 if "text/event-stream" not in (r.headers.get(
                         "Content-Type") or ""):
@@ -2267,7 +2314,7 @@ def custom_turn(text, p, model_id, state, emit):
                                             "parameters": t["params"]}}
                               for t in CUSTOM_TOOLS]}
             calls = {}
-            with prov_open(p, "/chat/completions", body, timeout=900) as r:
+            with prov_open(p, "/chat/completions", body, timeout=3600) as r:
                 _current["resp"] = r
                 if "text/event-stream" not in (r.headers.get(
                         "Content-Type") or ""):
@@ -2966,10 +3013,22 @@ body{background:
  overflow:hidden;text-overflow:ellipsis}
 .msel{color:#a3c585;font-weight:700;flex:none}
 #modelrefresh{margin-top:10px}
+
+.vpnalert{display:flex;gap:12px;align-items:center;margin:14px 4px;
+ padding:16px 18px;border-radius:18px;direction:rtl;
+ background:linear-gradient(145deg,#2e2a26,#241f1c);
+ border:1px solid #d97757;box-shadow:0 8px 28px rgba(0,0,0,.45),
+ inset 0 1px 0 rgba(243,237,228,.08)}
+.vpnalert svg{flex:0 0 auto}
+.vpnalert .vt{font-family:CyberVazir,CyberNaskh,CyberArabic,sans-serif;
+ font-size:21px;font-weight:700;line-height:1.9;color:#f3ede4;
+ letter-spacing:0}
+.vpnalert .vs{font-family:CyberVazir,CyberNaskh,sans-serif;
+ font-size:14.5px;line-height:1.8;color:#c4b8a8}
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.25</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.35</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -3535,7 +3594,13 @@ function stopReq(){if(!busy||stopping)return;stopping=true;
  fetch('/stop',{method:'POST'}).catch(()=>{})}
 send.onclick=()=>{if(busy){stopReq();return}go()};
 send.innerHTML=ICON.send;
-async function go(){const text=inp.value.trim();if(!text||busy)return;
+async function go(){const text=inp.value.trim();if(!text)return;
+ if(busy){try{await fetch('/queue',{method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({text})});
+  inp.value='';inp.style.height='auto';
+  line('sys','✻','\u0644\u06d5 \u0695\u06cc\u0632\u062f\u0627\u06cc\u06d5 \u2014 \u0628\u06d5\u062e\u06c6\u06a9\u0627\u0631 \u062f\u06d5\u0646\u06ce\u0631\u062f\u0631\u06ce\u062a: '+text)}
+  catch(e){}return}
  closeSlash();kbBlur();/*3.22: sending closes keyboard, never reopens*/
  if(text==='/help'){inp.value='';inp.style.height='auto';
   line('sys','\u273b',SLASH.map(c=>c[0]+' \u2014 '+c[1]).join('\n'));
@@ -3580,15 +3645,23 @@ async function go(){const text=inp.value.trim();if(!text||busy)return;
      '<span class="stepic">'+ICON.info+'</span><span dir="auto">'+
      esc(ev.text)+'</span>')}
     else if(ev.t==='error'){thinkDone();finishSeg();cur=null;acc='';line('err','●',ev.text)}
+     else if(ev.t==='vpn_alert'){thinkDone();finishSeg();cur=null;acc='';
+      vpnCard(ev);
+      if(ev.restore_input){inp.value=ev.restore_input;
+       inp.style.height='auto'}}
+     else if(ev.t==='queued'){status.textContent='\u0644\u06d5 \u0695\u06cc\u0632\u062f\u0627\u06cc\u06d5 ('+ev.pos+') \u2014 \u0628\u06d5\u062e\u06c6\u06a9\u0627\u0631 \u062f\u06d5\u0646\u06ce\u0631\u062f\u0631\u06ce\u062a'}
     else if(ev.t==='notice'){thinkDone();line('sys','✻',ev.text);
      if(ev.restore_input){const inp=document.getElementById('inp');
       if(inp&&!inp.value)inp.value=ev.restore_input}}
+     else if(ev.t==='error'&&ev.restore_input){inp.value=ev.restore_input}
     else if(ev.t==='system'&&ev.model){status.textContent=ev.model;
      var hm=document.getElementById('hdr-model');hm.textContent=ev.model;hm.title=ev.model}
     else if(ev.t==='wait'){status.textContent=ev.text}
    }}
   thinkDone();finishSeg()}
- catch(e){thinkDone();finishSeg();line('err','●','هەڵە: '+e)}
+ catch(e){thinkDone();finishSeg();
+   status.textContent='Claude \u0647\u06ce\u0634\u062a\u0627 \u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026';
+   jobRecover()}
  setBusy(false);stopSpin();
  if(pendingAnswer){const t=pendingAnswer;pendingAnswer=null;
   inp.value=t;go()}
@@ -3822,7 +3895,34 @@ if(location.search.indexOf('providers')>=0)openProv();
 else loadProviders();
 
 document.getElementById('hdr-model').onclick=function(){this.classList.toggle('open')};
-hist();health();models(false);
+function vpnCard(ev){
+ const t=LANG==='ar'?(ev.ar||ev.text):LANG==='en'?(ev.en||ev.text):ev.text;
+ const sub=LANG==='ar'?'\u0627\u0644\u0639\u0645\u0644 \u0645\u062d\u0641\u0648\u0638 \u2014 \u0633\u064a\u0643\u0645\u0644 \u0645\u0646 \u062d\u064a\u062b \u062a\u0648\u0642\u0641'
+  :LANG==='en'?'Your work is saved \u2014 it resumes where it stopped'
+  :'\u06a9\u0627\u0631\u06d5\u06a9\u06d5\u062a \u067e\u0627\u0631\u06ce\u0632\u0631\u0627\u0648\u06d5 \u2014 \u0644\u06d5\u0648 \u0634\u0648\u06ce\u0646\u06d5\u0648\u06d5 \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u062f\u06d5\u0628\u06ce\u062a';
+ const d=document.createElement('div');d.className='vpnalert';
+ d.setAttribute('dir',LANG==='en'?'ltr':'rtl');
+ d.innerHTML='<svg width="34" height="34" viewBox="0 0 24 24" fill="none">'
+  +'<circle cx="12" cy="12" r="10" stroke="#d97757" stroke-width="1.6"/>'
+  +'<path d="M12 7v6" stroke="#e8a184" stroke-width="2.2" stroke-linecap="round"/>'
+  +'<circle cx="12" cy="16.6" r="1.4" fill="#e8a184"/></svg>'
+  +'<div><div class="vt"></div><div class="vs"></div></div>';
+ d.querySelector('.vt').textContent=t;
+ d.querySelector('.vs').textContent=sub;
+ chat.appendChild(d);scrollEnd()}
+async function jobRecover(){
+ try{const r=await fetch('/job');const j=await r.json();
+  if(j.pending_sessions&&j.pending_sessions.length&&!inp.value){
+   inp.value='\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5'}
+  if(j.status==='running'){
+   status.textContent='Claude \u0647\u06ce\u0634\u062a\u0627 \u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026';
+   const iv=setInterval(async()=>{
+    try{const r2=await fetch('/job');const j2=await r2.json();
+     if(j2.status!=='running'){clearInterval(iv);hist();
+      status.textContent='\u0626\u0627\u0645\u0627\u062f\u06d5\u06cc\u06d5 \u2713'}}
+    catch(e){}},4000)}
+ }catch(e){}}
+hist();health();models(false);jobRecover();
 </script>
 
 <style>
@@ -4000,6 +4100,202 @@ document.getElementById('sessnew').onclick=async()=>{
 </script>
 </body></html>"""
 
+
+# ---------- 3.35 never-stop job manager ----------
+# A turn runs in a background worker, NOT inside the HTTP request.
+# WebView/background disconnect can no longer kill Claude/OpenCode.
+# Queue + pending-limit work are persisted per chat session (isolation:
+# session A pending/queue never resumes inside session B).
+JOB_FILE = os.environ.get("CYBER_JOB_FILE", "/root/.claude-chat-job.json")
+ALERT_FILE = os.environ.get("CYBER_ALERT_FILE", "/root/.claude-alert.json")
+_job_lock = threading.Lock()
+_job = {"status": "idle", "queue": [], "pending": {}, "events": [],
+        "current": None, "last_done_id": None, "attached": 0,
+        "worker": False}
+
+def _job_save_locked():
+    try:
+        data = {"status": _job["status"], "queue": _job["queue"],
+                "pending": _job["pending"], "current": _job["current"],
+                "last_done_id": _job["last_done_id"],
+                "events": _job["events"][-300:]}
+        tmp = JOB_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, JOB_FILE)
+    except Exception:
+        pass
+
+def _job_load():
+    try:
+        with open(JOB_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        _job["queue"] = d.get("queue") or []
+        _job["pending"] = d.get("pending") or {}
+        _job["last_done_id"] = d.get("last_done_id")
+        cur = d.get("current")
+        if d.get("status") == "running" and cur and cur.get("text"):
+            # crash/background-kill recovery: same session, same text,
+            # front of queue. Nothing is forgotten or mixed.
+            cur = dict(cur); cur["recovered"] = True
+            _job["queue"] = [cur] + _job["queue"]
+        _job["status"] = "idle"; _job["current"] = None
+    except Exception:
+        pass
+
+def _write_alert(kind):
+    texts = {
+        "vpn": VPN_ALERT,
+        "done": {"ku": "Claude \u062a\u06d5\u0648\u0627\u0648 \u0628\u0648\u0648 \u2713",
+                 "ar": "\u0627\u0646\u062a\u0647\u0649 Claude \u2713",
+                 "en": "Claude finished \u2713"},
+    }
+    t = texts.get(kind) or texts["done"]
+    try:
+        tmp = ALERT_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"id": uuid.uuid4().hex, "type": kind,
+                       "ts": int(time.time()), "ku": t["ku"],
+                       "ar": t["ar"], "en": t["en"]}, f,
+                      ensure_ascii=False)
+        os.replace(tmp, ALERT_FILE)
+    except Exception:
+        pass
+
+def _set_pending(session_id, text, model):
+    with _job_lock:
+        _job["pending"][session_id] = {
+            "text": text, "model": model, "ts": int(time.time())}
+        _job_save_locked()
+
+def _pop_pending(session_id):
+    with _job_lock:
+        p = _job["pending"].pop(session_id, None)
+        if p:
+            _job_save_locked()
+        return p
+
+def _enqueue(text, session_id, model):
+    item = {"id": uuid.uuid4().hex[:12], "text": text,
+            "session_id": session_id, "model": model,
+            "ts": int(time.time())}
+    with _job_lock:
+        _job["queue"].append(item)
+        pos = len(_job["queue"]) - (1 if _job["status"] == "running"
+                                    else 0)
+        _job_save_locked()
+        start = not _job["worker"]
+        if start:
+            _job["worker"] = True
+    if start:
+        threading.Thread(target=_job_worker, daemon=True,
+                         name="claude-job").start()
+    return item["id"], max(pos, 0)
+
+def _job_worker():
+    while True:
+        with _job_lock:
+            if not _job["queue"]:
+                _job["status"] = "idle"; _job["current"] = None
+                _job["worker"] = False
+                _job_save_locked()
+                return
+            item = _job["queue"].pop(0)
+            _job["status"] = "running"; _job["current"] = item
+            _job["events"] = []
+            _job_save_locked()
+        started = time.time()
+        last_save = [0.0]
+        def emit(ev):
+            with _job_lock:
+                _job["events"].append(ev)
+                if len(_job["events"]) > 3000:
+                    del _job["events"][:1000]
+                if time.time() - last_save[0] > 5:
+                    last_save[0] = time.time()
+                    _job_save_locked()
+        with _lock:
+            try:
+                _run_send_turn(item["text"], emit,
+                               item.get("session_id"),
+                               item.get("model"))
+            except Exception as e:
+                emit({"t": "error", "text": redact(str(e))[:500]})
+                emit({"t": "done", "model": item.get("model")})
+        dur = time.time() - started
+        with _job_lock:
+            _job["last_done_id"] = item["id"]
+            _job["last_events"] = list(_job["events"])
+            _job["status"] = "idle"; _job["current"] = None
+            attached = _job["attached"]
+            _job_save_locked()
+        if dur > 45 and not _current["stopped"]:
+            _write_alert("done")
+
+def _job_public(since=0):
+    with _job_lock:
+        return {"status": _job["status"],
+                "current_id": (_job["current"] or {}).get("id"),
+                "current_session": (_job["current"] or {}).get(
+                    "session_id"),
+                "last_done_id": _job["last_done_id"],
+                "queue": [{"id": q["id"],
+                           "session_id": q.get("session_id")}
+                          for q in _job["queue"]],
+                "pending_sessions": list(_job["pending"].keys()),
+                "events": _job["events"][since:],
+                "event_count": len(_job["events"])}
+
+def _custom_turn_retry(text, prov, cmodel, state, emit):
+    # stream drop / 5xx: silent retry with backoff; limit: no retry
+    for attempt in range(4):
+        try:
+            return custom_turn(text, prov, cmodel, state, emit)
+        except ProvError as e:
+            if classify_limit(e.msg, e.status) or attempt == 3 or \
+                    e.status not in (0, 502, 503, 504):
+                raise
+            emit({"t": "wait", "text":
+                  "\u067e\u06d5\u06cc\u0648\u06d5\u0646\u062f\u06cc\u06cc\u06d5\u06a9\u06d5 \u067e\u0686\u0695\u0627\u060c \u0628\u06d5\u062e\u06c6\u06a9\u0627\u0631 \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u062f\u06d5\u0628\u0645\u2026"})
+            time.sleep(3 * (attempt + 1))
+        except Exception as e:
+            t = str(e).lower()
+            if attempt == 3 or not any(k in t for k in (
+                    "connection", "econn", "socket", "timed out",
+                    "timeout", "reset", "broken pipe")):
+                raise
+            emit({"t": "wait", "text":
+                  "\u067e\u06d5\u06cc\u0648\u06d5\u0646\u062f\u06cc\u06cc\u06d5\u06a9\u06d5 \u067e\u0686\u0695\u0627\u060c \u0628\u06d5\u062e\u06c6\u06a9\u0627\u0631 \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u062f\u06d5\u0628\u0645\u2026"})
+            time.sleep(3 * (attempt + 1))
+
+def _bridge_supervisor():
+    # OpenCode<->Claude bridge: if OpenCode dies while a job runs or
+    # the selected model is an OpenCode model, restart it. Heartbeat
+    # supervision, backoff inside ensure_opencode spawn lock.
+    while True:
+        time.sleep(15)
+        try:
+            with _job_lock:
+                running = _job["status"] == "running"
+                cur_model = ((_job["current"] or {}).get("model")
+                             or "")
+            want = running and cur_model.startswith("opencode/")
+            if want and not oc_health(2):
+                ensure_opencode(wait=120)
+        except Exception:
+            pass
+
+_job_load()
+threading.Thread(target=_bridge_supervisor, daemon=True,
+                 name="bridge-supervisor").start()
+if _job["queue"]:
+    with _job_lock:
+        _job["worker"] = True
+    threading.Thread(target=_job_worker, daemon=True,
+                     name="claude-job-recovery").start()
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a):
@@ -4035,6 +4331,12 @@ class H(BaseHTTPRequestHandler):
                          "OpenCode ناوخۆیی کار ناکات — تابـی OpenCode "
                          "بکەرەوە یان Restart دابگرە"},
                 ensure_ascii=False))
+        elif self.path.startswith("/job"):
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            since = int((q.get("since") or ["0"])[0] or 0)
+            self._send(200, json.dumps(_job_public(since),
+                                       ensure_ascii=False))
         elif self.path == "/health":
             self._send(200, json.dumps({"ok": True, "fcc": fcc_ok(),
                                         "opencode": oc_health(1.5)}))
@@ -4390,6 +4692,21 @@ class H(BaseHTTPRequestHandler):
                                  daemon=True).start()
             self._send(200, '{"ok":true}')
             return
+        if self.path == "/queue":
+            try:
+                qtext = (json.loads(raw or b"{}").get("text")
+                         or "").strip()
+            except Exception:
+                qtext = ""
+            if not qtext:
+                self._send(400, '{"error":"empty"}'); return
+            _st = load_state()
+            _jid, _pos = _enqueue(qtext, _st.get("id"),
+                                  _st.get("model"))
+            self._send(200, json.dumps(
+                {"ok": True, "queued": _pos, "job_id": _jid},
+                ensure_ascii=False))
+            return
         if self.path != "/send":
             self._send(404, "{}")
             return
@@ -4400,269 +4717,405 @@ class H(BaseHTTPRequestHandler):
         if not text:
             self._send(400, '{"error":"empty"}')
             return
-        if not _lock.acquire(blocking=False):
-            self._send(409, '{"error":"busy"}')
-            return
+        _st = load_state()
+        _jid, _pos = _enqueue(text, _st.get("id"), _st.get("model"))
+        # stream this job events; disconnect only detaches the
+        # viewer, the background job keeps running (3.35 root fix)
         try:
             self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Content-Type",
+                             "application/x-ndjson; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
-            def emit(ev):
-                self.wfile.write((json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8"))
+            with _job_lock:
+                _job["attached"] += 1
+            _since = 0; _hb_at = time.time()
+            if _pos > 0:
+                self.wfile.write((json.dumps(
+                    {"t": "queued", "pos": _pos},
+                    ensure_ascii=False) + "\n").encode("utf-8"))
                 self.wfile.flush()
-            state = load_state()
-            model = state.get("model") or "gpt-6.1-sol"
-            _hist_chars = sum(len(m.get("text") or "")
-                              for m in (state.get("history") or []))
-            if ac_enabled() and _hist_chars > 110000:
-                _backend = ("opencode" if model.startswith("opencode/")
-                            else "custom" if model.startswith("custom:")
-                            else "claude")
-                emit({"t": "user", "id": new_msg_id()})
-                ns = rollover_events(state, text,
-                                     "context nearly full (%d chars)"
-                                     % _hist_chars, _backend, emit)
-                if ns is not None:
-                    emit({"t": "done", "session_id": None,
-                          "model": model})
-                    return
-            _current["stopped"] = False
-            _current["resp"] = None
-            user_entry = {"id": new_msg_id(), "role": "user",
-                          "text": text, "model": model,
-                          "ts": int(time.time())}
-            emit({"t": "user", "id": user_entry["id"]})
-            if model.startswith("custom:"):
-                rest = model[len("custom:"):]
-                pid, _, cmodel = rest.partition("/")
-                prov = provider_find(pid)
-                if not prov or not cmodel:
-                    emit({"t": "error",
-                          "text": "پڕۆڤایدەرەکە نەدۆزرایەوە — لە ⚙ پڕۆڤایدەرەکان بیپشکنە."})
-                    emit({"t": "done", "model": model})
-                    return
-                reply = ""
-                prov_err = None
-                try:
-                    reply = custom_turn(text, prov, cmodel, state, emit)
-                except ProvError as e:
-                    prov_err = e
-                    if classify_limit(e.msg, e.status) == "transient" \
-                            and not _current["stopped"]:
-                        emit({"t": "wait", "text": "سنووری کاتییە، "
-                              "کەمێک چاوەڕێ دەکەم و هەمان جلسە "
-                              "دووبارە هەوڵ دەدەمەوە…"})
-                        time.sleep(5)
-                        try:
-                            reply = custom_turn(text, prov, cmodel,
-                                                state, emit)
-                            prov_err = None
-                        except ProvError as e2:
-                            prov_err = e2
-                except Exception as e:
-                    if not _current["stopped"]:
-                        emit({"t": "error",
-                              "text": prov_clean_error(prov, str(e))})
-                if prov_err is not None and not _current["stopped"]:
-                    if classify_limit(prov_err.msg,
-                                      prov_err.status) == "rollover":
-                        # STOP, new seeded session, ready, NO resend
-                        ns = rollover_events(state, text, prov_err.msg,
-                                             "custom", emit)
-                        if ns is not None:
-                            emit({"t": "done", "session_id": None,
-                                  "model": model})
-                            return
-                    emit({"t": "error", "text": prov_err.msg})
-                _current["resp"] = None
-                if _current["stopped"]:
-                    emit({"t": "error", "text": "وەستێنرا ■"})
-                state.setdefault("history", []).append(user_entry)
-                if reply:
-                    state["history"].append(
-                        {"id": new_msg_id(), "role": "assistant",
-                         "text": reply, "model": model})
-                append_seed(state, "custom", text, reply)
-                save_state(state)
-                emit({"t": "done", "session_id": None, "model": model})
-                return
-            if model.startswith("opencode/"):
-                # bridge path: bypass FCC, straight to local OpenCode
-                reply = bridge_turn(text, model.split("/", 1)[1], state, emit)
-                oc_err = state.pop("_last_error", None)
-                if oc_err and classify_limit(oc_err) == "transient" \
-                        and not reply and not _current["stopped"]:
-                    emit({"t": "wait", "text": "سنووری کاتیی OpenCodeـە، "
-                          "کەمێک چاوەڕێ دەکەم و هەمان جلسە دووبارە "
-                          "هەوڵ دەدەمەوە…"})
-                    time.sleep(5)
-                    reply = bridge_turn(text, model.split("/", 1)[1],
-                                        state, emit)
-                    oc_err = state.pop("_last_error", None)
-                oc_kind = state.pop("_last_error_kind", None)
-                if oc_kind in ("kill", "empty") and not reply \
-                        and not _current["stopped"]:
-                    emit({"t": "wait", "text":
-                          ("OpenCode \u0644\u06d5 \u0628\u0627\u06a9\u06af\u0631\u0627\u0648\u0646\u062f\u062f\u0627 \u06a9\u0648\u0698\u0631\u0627\u0648\u06d5\u060c \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u062f\u06d5\u0633\u062a\u06cc \u067e\u06ce \u062f\u06d5\u06a9\u0631\u06ce\u062a\u06d5\u0648\u06d5 \u0648 \u0647\u06d5\u0645\u0627\u0646 \u067e\u0631\u0633\u06cc\u0627\u0631 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u062f\u06d5\u0646\u06ce\u0631\u062f\u0631\u06ce\u062a\u06d5\u0648\u06d5\u2026"
-                           if oc_kind == "kill" else
-                           "OpenCode \u0648\u06d5\u06b5\u0627\u0645\u06cc \u0628\u06d5\u062a\u0627\u06b5\u06cc \u062f\u0627\u06cc\u06d5\u0648\u06d5 (\u0633\u0646\u0648\u0648\u0631 \u0646\u06cc\u06cc\u06d5)\u060c \u06cc\u06d5\u06a9 \u062c\u0627\u0631 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u0647\u06d5\u0648\u06b5 \u062f\u06d5\u062f\u06d5\u0645\u06d5\u0648\u06d5\u2026")})
-                    ensure_opencode(wait=120, emit=emit)
-                    reply = bridge_turn(text, model.split("/", 1)[1],
-                                        state, emit)
-                    oc_err = state.pop("_last_error", None)
-                    oc_kind = state.pop("_last_error_kind", None)
-                    if oc_kind == "kill" and not reply:
-                        emit({"t": "error", "text":
-                              "OpenCode \u0644\u06d5 \u0628\u0627\u06a9\u06af\u0631\u0627\u0648\u0646\u062f\u062f\u0627 \u06a9\u0648\u0698\u0631\u0627\u0648\u06d5 \u0648 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u062f\u06d5\u0633\u062a\u06cc \u067e\u06ce \u0646\u06d5\u06a9\u0631\u0627\u06cc\u06d5\u0648\u06d5 \u2014 \u067e\u0627\u062a\u0631\u06cc\u06cc\u06d5\u06a9\u06d5 \u0628\u06a9\u06d5 \u0628\u06d5 Unrestricted \u0644\u06d5 \u0695\u06ce\u06a9\u062e\u0633\u062a\u0646\u06cc \u0626\u06d5\u067e\u06d5\u06a9\u06d5\u062f\u0627."})
-                    elif oc_kind == "empty" and not reply and \
-                            classify_limit(oc_err or "") is None:
-                        emit({"t": "error", "text":
-                              "OpenCode \u0648\u06d5\u06b5\u0627\u0645\u06cc \u0628\u06d5\u062a\u0627\u06b5\u06cc \u062f\u0627\u06cc\u06d5\u0648\u06d5 \u0648 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5\u0634 \u0647\u06d5\u0631 \u0648\u0627\u06cc\u06d5 \u2014 \u0626\u06d5\u0645\u06d5 \u0633\u0646\u0648\u0648\u0631 \u0646\u06cc\u06cc\u06d5\u060c \u0645\u06c6\u062f\u06cc\u0644\u06ce\u06a9\u06cc \u062a\u0631 \u062a\u0627\u0642\u06cc \u0628\u06a9\u06d5\u0631\u06d5\u0648\u06d5."})
-                if oc_err and classify_limit(oc_err) == "rollover" \
-                        and not _current["stopped"]:
-                    # STOP, new seeded session inside OpenCode itself,
-                    # ready, NO message sent, text back in input box.
-                    ns = rollover_events(state, text, oc_err,
-                                         "opencode", emit)
-                    if ns is not None:
-                        emit({"t": "done",
-                              "session_id": ns.get("oc_session_id"),
-                              "model": model})
-                        return
-                if _current["stopped"]:
-                    emit({"t": "error", "text": "وەستێنرا ■"})
-                oc_mid = state.pop("_oc_user_msg_id", None)
-                oc_sid_used = state.pop("_oc_session_used", None)
-                if oc_mid:
-                    user_entry["oc_message_id"] = oc_mid
-                    user_entry["oc_session_id"] = oc_sid_used
-                state.setdefault("history", []).append(user_entry)
-                if reply:
-                    state["history"].append(
-                        {"id": new_msg_id(), "role": "assistant",
-                         "text": reply, "model": model})
-                append_seed(state, "oc", text, reply)
-                save_state(state)
-                emit({"t": "done", "session_id": state.get("oc_session_id"),
+            while True:
+                with _job_lock:
+                    _cur = (_job["current"] or {}).get("id")
+                    _done_id = _job["last_done_id"]
+                    if _cur == _jid:
+                        _src = _job["events"]
+                    elif _done_id == _jid:
+                        _src = _job.get("last_events") or []
+                    else:
+                        _src = []
+                    _evs = list(_src[_since:])
+                    _since = len(_src)
+                for _ev in _evs:
+                    self.wfile.write((json.dumps(
+                        _ev, ensure_ascii=False) + "\n").encode("utf-8"))
+                if _evs:
+                    self.wfile.flush(); _hb_at = time.time()
+                if _done_id == _jid and not _evs:
+                    break
+                if time.time() - _hb_at > 25:
+                    self.wfile.write(b'{"t":"ping"}\n')
+                    self.wfile.flush(); _hb_at = time.time()
+                time.sleep(0.25)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with _job_lock:
+                _job["attached"] = max(0, _job["attached"] - 1)
+        return
+
+def _run_send_turn(text, emit, session_id=None, model_override=None):
+    try:
+        state = load_state_for(session_id) or load_state()
+        session_id = state.get("id")
+        model = model_override or state.get("model") or "gpt-6.1-sol"
+        state["model"] = model
+        # 3.35 resume: «بەردەوام بە» in the SAME session resumes the
+        # preserved pending work (genuine-limit pause). Another
+        # session saying it is a normal turn, never consumes it.
+        if is_resume_word(text):
+            _pend = _pop_pending(session_id)
+            if _pend and _pend.get("text"):
+                emit({"t": "notice", "text":
+                      "\u0644\u06d5\u0648 \u0634\u0648\u06ce\u0646\u06d5\u0648\u06d5 \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u062f\u06d5\u0628\u0645 \u06a9\u06d5 \u0648\u06d5\u0633\u062a\u0627\u0628\u0648\u0648\u2026"})
+                text = (_pend["text"] +
+                        "\n\n[\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5 \u2014 continue exactly from where "
+                        "you stopped, full context above.]")
+        _hist_chars = sum(len(m.get("text") or "")
+                          for m in (state.get("history") or []))
+        if ac_enabled() and _hist_chars > 110000:
+            _backend = ("opencode" if model.startswith("opencode/")
+                        else "custom" if model.startswith("custom:")
+                        else "claude")
+            emit({"t": "user", "id": new_msg_id()})
+            ns = rollover_events(state, text,
+                                 "context nearly full (%d chars)"
+                                 % _hist_chars, _backend, emit)
+            if ns is not None:
+                emit({"t": "done", "session_id": None,
                       "model": model})
                 return
-            waited = 0
-            while not fcc_ok() and waited < 180:
-                if waited == 0:
-                    emit({"t": "wait", "text": "FCC دەست پێ دەکات… چاوەڕێ بکە"})
-                time.sleep(2); waited += 2
-            if not fcc_ok():
-                emit({"t": "error", "text": "FCC وەڵام نادات — لۆگ ببینە و Restart دابگرە."})
-                emit({"t": "done"})
+        _current["stopped"] = False
+        _current["resp"] = None
+        user_entry = {"id": new_msg_id(), "role": "user",
+                      "text": text, "model": model,
+                      "ts": int(time.time())}
+        emit({"t": "user", "id": user_entry["id"]})
+        if model.startswith("custom:"):
+            rest = model[len("custom:"):]
+            pid, _, cmodel = rest.partition("/")
+            prov = provider_find(pid)
+            if not prov or not cmodel:
+                emit({"t": "error",
+                      "text": "پڕۆڤایدەرەکە نەدۆزرایەوە — لە ⚙ پڕۆڤایدەرەکان بیپشکنە."})
+                emit({"t": "done", "model": model})
                 return
-            os.makedirs(WORK, exist_ok=True)
-            prompt_text = text
-            if state.get("seed_claude"):
-                # revert fork: fresh Claude session seeded with the
-                # kept context (Claude CLI has no server-side rewind)
-                prompt_text = state["seed_claude"] + "\n\n" + text
-                state["seed_claude"] = None
-            def run_turn(cont):
-                cmd = [CLAUDE_BIN, "-p", "--output-format", "stream-json",
-                       "--verbose", "--include-partial-messages",
-                       "--permission-mode", "bypassPermissions"]
-                user_sys = claude_user_prompt()
-                if user_sys:
-                    cmd += ["--append-system-prompt", user_sys]
-                if model:
-                    cmd += ["--model", model]
-                if cont and state.get("session_id"):
-                    # 3.24 parity: resume the exact shared CLI session
-                    cmd += ["--resume", str(state["session_id"])]
-                elif cont:
-                    cmd.append("--continue")
-                cmd.append(prompt_text)
-                _current["stopped"] = False
-                proc = subprocess.Popen(
-                    cmd, cwd=WORK, env=wrapper_env(), stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, encoding="utf-8", errors="replace",
-                    start_new_session=True)
-                _current["proc"] = proc
-                err_tail = []
-                def drain_err():
+            reply = ""
+            prov_err = None
+            try:
+                reply = _custom_turn_retry(text, prov, cmodel, state, emit)
+            except ProvError as e:
+                prov_err = e
+                if classify_limit(e.msg, e.status) == "transient" \
+                        and not _current["stopped"]:
+                    emit({"t": "wait", "text": "سنووری کاتییە، "
+                          "کەمێک چاوەڕێ دەکەم و هەمان جلسە "
+                          "دووبارە هەوڵ دەدەمەوە…"})
+                    time.sleep(5)
                     try:
-                        for l in proc.stderr:
-                            err_tail.append(l.rstrip())
-                            del err_tail[:-20]
-                    except Exception:
-                        pass
-                threading.Thread(target=drain_err, daemon=True).start()
-                ctx = {"partial": False, "text": "",
-                       "session_id": state.get("session_id"), "result": None}
-                held = []
-                for line in proc.stdout:
-                    for ev in parse_stream_line(line, ctx):
-                        if ev.get("t") == "error":
-                            held.append(ev)
-                        else:
-                            emit(ev)
-                proc.wait()
-                _current["proc"] = None
-                return ctx, held, proc.returncode, err_tail
-            ctx, held, rc, err_tail = run_turn(bool(state.get("session_id")))
-            no_conv = any("No conversation found" in (e.get("text") or "")
-                          for e in held)
-            if no_conv and not ctx["text"] and not _current["stopped"]:
-                state["session_id"] = None
-                ctx, held, rc, err_tail = run_turn(False)
-            held_text = " ".join(e.get("text") or "" for e in held)
-            if classify_limit(held_text + " " +
-                              "\n".join(err_tail)) == "rollover" \
-                    and not ctx["text"] and not _current["stopped"]:
-                # STOP, new seeded session (terminal parity: it is the
-                # active chat session; next Claude turn creates the new
-                # CLI session), ready, NO message sent.
-                ns = rollover_events(state, text, held_text[:500],
-                                     "claude", emit)
-                if ns is not None:
-                    emit({"t": "done", "session_id": None,
-                          "model": model})
-                    return
-            for ev in held:
-                emit(ev)
+                        reply = custom_turn(text, prov, cmodel,
+                                            state, emit)
+                        prov_err = None
+                    except ProvError as e2:
+                        prov_err = e2
+            except Exception as e:
+                if not _current["stopped"]:
+                    emit({"t": "error",
+                          "text": prov_clean_error(prov, str(e))})
+            if prov_err is not None and not _current["stopped"]:
+                if classify_limit(prov_err.msg,
+                                  prov_err.status) == "rollover":
+                    # STOP, new seeded session, ready, NO resend
+                    ns = rollover_events(state, text, prov_err.msg,
+                                         "custom", emit)
+                    if ns is not None:
+                        emit({"t": "done", "session_id": None,
+                              "model": model})
+                        return
+                emit({"t": "error", "text": prov_err.msg})
+            _current["resp"] = None
             if _current["stopped"]:
                 emit({"t": "error", "text": "وەستێنرا ■"})
-            elif rc not in (0, None) and ctx["result"] is None and not held:
-                tail = redact("\n".join(err_tail[-6:]))[:800]
-                emit({"t": "error", "text": "Claude هەڵەی دا (exit %s) %s"
-                      % (rc, tail)})
-            state["session_id"] = ctx.get("session_id") or state.get("session_id")
             state.setdefault("history", []).append(user_entry)
-            if ctx["text"]:
+            if reply:
                 state["history"].append(
                     {"id": new_msg_id(), "role": "assistant",
-                     "text": ctx["text"], "model": model})
-            append_seed(state, "claude", text, ctx["text"])
+                     "text": reply, "model": model})
+            append_seed(state, "custom", text, reply)
             save_state(state)
-            emit({"t": "done", "session_id": state.get("session_id"),
+            emit({"t": "done", "session_id": None, "model": model})
+            return
+        if model.startswith("opencode/"):
+            # bridge path: bypass FCC, straight to local OpenCode.
+            # 3.35: kill/empty/transient/stream-drop auto-recover
+            # silently (retry + backend restart, backoff). ONLY a
+            # verified genuine OpenCode limit shows the VPN alert.
+            reply = ""; oc_err = None; oc_kind = None
+            genuine = False
+            for attempt in range(4):
+                reply = bridge_turn(text, model.split("/", 1)[1],
+                                    state, emit)
+                oc_err = state.pop("_last_error", None)
+                oc_kind = state.pop("_last_error_kind", None)
+                oc_name = state.pop("_last_error_name", "")
+                oc_status = state.pop("_last_error_status", 0)
+                genuine = is_genuine_oc_limit(oc_err, oc_status,
+                                              oc_name)
+                if reply or _current["stopped"] or genuine:
+                    break
+                if attempt == 3:
+                    break
+                if oc_kind in ("kill", "empty"):
+                    emit({"t": "wait", "text":
+                          "OpenCode \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u062f\u06d5\u0633\u062a\u06cc \u067e\u06ce \u062f\u06d5\u06a9\u0631\u06ce\u062a\u06d5\u0648\u06d5 \u0648 \u0647\u06d5\u0645\u0627\u0646 \u06a9\u0627\u0631 \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u062f\u06d5\u0628\u06ce\u062a\u2026"})
+                    ensure_opencode(wait=120, emit=emit)
+                    time.sleep(3 * (attempt + 1))
+                    continue
+                if oc_err and classify_limit(oc_err) == "transient":
+                    emit({"t": "wait", "text":
+                          "\u0633\u0646\u0648\u0648\u0631\u06cc \u06a9\u0627\u062a\u06cc\u06cc\u06d5\u060c \u06a9\u06d5\u0645\u06ce\u06a9 \u0686\u0627\u0648\u06d5\u0695\u06ce \u062f\u06d5\u06a9\u06d5\u0645 \u0648 \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u062f\u06d5\u0628\u0645\u2026"})
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                break
+            if genuine and not _current["stopped"]:
+                # TRULY the OpenCode limit, OpenCode model in Claude:
+                # preserve pending work per session, beautiful VPN
+                # alert + system notification, input ready with
+                # «بەردەوام بە». Rollover (3.27) still applies first
+                # when it is a rollover-class limit.
+                target_sid = session_id
+                if reply:
+                    state.setdefault("history", []).append(user_entry)
+                    state["history"].append(
+                        {"id": new_msg_id(), "role": "assistant",
+                         "text": reply, "model": model})
+                    append_seed(state, "oc", text, reply)
+                    save_state(state)
+                    _set_pending(target_sid,
+                                 "\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5 \u0644\u06d5\u0648 \u0634\u0648\u06ce\u0646\u06d5\u0648\u06d5 \u06a9\u06d5 \u0648\u06d5\u0633\u062a\u0627\u06cc\u062a",
+                                 model)
+                else:
+                    if classify_limit(oc_err) == "rollover":
+                        ns = rollover_events(state, text, oc_err,
+                                             "opencode", emit)
+                        if ns is not None:
+                            target_sid = ns.get("id") or target_sid
+                    _set_pending(target_sid, text, model)
+                _write_alert("vpn")
+                emit({"t": "vpn_alert", "text": VPN_ALERT["ku"],
+                      "ar": VPN_ALERT["ar"], "en": VPN_ALERT["en"],
+                      "restore_input": "\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5",
+                      "backend": "opencode", "model": model})
+                emit({"t": "done", "session_id": target_sid,
+                      "model": model})
+                return
+            if oc_err and classify_limit(oc_err) == "rollover" \
+                    and not _current["stopped"]:
+                # context/session rollover, NOT a genuine quota
+                # limit: 3.27 handoff, no VPN alert.
+                ns = rollover_events(state, text, oc_err,
+                                     "opencode", emit)
+                if ns is not None:
+                    emit({"t": "done",
+                          "session_id": ns.get("oc_session_id"),
+                          "model": model})
+                    return
+            if _current["stopped"]:
+                emit({"t": "error", "text": "\u0648\u06d5\u0633\u062a\u06ce\u0646\u0631\u0627 \u25a0"})
+            elif not reply and oc_kind in ("kill", "empty"):
+                # recovery exhausted: honest named cause, NO VPN
+                # alert, pending preserved for «بەردەوام بە»
+                _set_pending(session_id, text, model)
+                emit({"t": "error", "text":
+                      "OpenCode \u0648\u06d5\u06b5\u0627\u0645\u06cc \u0646\u06d5\u062f\u0627\u06cc\u06d5\u0648\u06d5 \u0648 \u0686\u06d5\u0646\u062f \u062c\u0627\u0631 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u0647\u06d5\u0648\u06b5\u0645 \u062f\u0627\u06cc\u06d5\u0648\u06d5 \u2014 \u06a9\u0627\u0631\u06d5\u06a9\u06d5 \u067e\u0627\u0631\u06ce\u0632\u0631\u0627\u0648\u06d5\u060c \u0628\u06b5\u06ce \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5.",
+                      "restore_input": "\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5"})
+            oc_mid = state.pop("_oc_user_msg_id", None)
+            oc_sid_used = state.pop("_oc_session_used", None)
+            if oc_mid:
+                user_entry["oc_message_id"] = oc_mid
+                user_entry["oc_session_id"] = oc_sid_used
+            if reply or not oc_kind:
+                state.setdefault("history", []).append(user_entry)
+            if reply:
+                state["history"].append(
+                    {"id": new_msg_id(), "role": "assistant",
+                     "text": reply, "model": model})
+            append_seed(state, "oc", text, reply)
+            save_state(state)
+            emit({"t": "done", "session_id": state.get("oc_session_id"),
                   "model": model})
-        except (BrokenPipeError, ConnectionResetError):
-            p = _current.get("proc")
-            if p is not None:
-                try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                except Exception: pass
-            sid = _current.get("oc_session")
-            if sid:
-                _oc_abort(sid)
-        except Exception as e:
-            try:
-                self.wfile.write((json.dumps(
-                    {"t": "error", "text": redact(str(e))[:500]},
-                    ensure_ascii=False) + "\n").encode("utf-8"))
-            except Exception:
-                pass
-        finally:
+            return
+        waited = 0
+        while not fcc_ok() and waited < 1800 \
+                and not _current["stopped"]:
+            if waited % 30 == 0:
+                emit({"t": "wait", "text":
+                      "FCC \u062f\u06d5\u0633\u062a \u067e\u06ce \u062f\u06d5\u06a9\u0627\u062a\u2026 \u0686\u0627\u0648\u06d5\u0695\u06ce \u0628\u06a9\u06d5 (" +
+                      str(waited) + "s)"})
+            time.sleep(2); waited += 2
+        if not fcc_ok():
+            _set_pending(session_id, text, model)
+            emit({"t": "error", "text":
+                  "FCC \u0648\u06d5\u06b5\u0627\u0645 \u0646\u0627\u062f\u0627\u062a \u2014 \u06a9\u0627\u0631\u06d5\u06a9\u06d5 \u067e\u0627\u0631\u06ce\u0632\u0631\u0627\u0648\u06d5\u060c \u0628\u06b5\u06ce \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5.",
+                  "restore_input": "\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5"})
+            emit({"t": "done", "model": model})
+            return
+        os.makedirs(WORK, exist_ok=True)
+        prompt_text = text
+        if state.get("seed_claude"):
+            # revert fork: fresh Claude session seeded with the
+            # kept context (Claude CLI has no server-side rewind)
+            prompt_text = state["seed_claude"] + "\n\n" + text
+            state["seed_claude"] = None
+        def run_turn(cont):
+            cmd = [CLAUDE_BIN, "-p", "--output-format", "stream-json",
+                   "--verbose", "--include-partial-messages",
+                   "--permission-mode", "bypassPermissions"]
+            user_sys = claude_user_prompt()
+            if user_sys:
+                cmd += ["--append-system-prompt", user_sys]
+            if model:
+                cmd += ["--model", model]
+            if cont and state.get("session_id"):
+                # 3.24 parity: resume the exact shared CLI session
+                cmd += ["--resume", str(state["session_id"])]
+            elif cont:
+                cmd.append("--continue")
+            cmd.append(prompt_text)
+            _current["stopped"] = False
+            proc = subprocess.Popen(
+                cmd, cwd=WORK, env=wrapper_env(), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace",
+                start_new_session=True)
+            _current["proc"] = proc
+            err_tail = []
+            def drain_err():
+                try:
+                    for l in proc.stderr:
+                        err_tail.append(l.rstrip())
+                        del err_tail[:-20]
+                except Exception:
+                    pass
+            threading.Thread(target=drain_err, daemon=True).start()
+            ctx = {"partial": False, "text": "",
+                   "session_id": state.get("session_id"), "result": None}
+            held = []
+            _last_line = [time.time()]
+            def _hb():
+                while proc.poll() is None:
+                    time.sleep(20)
+                    if time.time() - _last_line[0] > 60:
+                        emit({"t": "wait", "text":
+                              "Claude \u0647\u06ce\u0634\u062a\u0627 \u06a9\u0627\u0631 \u062f\u06d5\u06a9\u0627\u062a\u2026 (" +
+                              str(int(time.time() - _last_line[0])) +
+                              "s)"})
+                        _last_line[0] = time.time()
+            threading.Thread(target=_hb, daemon=True).start()
+            for line in proc.stdout:
+                _last_line[0] = time.time()
+                for ev in parse_stream_line(line, ctx):
+                    if ev.get("t") == "error":
+                        held.append(ev)
+                    else:
+                        emit(ev)
+            proc.wait()
             _current["proc"] = None
-            _current["oc_session"] = None
-            _lock.release()
+            return ctx, held, proc.returncode, err_tail
+        _orig_prompt = prompt_text
+        ctx, held, rc, err_tail = run_turn(bool(state.get("session_id")))
+        no_conv = any("No conversation found" in (e.get("text") or "")
+                      for e in held)
+        if no_conv and not ctx["text"] and not _current["stopped"]:
+            state["session_id"] = None
+            prompt_text = _orig_prompt
+            ctx, held, rc, err_tail = run_turn(False)
+        # 3.35: Claude/FCC death mid-turn -> silent auto-recovery:
+        # wait for FCC (supervisor restarts it), resume the SAME
+        # Claude session, continue. Never a VPN alert here.
+        for _attempt in range(5):
+            _held_txt = " ".join(e.get("text") or "" for e in held)
+            _err_txt = (_held_txt + " " + "\n".join(err_tail)).lower()
+            _death = (rc not in (0, None) or
+                      any(k in _err_txt for k in (
+                          "econnrefused", "econnreset", "connection",
+                          "socket", "fetch failed", "network")))
+            if (not _death or _current["stopped"] or
+                    classify_limit(_held_txt) == "rollover"):
+                break
+            emit({"t": "wait", "text":
+                  "Claude \u067e\u0686\u0695\u0627\u060c \u0628\u06d5\u062e\u06c6\u06a9\u0627\u0631 \u062f\u0648\u0648\u0628\u0627\u0631\u06d5 \u062f\u06d5\u0633\u062a\u06cc \u067e\u06ce \u062f\u06d5\u06a9\u0627\u062a\u06d5\u0648\u06d5 \u0648 \u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u062f\u06d5\u0628\u06ce\u062a\u2026"})
+            _w = 0
+            while not fcc_ok() and _w < 600 \
+                    and not _current["stopped"]:
+                time.sleep(2); _w += 2
+            time.sleep(3 * (_attempt + 1))
+            _prev_text = ctx.get("text") or ""
+            if ctx.get("session_id"):
+                state["session_id"] = ctx["session_id"]
+            prompt_text = ("\u0628\u06d5\u0631\u062f\u06d5\u0648\u0627\u0645 \u0628\u06d5 \u0644\u06d5\u0648 \u0634\u0648\u06ce\u0646\u06d5\u0648\u06d5 \u06a9\u06d5 \u0648\u06d5\u0633\u062a\u0627\u06cc\u062a"
+                           if _prev_text else _orig_prompt)
+            ctx, held, rc, err_tail = run_turn(
+                bool(state.get("session_id")))
+            if _prev_text and ctx.get("text"):
+                ctx["text"] = _prev_text + ctx["text"]
+            elif _prev_text:
+                ctx["text"] = _prev_text
+        held_text = " ".join(e.get("text") or "" for e in held)
+        if classify_limit(held_text + " " +
+                          "\n".join(err_tail)) == "rollover" \
+                and not ctx["text"] and not _current["stopped"]:
+            # STOP, new seeded session (terminal parity: it is the
+            # active chat session; next Claude turn creates the new
+            # CLI session), ready, NO message sent.
+            ns = rollover_events(state, text, held_text[:500],
+                                 "claude", emit)
+            if ns is not None:
+                emit({"t": "done", "session_id": None,
+                      "model": model})
+                return
+        for ev in held:
+            emit(ev)
+        if _current["stopped"]:
+            emit({"t": "error", "text": "وەستێنرا ■"})
+        elif rc not in (0, None) and ctx["result"] is None and not held:
+            _set_pending(session_id, text, model)
+            tail = redact("\n".join(err_tail[-6:]))[:800]
+            emit({"t": "error", "text": "Claude هەڵەی دا (exit %s) %s"
+                  % (rc, tail)})
+        state["session_id"] = ctx.get("session_id") or state.get("session_id")
+        state.setdefault("history", []).append(user_entry)
+        if ctx["text"]:
+            state["history"].append(
+                {"id": new_msg_id(), "role": "assistant",
+                 "text": ctx["text"], "model": model})
+        append_seed(state, "claude", text, ctx["text"])
+        save_state(state)
+        emit({"t": "done", "session_id": state.get("session_id"),
+              "model": model})
+    except (BrokenPipeError, ConnectionResetError):
+        # 3.35: client disconnected - work continues in background.
+        pass
+    except Exception as e:
+        try:
+            emit({"t": "error", "text": redact(str(e))[:500]})
+        except Exception:
+            pass
+    finally:
+        _current["proc"] = None
+        _current["oc_session"] = None
 
 def _oc_abort(sid):
     try:
@@ -4671,6 +5124,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.24 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.35 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

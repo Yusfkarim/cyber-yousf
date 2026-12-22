@@ -18,6 +18,28 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.35 (2026-12-22) - Claude never stops
+- Turn decoupled from the WebView/HTTP connection: background job
+  worker + persisted per-session queue/pending; disconnect, swipe
+  away, activity death no longer kill Claude/OpenCode work.
+- FGS specialUse + wake/wifi locks renewed, boot receiver,
+  onTaskRemoved/crash restart, battery Unrestricted + autostart +
+  notifications guidance in Access, completion notification.
+- Claude/FCC: no 180s FCC cap, heartbeat, death retry with
+  --resume; FCC supervisor never gives up; Claude chat + OpenCode
+  + bridge supervisors restart dead backends with backoff.
+- Session isolation: each chat session own id/history/model/
+  queue/pending; resume/rollover/recovery never mix sessions.
+- Genuine OpenCode limit ONLY (OpenCode model inside Claude,
+  verified quota/rate-limit payload): beautiful VPN alert card
+  (Vazirmatn, Claude colours) + system notification
+  «بڕۆ VPN داگیرسێنە و بڵێ بەردەوام بە»; pending work preserved,
+  «بەردەوام بە» resumes it. Kill/timeout/empty/stream-drop/
+  uncertain errors auto-recover silently, never that alert.
+- Honest limit: force-stop or restricted battery can still kill
+  the app; set battery Unrestricted, allow notifications, do
+  not force-stop.
+
 ## v3.33 (2026-12-22) - copy button under each Claude answer
 - Small neat pill under every completed AI answer in Claude Code
   chat (terracotta/cream on warm charcoal, inline SVG copy icon,
