@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Cyber Yousf 3.44: IP Changer — Tor network inside the app Alpine.
+# Cyber Yousf 3.45: IP Changer — Tor network inside the app Alpine.
 # ONE master switch, everything automatic: tor + privoxy + lyrebird
 # (obfs4 transport) + libseccomp are BUNDLED inside the APK
 # (assets/tor-bundle.tar.gz, Alpine v3.22 aarch64, see
@@ -22,11 +22,13 @@
 # Localhost-only listeners, no traffic logging, no credentials here.
 # Shizuku system proxy + data-cycle live in MainActivity (Java
 # bridge); this backend never touches Android settings itself.
-import json, os, re, shutil, socket, subprocess, tarfile
+import json, os, re, secrets, shutil, signal, socket, ssl
+import subprocess, tarfile
 import threading, time
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+VERSION = "3.45"
 PORT = int(os.environ.get("CYBER_IP_PORT", "4110"))
 PRIVOXY_PORT = int(os.environ.get("CYBER_PRIVOXY_PORT", "8119"))
 SOCKS_PORT = int(os.environ.get("CYBER_TOR_SOCKS", "9052"))
@@ -68,7 +70,10 @@ IP_URLS = ("https://api.ipify.org", "https://check.torproject.org/api/ip",
            "http://api.ipify.org")
 NEWNYM_MIN_GAP = 10.0          # Tor control rate limit (seconds)
 BOOTSTRAP_TIMEOUT = 120        # direct, then bridges, then honest error
-HEALTH_EVERY = 300             # privoxy IP check while on (SIM data)
+HEALTH_EVERY = 120             # privoxy IP/latency check (SIM-light)
+RACE_N = 5                     # SOCKS identities raced in parallel
+RACE_TIMEOUT = 8.0             # per-identity cap, seconds
+RACE_HOST = "api.ipify.org"    # tiny HTTPS reply: latency + exit IP
 
 _lock = threading.Lock()
 S = {  # live status (persisted subset marked in save_state)
@@ -78,7 +83,8 @@ S = {  # live status (persisted subset marked in save_state)
     "bootstrap": 0,
     "installPct": None, "installNote": "",
     "exitIp": "", "prevIp": "", "directIp": "", "country": "",
-    "latencyMs": None, "bridgeMode": "direct",  # direct|obfs4
+    "latencyMs": None, "fastestMs": None, "racing": False,
+    "raceInfo": "", "bridgeMode": "direct",  # direct|obfs4
     "error": "",               # error code, panel translates
     "errorDetail": "",         # REAL last log lines (panel <details>)
     "bundle": "",              # bundled|apk|"" how tor was installed
@@ -95,6 +101,8 @@ _privoxy = {"proc": None}
 _last_newnym = [0.0]
 _country_cache = {}
 _busy = threading.Lock()       # one start/stop/rotate at a time
+_identity = [None]             # chosen SOCKS identity (user, pass)
+_identity_gen = [0]
 
 
 def now():
@@ -105,6 +113,7 @@ def save_state():
     try:
         d = {k: S[k] for k in ("enabled", "autoRotateMin", "appInternal",
                                "systemProxy", "exitIp", "prevIp",
+                               "fastestMs",
                                "lastRotation", "log", "bridgeMode",
                                "errorDetail", "bundle")}
         tmp = STATE_FILE + ".tmp"
@@ -125,7 +134,8 @@ def load_state():
         with open(STATE_FILE, encoding="utf-8") as f:
             d = json.load(f)
         for k in ("enabled", "autoRotateMin", "appInternal",
-                  "systemProxy", "exitIp", "prevIp", "lastRotation",
+                  "systemProxy", "exitIp", "prevIp", "fastestMs",
+                  "lastRotation",
                   "log", "bridgeMode", "errorDetail", "bundle"):
             if k in d:
                 S[k] = d[k]
@@ -175,7 +185,7 @@ def tor_error_detail():
 def torrc_text(data_dir, bridge_lines=(), transport_bin="",
                max_dirtiness=600):
     lines = [
-        "SocksPort 127.0.0.1:%d" % SOCKS_PORT,
+        "SocksPort 127.0.0.1:%d IsolateSOCKSAuth" % SOCKS_PORT,
         "ControlPort 127.0.0.1:%d" % CONTROL_PORT,
         "CookieAuthentication 1",
         "CookieAuthFile %s/control_auth_cookie" % data_dir,
@@ -184,8 +194,9 @@ def torrc_text(data_dir, bridge_lines=(), transport_bin="",
         "ClientOnly 1",
         "AvoidDiskWrites 1",
         "SafeLogging 1",
-        "CircuitBuildTimeout 30",
-        "LearnCircuitBuildTimeout 0",
+        "CircuitBuildTimeout 25",
+        "LearnCircuitBuildTimeout 1",
+        "MaxClientCircuitsPending 64",
         "NewCircuitPeriod 30",
         "MaxCircuitDirtiness %d" % max(60, int(max_dirtiness)),
         "NumEntryGuards 3",
@@ -200,11 +211,14 @@ def torrc_text(data_dir, bridge_lines=(), transport_bin="",
     return "\n".join(lines) + "\n"
 
 
-def privoxy_text():
+def privoxy_text(identity=None):
     # forward-socks5t = SOCKS5 with remote DNS (no local DNS leak).
+    # identity=(user,pass) pins privoxy to the fastest raced circuit
+    # (Tor IsolateSOCKSAuth: one SOCKS auth pair = one circuit).
+    auth = ("%s:%s@" % identity) if identity else ""
     return "\n".join([
         "listen-address 127.0.0.1:%d" % PRIVOXY_PORT,
-        "forward-socks5t / 127.0.0.1:%d ." % SOCKS_PORT,
+        "forward-socks5t / %s127.0.0.1:%d ." % (auth, SOCKS_PORT),
         "toggle 1",
         "enable-remote-toggle 0",
         "enable-edit-actions 0",
@@ -250,7 +264,7 @@ def fetch_ip(via_proxy, timeout=25):
         t0 = time.time()
         try:
             req = urllib.request.Request(
-                url, headers={"User-Agent": "CyberYousf-IP/3.44"})
+                url, headers={"User-Agent": "CyberYousf-IP/3.45"})
             with opener.open(req, timeout=timeout) as r:
                 body = r.read(4096).decode("utf-8", "ignore")
             m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", body)
@@ -271,7 +285,7 @@ def fetch_country(ip):
     try:
         req = urllib.request.Request(
             "https://ipwho.is/%s?fields=country" % ip,
-            headers={"User-Agent": "CyberYousf-IP/3.44"})
+            headers={"User-Agent": "CyberYousf-IP/3.45"})
         with _opener(True).open(req, timeout=15) as r:
             country = (json.load(r).get("country") or "").strip()
     except Exception:
@@ -303,6 +317,272 @@ def refresh_direct_ip():
     return ip
 
 
+
+# ---------- fastest circuit race (3.45) ----------
+def _socks5_https_ip(identity, timeout=RACE_TIMEOUT, host=RACE_HOST):
+    """One tiny HTTPS GET through Tor SOCKS with this identity.
+    Returns (exit_ip, latency_ms) or (None, None). IsolateSOCKSAuth
+    gives each (user,pass) pair its own circuit, so racing 5 pairs
+    races 5 circuits; the winner is pinned in privoxy."""
+    t0 = time.time()
+    def left():
+        return max(0.5, timeout - (time.time() - t0))
+    user, pw = identity
+    raw = socket.create_connection(("127.0.0.1", SOCKS_PORT),
+                                   timeout=left())
+    try:
+        raw.settimeout(left())
+        raw.sendall(b"\x05\x02\x00\x02")  # no-auth or user/pass
+        resp = raw.recv(2)
+        if len(resp) < 2 or resp[0] != 5:
+            return None, None
+        if resp[1] == 2:
+            ub, pb = user.encode(), pw.encode()
+            raw.sendall(b"\x01" + bytes([len(ub)]) + ub
+                        + bytes([len(pb)]) + pb)
+            resp = raw.recv(2)
+            if len(resp) < 2 or resp[1] != 0:
+                return None, None
+        elif resp[1] != 0:
+            return None, None
+        hb = host.encode()
+        raw.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb
+                    + (443).to_bytes(2, "big"))
+        head = raw.recv(4)
+        if len(head) < 4 or head[1] != 0:
+            return None, None
+        atyp = head[3]
+        if atyp == 1:
+            raw.recv(4)
+        elif atyp == 3:
+            n = raw.recv(1)
+            if n:
+                raw.recv(n[0])
+        elif atyp == 4:
+            raw.recv(16)
+        raw.recv(2)  # bound port
+        raw.settimeout(left())
+        ctx = ssl.create_default_context()
+        with ctx.wrap_socket(raw, server_hostname=host) as tls:
+            raw = None
+            tls.settimeout(left())
+            tls.sendall(("GET / HTTP/1.1\r\nHost: %s\r\n"
+                         "User-Agent: CyberYousf-IP/3.45\r\n"
+                         "Connection: close\r\n\r\n" % host).encode())
+            body = b""
+            while len(body) < 4096:
+                chunk = tls.recv(1024)
+                if not chunk:
+                    break
+                body += chunk
+        m = re.search(rb"\b(\d{1,3}(?:\.\d{1,3}){3})\b", body)
+        if m:
+            return m.group(1).decode(), int((time.time() - t0) * 1000)
+        return None, None
+    except Exception:
+        return None, None
+    finally:
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                pass
+
+
+def new_identities(n=RACE_N):
+    _identity_gen[0] += 1
+    gen = _identity_gen[0]
+    tag = secrets.token_hex(3)
+    return [("cyber%d-%d-%s" % (gen, i, tag),
+             "cyber%d-%d-%s" % (gen, i, tag)) for i in range(n)]
+
+
+def race_circuits(n=RACE_N, timeout=RACE_TIMEOUT, exclude_ip="",
+                  _probe=None, _identities=None):
+    """Race n fresh SOCKS identities in parallel. Returns
+    (chosen_or_None, results). Chosen = fastest success, preferring
+    an exit IP != exclude_ip (rotation). All-fail -> (None, results)
+    and the caller keeps the current circuit: connectivity first."""
+    probe = _probe or _socks5_https_ip
+    identities = _identities or new_identities(n)
+    results = [None] * len(identities)
+    with _lock:
+        S["racing"] = True
+        S["raceInfo"] = "0/%d" % len(identities)
+    def work(i, ident):
+        try:
+            ip, ms = probe(ident, timeout)
+        except Exception:
+            ip, ms = None, None
+        results[i] = {"identity": ident, "ip": ip, "ms": ms,
+                      "ok": bool(ip and ms is not None)}
+        with _lock:
+            done = sum(1 for r in results if r is not None)
+            S["raceInfo"] = "%d/%d" % (done, len(identities))
+    threads = [threading.Thread(target=work, args=(i, ident),
+                                 daemon=True)
+               for i, ident in enumerate(identities)]
+    for t in threads:
+        t.start()
+    deadline = time.time() + timeout + 2
+    for t in threads:
+        t.join(max(0.1, deadline - time.time()))
+    with _lock:
+        S["racing"] = False
+    done = [r for r in results if r is not None]
+    ok = sorted([r for r in done if r["ok"]], key=lambda r: r["ms"])
+    if not ok:
+        return None, done
+    if exclude_ip:
+        fresh = [r for r in ok if r["ip"] != exclude_ip]
+        if fresh:
+            return fresh[0], done
+        return None, done  # all same exit: caller retries NEWNYM
+    return ok[0], done
+
+
+def should_rerace(latency_ms, fastest_ms):
+    """Degraded badly: >4s absolute, or >2.5x the chosen fastest."""
+    if not latency_ms:
+        return False
+    return latency_ms > 4000 or bool(
+        fastest_ms and latency_ms > 2.5 * fastest_ms)
+
+
+def apply_identity(identity):
+    """Pin privoxy to identity: rewrite conf, restart privoxy fast
+    on the SAME port (system proxy never points elsewhere), wait
+    until it listens again. On failure restore the old conf and
+    respawn, so a dead privoxy is never left behind."""
+    conf = os.path.join(BASE, "privoxy.conf")
+    try:
+        with open(conf, encoding="utf-8") as f:
+            old_text = f.read()
+    except Exception:
+        old_text = privoxy_text(_identity[0])
+    with open(conf, "w") as f:
+        f.write(privoxy_text(identity))
+    if restart_privoxy():
+        _identity[0] = identity
+        return True
+    with open(conf, "w") as f:
+        f.write(old_text)
+    restart_privoxy()
+    return False
+
+
+def restart_privoxy():
+    kill_proc(_privoxy)
+    deadline = time.time() + 3
+    while time.time() < deadline and _port_open(PRIVOXY_PORT):
+        time.sleep(0.1)
+    try:
+        env = _clean_env()
+        plog = open(os.path.join(BASE, "privoxy-stdout.log"), "ab")
+        _privoxy["proc"] = subprocess.Popen(
+            [privoxy_bin(), "--no-daemon",
+             os.path.join(BASE, "privoxy.conf")],
+            stdout=plog, stderr=subprocess.STDOUT, env=env,
+            start_new_session=True)
+        _write_pid("privoxy", _privoxy["proc"].pid)
+    except Exception:
+        return False
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        if _privoxy["proc"].poll() is not None:
+            return False
+        if _port_open(PRIVOXY_PORT):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def _port_open(port, timeout=0.4):
+    try:
+        with socket.create_connection(("127.0.0.1", port),
+                                      timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _write_pid(name, pid):
+    try:
+        os.makedirs(BASE, exist_ok=True)
+        with open(os.path.join(BASE, name + ".pid"), "w") as f:
+            f.write(str(int(pid)))
+    except Exception:
+        pass
+
+
+def _read_pid(name):
+    try:
+        with open(os.path.join(BASE, name + ".pid")) as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+
+def _pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _proc_cmdline(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read().replace(b"\x00", b" ").decode(
+                "utf-8", "ignore")
+    except Exception:
+        return ""
+
+
+def kill_stale(needles, pid_names=()):
+    """Kill leftover tor/privoxy/backend from a previous version.
+    Matches pidfiles first, then /proc cmdlines containing a needle.
+    Never kills ourselves or our parent shell. Best-effort, quiet."""
+    me = os.getpid()
+    victims = set()
+    for name in pid_names:
+        pid = _read_pid(name)
+        if pid and pid != me and _pid_alive(pid):
+            victims.add(pid)
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == me or pid == os.getppid():
+                continue
+            cmd = _proc_cmdline(pid)
+            if cmd and any(n in cmd for n in needles):
+                victims.add(pid)
+    except Exception:
+        pass
+    for pid in victims:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    if victims:
+        deadline = time.time() + 4
+        while time.time() < deadline and any(
+                _pid_alive(p) for p in victims):
+            time.sleep(0.2)
+        for pid in victims:
+            if _pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+    return sorted(victims)
+
+
 # ---------- Tor control ----------
 def control_cmd(cmd, timeout=10):
     cookie_path = os.path.join(BASE, "tor", "control_auth_cookie")
@@ -332,25 +612,58 @@ def signal_newnym(wait_rate_limit=True):
 
 
 def rotate_ip(auto=False, max_attempts=5, _newnym=None, _fetch=None,
-              _sleep=None):
-    """NEWNYM + verify exit IP changed; retry up to max_attempts.
-    Returns result dict. _newnym/_fetch/_sleep are test seams."""
+              _sleep=None, _race=None, _apply=None):
+    """NEWNYM + fastest-circuit race; exit IP must change, retry x5
+    (NEWNYM 10s rate limit respected by signal_newnym). The chosen
+    circuit is both a NEW exit and the fastest of the raced set.
+    Race all-fail -> keep current circuit, verify via privoxy.
+    Test seams: _newnym/_fetch/_sleep/_race/_apply."""
     newnym = _newnym or signal_newnym
     fetch = _fetch or (lambda: fetch_ip(True))
     sleep = _sleep or time.sleep
+    race = _race or (lambda exclude: race_circuits(exclude_ip=exclude))
+    apply_id = _apply or apply_identity
     old = S["exitIp"]
     if not old:
         old, _ = fetch()
     result = {"ts": now(), "ok": False, "old": old or "", "new": "",
-              "attempts": 0, "auto": bool(auto)}
+              "attempts": 0, "auto": bool(auto), "fastestMs": None}
     set_state("rotating")
+    last_fastest = None
     try:
         for attempt in range(1, max_attempts + 1):
             result["attempts"] = attempt
             with _lock:
                 S["attempt"] = attempt
             newnym()
-            sleep(3)  # let the new circuit build before checking
+            sleep(1)  # race probes build the new circuits themselves
+            chosen, results = race(old or "")
+            ok_res = [r for r in results if r.get("ok")]
+            if ok_res:
+                last_fastest = min(ok_res, key=lambda r: r["ms"])
+            if chosen and chosen["ip"] != old:
+                if apply_id(chosen["identity"]):
+                    ip, lat = fetch()
+                    ip = ip or chosen["ip"]
+                    if ip != old:
+                        with _lock:
+                            S["prevIp"] = old or S["prevIp"]
+                            S["exitIp"] = ip
+                            S["latencyMs"] = lat or chosen["ms"]
+                            S["fastestMs"] = chosen["ms"]
+                        result.update(ok=True, new=ip,
+                                      fastestMs=chosen["ms"])
+                        break
+                    result["new"] = ip  # same exit; keep trying
+                else:
+                    result["new"] = chosen["ip"]
+                continue
+            if chosen is None and ok_res:
+                # every raced circuit exits at the old IP: retry
+                result["new"] = old or ""
+                continue
+            # race all-fail: fall back to plain NEWNYM verification,
+            # current circuit/privoxy untouched (connectivity first)
             ip, lat = fetch()
             if ip and ip != old:
                 with _lock:
@@ -360,7 +673,16 @@ def rotate_ip(auto=False, max_attempts=5, _newnym=None, _fetch=None,
                 result.update(ok=True, new=ip)
                 break
             if ip:
-                result["new"] = ip  # same exit; keep trying
+                result["new"] = ip
+        if not result["ok"] and last_fastest is not None:
+            # IP would not change, but still pin the fastest circuit
+            # found so traffic is as fast as tested (honest ok=False).
+            if apply_id(last_fastest["identity"]):
+                with _lock:
+                    S["fastestMs"] = last_fastest["ms"]
+                    S["exitIp"] = last_fastest["ip"] or S["exitIp"]
+                result["fastestMs"] = last_fastest["ms"]
+                result["new"] = last_fastest["ip"]
         if result["ok"]:
             with _lock:
                 S["country"] = ""
@@ -372,6 +694,7 @@ def rotate_ip(auto=False, max_attempts=5, _newnym=None, _fetch=None,
     with _lock:
         S["lastRotation"] = result
         S["attempt"] = 0
+        S["racing"] = False
         if S["autoRotateMin"]:
             S["nextRotateAt"] = now() + int(S["autoRotateMin"]) * 60
     set_state("connected" if S["enabled"] else "off")
@@ -429,6 +752,8 @@ def _clean_env():
     for k in list(env):
         if "proxy" in k.lower():
             env.pop(k, None)  # install/verify direct, never via Tor
+    env["no_proxy"] = "127.0.0.1,localhost"
+    env["NO_PROXY"] = "127.0.0.1,localhost"
     return env
 
 
@@ -796,7 +1121,7 @@ def bridge_lines():
             "https://bridges.torproject.org/moat/circumvention/builtin",
             data=b"{}", method="POST",
             headers={"Content-Type": "application/vnd.api+json",
-                     "User-Agent": "CyberYousf-IP/3.44"})
+                     "User-Agent": "CyberYousf-IP/3.45"})
         with _opener(False).open(req, timeout=20) as r:
             data = json.load(r)
         lines = [l for l in data.get("obfs4", []) if valid_bridge(l)]
@@ -845,26 +1170,32 @@ def write_configs(use_bridges):
         f.write(torrc_text(os.path.join(BASE, "tor"), lines,
                            transport_bin(), dirtiness))
     with open(os.path.join(BASE, "privoxy.conf"), "w") as f:
-        f.write(privoxy_text())
+        f.write(privoxy_text(_identity[0]))
     return src
 
 
 def spawn_tor_privoxy():
-    env = dict(os.environ)
-    for k in list(env):
-        if "proxy" in k.lower():
-            env.pop(k, None)
+    # 3.45: a previous version's tor/privoxy may still hold
+    # 9052/8119 after an upgrade (backend replaced, children kept
+    # running). Kill only OUR stale pair before spawning fresh.
+    kill_stale(("tor -f " + os.path.join(BASE, "torrc"),
+                "privoxy --no-daemon " + os.path.join(BASE,
+                                                      "privoxy.conf")),
+               pid_names=("tor", "privoxy"))
+    env = _clean_env()
     logf = open(os.path.join(BASE, "tor-stdout.log"), "ab")
     _tor["proc"] = subprocess.Popen(
         [tor_bin(), "-f", os.path.join(BASE, "torrc")],
         stdout=logf, stderr=subprocess.STDOUT, env=env,
         start_new_session=True)
+    _write_pid("tor", _tor["proc"].pid)
     plog = open(os.path.join(BASE, "privoxy-stdout.log"), "ab")
     _privoxy["proc"] = subprocess.Popen(
         [privoxy_bin(), "--no-daemon",
          os.path.join(BASE, "privoxy.conf")],
         stdout=plog, stderr=subprocess.STDOUT, env=env,
         start_new_session=True)
+    _write_pid("privoxy", _privoxy["proc"].pid)
 
 
 def wait_bootstrap(timeout):
@@ -914,6 +1245,17 @@ def start_tor(use_bridges, timeout=BOOTSTRAP_TIMEOUT):
         return False
     ok = wait_bootstrap(timeout)
     if ok:
+        # 3.45: every connect picks the fastest circuit: race 5
+        # SOCKS identities, pin privoxy to the winner. All-fail
+        # keeps the plain circuit (never break connectivity).
+        try:
+            chosen, _res = race_circuits()
+            if chosen and apply_identity(chosen["identity"]):
+                with _lock:
+                    S["fastestMs"] = chosen["ms"]
+                    S["exitIp"] = chosen["ip"]
+        except Exception:
+            pass
         ip = refresh_exit_ip()
         if ip:
             with _lock:
@@ -1061,6 +1403,28 @@ def supervisor():
                         with _lock:
                             S["exitIp"] = ip
                             S["latencyMs"] = lat
+                            fastest = S["fastestMs"]
+                        # Degraded badly (>2.5x chosen or >4s):
+                        # re-race and pin the new fastest circuit.
+                        if should_rerace(lat, fastest):
+                            if _busy.acquire(blocking=False):
+                                try:
+                                    chosen, _r = race_circuits()
+                                    if chosen and apply_identity(
+                                            chosen["identity"]):
+                                        with _lock:
+                                            S["fastestMs"] = \
+                                                chosen["ms"]
+                                            S["exitIp"] = chosen["ip"]
+                                            S["latencyMs"] = \
+                                                chosen["ms"]
+                                        log_event(
+                                            "fastest_rerace", ip,
+                                            chosen["ip"], True,
+                                            "%dms" % chosen["ms"])
+                                        save_state()
+                                finally:
+                                    _busy.release()
                     else:
                         health_fails += 1
                         log_event("health_fail", ok=False,
@@ -1079,6 +1443,8 @@ def status_json():
     d["obfs4"] = bool(transport_bin())
     d["bundled"] = bundle_marker_ok()
     d.pop("_installDetail", None)
+    d["version"] = VERSION
+    d["pid"] = os.getpid()
     d["torAlive"] = tor_alive()
     d["privoxyPort"] = PRIVOXY_PORT
     d["socksPort"] = SOCKS_PORT
@@ -1114,7 +1480,9 @@ class Handler(BaseHTTPRequestHandler):
             ip = refresh_direct_ip()
             self._json({"ip": ip or "", "ok": bool(ip)})
         elif path == "/health":
-            self._json({"ok": True})
+            self._json({"ok": True, "app": "cyber-ip-changer",
+                        "version": VERSION, "pid": os.getpid(),
+                        "state": S["state"]})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1141,6 +1509,17 @@ class Handler(BaseHTTPRequestHandler):
                         _busy.release()
             threading.Thread(target=go, daemon=True).start()
             self._json({"ok": True})
+        elif path == "/api/shutdown":
+            # newer backend replacing us: stop tor/privoxy cleanly,
+            # then exit so the port frees. Sessions/state on disk
+            # are untouched; new backend auto-resumes if enabled.
+            self._json({"ok": True, "version": VERSION})
+            def _die():
+                time.sleep(0.2)
+                kill_proc(_privoxy)
+                kill_proc(_tor)
+                os._exit(0)
+            threading.Thread(target=_die, daemon=True).start()
         elif path == "/api/config":
             with _lock:
                 if "autoRotateMin" in data:
@@ -1257,9 +1636,9 @@ const Q=new URLSearchParams(location.search);
 let lang=Q.get('lang')||(window.IpBridge&&IpBridge.getLang&&IpBridge.getLang())||'ku';
 if(!['ku','ar','en'].includes(lang))lang='ku';
 const T={
-ku:{title:'گۆڕەری IP — تۆڕی Tor',off:'کوژاوەتەوە',installing:'دادەمەزرێت لەناو ئەپەکە… بێ دابەزاندن',starting:'دەست پێ دەکات…',bootstrapping:'پەیوەست دەبێت بە تۆڕی Tor…',connected:'پەیوەستە ✓ IP گۆڕاوە',rotating:'IPـی نوێ دەهێنێت…',stopping:'دەکوژێتەوە…',error:'هەڵە ڕوویدا',master:'Tor داگیرسێنە',mastersub:'هەمووی خۆکارە و لەناو ئەپەکەدایە: ڕێکخستن، پەیوەستبوون، گۆڕینی IP — هیچ دابەزاندنێک نییە.',newip:'IPـی نوێ',retry:'دووبارە هەوڵ بدە',rot:'گۆڕینی خۆکارانەی IP',offm:'کوژاوە',min:'خولەک',iplbl:'IPـی دەرچوونی ئێستا',prev:'پێشوو',direct:'IPـی ڕاستەقینەی خۆت',country:'وڵات',latency:'خێرایی پشکنین',lastrot:'دوایین گۆڕین',attempt:'هەوڵ',bridge:'ڕێگا',directm:'ڕاستەوخۆ',sys:'پرۆکسی سیستەم (Shizuku)',syssub:'بۆ ئەپەکانی تر — خۆکار دادەنرێت کاتێک Tor داگیرسا.',app:'Claude و OpenCode بە Torـدا',appsub:'لە دەستپێکی داهاتووی ئەجێنتەکە؛ دانیشتنەکان ناسڕدرێنەوە.',noshizuku:'Shizuku ناچالاکە — Tor تەنها لەناو ئەپەکە کاردەکات. بۆ هەموو مۆبایلەکە Shizuku داگیرسێنە.',shizukuok:'Shizuku چالاکە ✓ پرۆکسی سیستەم خۆکار دادەنرێت.',data:'ڕێگای دووەم: گۆڕینی IP بە داتا',datasub:'داتا دەکوژێنێتەوە و داگیرسێنێتەوە تا IP بگۆڕێت (زۆرترین ٥ هەوڵ). پەیوەندی هەمیشە دەگەڕێتەوە.',databtn:'بە داتا IP بگۆڕە',cancel:'وەستاندن',warn:'⚠ Tor هێواشترە و داتا/پاتری زیاتر دەخوات. هەندێک ئەپ پرۆکسی سیستەم پشتگوێ دەخەن (ئەمە تونێلی تەواوی مۆبایل نییە) و هەندێک ماڵپەڕ IPـی Tor بلۆک دەکەن. IPـی نوێ هەمیشە دەپشکنرێت.',log:'دوایین گۆڕینەکان',nextrot:'گۆڕینی داهاتوو لە',sec:'چرکە',err_install_failed:'دامەزراندنی tor/privoxy سەرکەوتوو نەبوو. وردەکارییەکە لە خوارەوە بکەرەوە و دووبارە هەوڵ بدە.',detail:'وردەکاری هەڵە (لۆگی ڕاستەقینە)',err_no_apk:'apk نەدۆزرایەوە لەناو Alpine.',err_bootstrap_failed_bridges:'پەیوەستبوون بە Tor سەرکەوتوو نەبوو، تەنانەت بە bridgeـەکانیش. ڕەنگە ئینتەرنێتەکەت Tor بلۆک بکات — دواتر دووبارە هەوڵ بدە.',err_bootstrap_failed_no_obfs4:'پەیوەستبوون ڕاستەوخۆ بە Tor سەرکەوتوو نەبوو و obfs4 بەردەست نییە بۆ bridge.',err_restart_failed:'Tor وەستا و دەستپێکردنەوەی خۆکار سەرکەوتوو نەبوو. پرۆکسی سیستەم پاک کرایەوە.',connectedEv:'پەیوەست بوو',rotateEv:'IP گۆڕا',offEv:'کوژایەوە',installEv:'دامەزرا',bridgeEv:'bridge بەکارهات',diedEv:'Tor وەستا — خۆکار دەست پێ دەکاتەوە',healthEv:'پشکنینی تەندروستی سەرکەوتوو نەبوو',dataEv:'گۆڕین بە داتا',sameip:'IP هەر وەک خۆی مایەوە دوای هەموو هەوڵەکان',changed:'گۆڕا ✓'},
-ar:{title:'مغيّر IP — شبكة Tor',off:'مطفأ',installing:'جارٍ التثبيت من داخل التطبيق… بدون تنزيل',starting:'جارٍ البدء…',bootstrapping:'جارٍ الاتصال بشبكة Tor…',connected:'متصل ✓ تغيّر IP',rotating:'جارٍ جلب IP جديد…',stopping:'جارٍ الإطفاء…',error:'حدث خطأ',master:'تشغيل Tor',mastersub:'كل شيء تلقائي وداخل التطبيق: الإعداد والاتصال وتغيير IP — بدون أي تنزيل.',newip:'IP جديد',retry:'حاول مجدداً',rot:'تغيير IP تلقائياً',offm:'مطفأ',min:'دقيقة',iplbl:'IP الخروج الحالي',prev:'السابق',direct:'IP الحقيقي',country:'الدولة',latency:'زمن الفحص',lastrot:'آخر تغيير',attempt:'محاولة',bridge:'المسار',directm:'مباشر',sys:'بروكسي النظام (Shizuku)',syssub:'للتطبيقات الأخرى — يُضبط تلقائياً عند تشغيل Tor.',app:'Claude وOpenCode عبر Tor',appsub:'عند بدء الوكيل التالي؛ الجلسات لا تُمسح.',noshizuku:'Shizuku غير نشط — Tor يعمل داخل التطبيق فقط. شغّل Shizuku لكل الهاتف.',shizukuok:'Shizuku نشط ✓ سيُضبط بروكسي النظام تلقائياً.',data:'الطريقة الثانية: تغيير IP بالبيانات',datasub:'يطفئ البيانات ويشغّلها حتى يتغيّر IP (٥ محاولات كحد أقصى). الاتصال يعود دائماً.',databtn:'غيّر IP بالبيانات',cancel:'إيقاف',warn:'⚠ Tor أبطأ ويستهلك بيانات وبطارية أكثر. بعض التطبيقات تتجاهل بروكسي النظام (ليس نفقاً كاملاً للهاتف) وبعض المواقع تحظر IP الخاص بـ Tor. يُتحقق دائماً من IP الجديد.',log:'آخر التغييرات',nextrot:'التغيير التالي بعد',sec:'ثانية',err_install_failed:'فشل تثبيت tor/privoxy. افتح التفاصيل بالأسفل وحاول مجدداً.',detail:'تفاصيل الخطأ (السجل الحقيقي)',err_no_apk:'لم يُعثر على apk داخل Alpine.',err_bootstrap_failed_bridges:'فشل الاتصال بـ Tor حتى عبر الجسور. ربما يحظر مزوّدك Tor — حاول لاحقاً.',err_bootstrap_failed_no_obfs4:'فشل الاتصال المباشر بـ Tor وobfs4 غير متاح للجسور.',err_restart_failed:'توقف Tor وفشلت إعادة التشغيل التلقائية. نُظّف بروكسي النظام.',connectedEv:'اتصل',rotateEv:'تغيّر IP',offEv:'أُطفئ',installEv:'تم التثبيت',bridgeEv:'استُخدم جسر',diedEv:'توقف Tor — إعادة تشغيل تلقائية',healthEv:'فشل فحص الصحة',dataEv:'تغيير بالبيانات',sameip:'بقي IP كما هو بعد كل المحاولات',changed:'تغيّر ✓'},
-en:{title:'IP Changer — Tor network',off:'Off',installing:'Installing from inside the app… no download',starting:'Starting…',bootstrapping:'Connecting to Tor network…',connected:'Connected ✓ IP changed',rotating:'Getting a new IP…',stopping:'Turning off…',error:'Something failed',master:'Turn Tor on',mastersub:'Everything automatic, built into the app: setup, connect, IP rotation — no download needed.',newip:'New IP',retry:'Try again',rot:'Automatic IP rotation',offm:'Off',min:'min',iplbl:'Current exit IP',prev:'Previous',direct:'Your real IP',country:'Country',latency:'Check latency',lastrot:'Last rotation',attempt:'attempt',bridge:'Route',directm:'Direct',sys:'System proxy (Shizuku)',syssub:'For other apps — set automatically when Tor is on.',app:'Claude & OpenCode via Tor',appsub:'From next agent start; sessions are never wiped.',noshizuku:'Shizuku is off — Tor works inside the app only. Start Shizuku for the whole phone.',shizukuok:'Shizuku active ✓ system proxy will be set automatically.',data:'Second method: change IP via mobile data',datasub:'Cycles data off/on until the IP changes (max 5 tries). Connectivity always restored.',databtn:'Change IP via data',cancel:'Stop',warn:'⚠ Tor is slower and uses more data/battery. Some apps ignore the system proxy (this is not a full-device tunnel) and some sites block Tor exit IPs. The new IP is always verified.',log:'Recent changes',nextrot:'Next rotation in',sec:'s',err_install_failed:'Installing tor/privoxy failed. Open the detail below and retry.',detail:'Error detail (real log)',err_no_apk:'apk not found inside Alpine.',err_bootstrap_failed_bridges:'Could not connect to Tor, even via bridges. Your ISP may block Tor — try again later.',err_bootstrap_failed_no_obfs4:'Direct Tor connection failed and obfs4 is unavailable for bridges.',err_restart_failed:'Tor died and auto-restart failed. System proxy was cleared.',connectedEv:'Connected',rotateEv:'IP changed',offEv:'Turned off',installEv:'Installed',bridgeEv:'Bridge used',diedEv:'Tor died — auto-restarting',healthEv:'Health check failed',dataEv:'Data cycle',sameip:'IP stayed the same after all attempts',changed:'Changed ✓'}};
+ku:{title:'گۆڕەری IP — تۆڕی Tor',off:'کوژاوەتەوە',installing:'دادەمەزرێت لەناو ئەپەکە… بێ دابەزاندن',starting:'دەست پێ دەکات…',bootstrapping:'پەیوەست دەبێت بە تۆڕی Tor…',connected:'پەیوەستە ✓ IP گۆڕاوە',rotating:'IPـی نوێ دەهێنێت…',stopping:'دەکوژێتەوە…',error:'هەڵە ڕوویدا',master:'Tor داگیرسێنە',mastersub:'هەمووی خۆکارە و لەناو ئەپەکەدایە: ڕێکخستن، پەیوەستبوون، گۆڕینی IP — هیچ دابەزاندنێک نییە.',newip:'IPـی نوێ',retry:'دووبارە هەوڵ بدە',rot:'گۆڕینی خۆکارانەی IP',offm:'کوژاوە',min:'خولەک',iplbl:'IPـی دەرچوونی ئێستا',prev:'پێشوو',direct:'IPـی ڕاستەقینەی خۆت',country:'وڵات',latency:'خێرایی پشکنین',lastrot:'دوایین گۆڕین',attempt:'هەوڵ',bridge:'ڕێگا',directm:'ڕاستەوخۆ',sys:'پرۆکسی سیستەم (Shizuku)',syssub:'بۆ ئەپەکانی تر — خۆکار دادەنرێت کاتێک Tor داگیرسا.',app:'Claude و OpenCode بە Torـدا',appsub:'لە دەستپێکی داهاتووی ئەجێنتەکە؛ دانیشتنەکان ناسڕدرێنەوە.',noshizuku:'Shizuku ناچالاکە — Tor تەنها لەناو ئەپەکە کاردەکات. بۆ هەموو مۆبایلەکە Shizuku داگیرسێنە.',shizukuok:'Shizuku چالاکە ✓ پرۆکسی سیستەم خۆکار دادەنرێت.',data:'ڕێگای دووەم: گۆڕینی IP بە داتا',datasub:'داتا دەکوژێنێتەوە و داگیرسێنێتەوە تا IP بگۆڕێت (زۆرترین ٥ هەوڵ). پەیوەندی هەمیشە دەگەڕێتەوە.',databtn:'بە داتا IP بگۆڕە',cancel:'وەستاندن',warn:'⚠ Tor هێواشترە و داتا/پاتری زیاتر دەخوات. هەندێک ئەپ پرۆکسی سیستەم پشتگوێ دەخەن (ئەمە تونێلی تەواوی مۆبایل نییە) و هەندێک ماڵپەڕ IPـی Tor بلۆک دەکەن. IPـی نوێ هەمیشە دەپشکنرێت.',log:'دوایین گۆڕینەکان',nextrot:'گۆڕینی داهاتوو لە',sec:'چرکە',err_install_failed:'دامەزراندنی tor/privoxy سەرکەوتوو نەبوو. وردەکارییەکە لە خوارەوە بکەرەوە و دووبارە هەوڵ بدە.',detail:'وردەکاری هەڵە (لۆگی ڕاستەقینە)',err_no_apk:'apk نەدۆزرایەوە لەناو Alpine.',err_bootstrap_failed_bridges:'پەیوەستبوون بە Tor سەرکەوتوو نەبوو، تەنانەت بە bridgeـەکانیش. ڕەنگە ئینتەرنێتەکەت Tor بلۆک بکات — دواتر دووبارە هەوڵ بدە.',err_bootstrap_failed_no_obfs4:'پەیوەستبوون ڕاستەوخۆ بە Tor سەرکەوتوو نەبوو و obfs4 بەردەست نییە بۆ bridge.',err_restart_failed:'Tor وەستا و دەستپێکردنەوەی خۆکار سەرکەوتوو نەبوو. پرۆکسی سیستەم پاک کرایەوە.',connectedEv:'پەیوەست بوو',rotateEv:'IP گۆڕا',offEv:'کوژایەوە',installEv:'دامەزرا',bridgeEv:'bridge بەکارهات',diedEv:'Tor وەستا — خۆکار دەست پێ دەکاتەوە',healthEv:'پشکنینی تەندروستی سەرکەوتوو نەبوو',dataEv:'گۆڕین بە داتا',sameip:'IP هەر وەک خۆی مایەوە دوای هەموو هەوڵەکان',changed:'گۆڕا ✓',fastest:'خێراترین',racing:'خێراترین دەدۆزێتەوە…',raceEv:'خێراترین هەڵبژێردرا'},
+ar:{title:'مغيّر IP — شبكة Tor',off:'مطفأ',installing:'جارٍ التثبيت من داخل التطبيق… بدون تنزيل',starting:'جارٍ البدء…',bootstrapping:'جارٍ الاتصال بشبكة Tor…',connected:'متصل ✓ تغيّر IP',rotating:'جارٍ جلب IP جديد…',stopping:'جارٍ الإطفاء…',error:'حدث خطأ',master:'تشغيل Tor',mastersub:'كل شيء تلقائي وداخل التطبيق: الإعداد والاتصال وتغيير IP — بدون أي تنزيل.',newip:'IP جديد',retry:'حاول مجدداً',rot:'تغيير IP تلقائياً',offm:'مطفأ',min:'دقيقة',iplbl:'IP الخروج الحالي',prev:'السابق',direct:'IP الحقيقي',country:'الدولة',latency:'زمن الفحص',lastrot:'آخر تغيير',attempt:'محاولة',bridge:'المسار',directm:'مباشر',sys:'بروكسي النظام (Shizuku)',syssub:'للتطبيقات الأخرى — يُضبط تلقائياً عند تشغيل Tor.',app:'Claude وOpenCode عبر Tor',appsub:'عند بدء الوكيل التالي؛ الجلسات لا تُمسح.',noshizuku:'Shizuku غير نشط — Tor يعمل داخل التطبيق فقط. شغّل Shizuku لكل الهاتف.',shizukuok:'Shizuku نشط ✓ سيُضبط بروكسي النظام تلقائياً.',data:'الطريقة الثانية: تغيير IP بالبيانات',datasub:'يطفئ البيانات ويشغّلها حتى يتغيّر IP (٥ محاولات كحد أقصى). الاتصال يعود دائماً.',databtn:'غيّر IP بالبيانات',cancel:'إيقاف',warn:'⚠ Tor أبطأ ويستهلك بيانات وبطارية أكثر. بعض التطبيقات تتجاهل بروكسي النظام (ليس نفقاً كاملاً للهاتف) وبعض المواقع تحظر IP الخاص بـ Tor. يُتحقق دائماً من IP الجديد.',log:'آخر التغييرات',nextrot:'التغيير التالي بعد',sec:'ثانية',err_install_failed:'فشل تثبيت tor/privoxy. افتح التفاصيل بالأسفل وحاول مجدداً.',detail:'تفاصيل الخطأ (السجل الحقيقي)',err_no_apk:'لم يُعثر على apk داخل Alpine.',err_bootstrap_failed_bridges:'فشل الاتصال بـ Tor حتى عبر الجسور. ربما يحظر مزوّدك Tor — حاول لاحقاً.',err_bootstrap_failed_no_obfs4:'فشل الاتصال المباشر بـ Tor وobfs4 غير متاح للجسور.',err_restart_failed:'توقف Tor وفشلت إعادة التشغيل التلقائية. نُظّف بروكسي النظام.',connectedEv:'اتصل',rotateEv:'تغيّر IP',offEv:'أُطفئ',installEv:'تم التثبيت',bridgeEv:'استُخدم جسر',diedEv:'توقف Tor — إعادة تشغيل تلقائية',healthEv:'فشل فحص الصحة',dataEv:'تغيير بالبيانات',sameip:'بقي IP كما هو بعد كل المحاولات',changed:'تغيّر ✓',fastest:'الأسرع',racing:'جارٍ البحث عن الأسرع…',raceEv:'اختير الأسرع'},
+en:{title:'IP Changer — Tor network',off:'Off',installing:'Installing from inside the app… no download',starting:'Starting…',bootstrapping:'Connecting to Tor network…',connected:'Connected ✓ IP changed',rotating:'Getting a new IP…',stopping:'Turning off…',error:'Something failed',master:'Turn Tor on',mastersub:'Everything automatic, built into the app: setup, connect, IP rotation — no download needed.',newip:'New IP',retry:'Try again',rot:'Automatic IP rotation',offm:'Off',min:'min',iplbl:'Current exit IP',prev:'Previous',direct:'Your real IP',country:'Country',latency:'Check latency',lastrot:'Last rotation',attempt:'attempt',bridge:'Route',directm:'Direct',sys:'System proxy (Shizuku)',syssub:'For other apps — set automatically when Tor is on.',app:'Claude & OpenCode via Tor',appsub:'From next agent start; sessions are never wiped.',noshizuku:'Shizuku is off — Tor works inside the app only. Start Shizuku for the whole phone.',shizukuok:'Shizuku active ✓ system proxy will be set automatically.',data:'Second method: change IP via mobile data',datasub:'Cycles data off/on until the IP changes (max 5 tries). Connectivity always restored.',databtn:'Change IP via data',cancel:'Stop',warn:'⚠ Tor is slower and uses more data/battery. Some apps ignore the system proxy (this is not a full-device tunnel) and some sites block Tor exit IPs. The new IP is always verified.',log:'Recent changes',nextrot:'Next rotation in',sec:'s',err_install_failed:'Installing tor/privoxy failed. Open the detail below and retry.',detail:'Error detail (real log)',err_no_apk:'apk not found inside Alpine.',err_bootstrap_failed_bridges:'Could not connect to Tor, even via bridges. Your ISP may block Tor — try again later.',err_bootstrap_failed_no_obfs4:'Direct Tor connection failed and obfs4 is unavailable for bridges.',err_restart_failed:'Tor died and auto-restart failed. System proxy was cleared.',connectedEv:'Connected',rotateEv:'IP changed',offEv:'Turned off',installEv:'Installed',bridgeEv:'Bridge used',diedEv:'Tor died — auto-restarting',healthEv:'Health check failed',dataEv:'Data cycle',sameip:'IP stayed the same after all attempts',changed:'Changed ✓',fastest:'Fastest',racing:'Finding the fastest…',raceEv:'Fastest chosen'}};
 const t=T[lang];
 document.documentElement.lang=lang;
 document.documentElement.dir=(lang==='en')?'ltr':'rtl';
@@ -1282,7 +1661,7 @@ async function post(p,d){try{await fetch(p,{method:'POST',headers:{'Content-Type
 function bridgePrefs(){try{return JSON.parse(IpBridge.getPrefs())}catch(e){return{}}}
 function fmtTime(ts){if(!ts)return'';const d=new Date(ts*1000);
  return d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}
-const evName={connected:'connectedEv',rotate:'rotateEv',off:'offEv',install:'installEv',bridge_fallback:'bridgeEv',tor_died_restart:'diedEv',health_fail:'healthEv',data:'dataEv'};
+const evName={connected:'connectedEv',rotate:'rotateEv',off:'offEv',install:'installEv',bridge_fallback:'bridgeEv',tor_died_restart:'diedEv',health_fail:'healthEv',data:'dataEv',fastest_rerace:'raceEv'};
 function render(s){S=s;
  $('master').classList.toggle('on',!!s.enabled);
  $('systgl').classList.toggle('on',!!s.systemProxy);
@@ -1294,6 +1673,7 @@ function render(s){S=s;
  if(s.state==='bootstrapping')st+=' '+s.bootstrap+'%';
  if(s.state==='installing'&&s.installPct!=null)st+=' '+s.installPct+'%';
  if(s.state==='rotating'&&s.attempt)st+=' ('+t.attempt+' '+s.attempt+'/5)';
+ if(s.racing)st=t.racing+(s.raceInfo?' ('+s.raceInfo+')':'');
  $('state').textContent=st;
  $('statemeta').textContent=s.state==='connected'
    ?t.bridge+': '+(s.bridgeMode==='obfs4'?'obfs4 bridge':t.directm)
@@ -1313,7 +1693,8 @@ function render(s){S=s;
  if(s.country)m+=t.country+': <b>'+s.country+'</b><br>';
  if(s.prevIp)m+=t.prev+': <b>'+s.prevIp+'</b><br>';
  if(s.directIp)m+=t.direct+': <b>'+s.directIp+'</b><br>';
- if(s.latencyMs!=null&&s.exitIp)m+=t.latency+': <b>'+s.latencyMs+' ms</b><br>';
+ if(s.fastestMs!=null&&s.exitIp)m+=t.fastest+': <b>'+s.fastestMs+' ms</b><br>';
+ else if(s.latencyMs!=null&&s.exitIp)m+=t.latency+': <b>'+s.latencyMs+' ms</b><br>';
  if(s.lastRotation){const r=s.lastRotation;
    m+=t.lastrot+' '+fmtTime(r.ts)+': <b>'+(r.old||'?')+' → '+(r.new||'?')+'</b> '
    +(r.ok?t.changed:t.sameip)+' ('+r.attempts+' '+t.attempt+')'}
@@ -1341,7 +1722,7 @@ function mockState(kind){
  const base={enabled:false,state:'off',bootstrap:0,installPct:null,exitIp:'',prevIp:'',directIp:'185.10.20.30',country:'',latencyMs:null,bridgeMode:'direct',error:'',attempt:0,autoRotateMin:5,appInternal:true,systemProxy:true,lastRotation:null,nextRotateAt:0,now:Math.floor(Date.now()/1000),log:[]};
  if(kind==='connecting')return{...base,enabled:true,state:'bootstrapping',bootstrap:65};
  if(kind==='installing')return{...base,enabled:true,state:'installing',installPct:42};
- if(kind==='connected')return{...base,enabled:true,state:'connected',bootstrap:100,exitIp:'193.32.127.14',prevIp:'185.10.20.30',country:'Netherlands',latencyMs:842,nextRotateAt:base.now+213,lastRotation:{ts:base.now-87,ok:true,old:'185.10.20.30',new:'193.32.127.14',attempts:2,auto:true},log:[{ts:base.now-87,event:'rotate',old:'185.10.20.30',new:'193.32.127.14',ok:true},{ts:base.now-300,event:'connected',old:'185.10.20.30',new:'185.10.20.31',ok:true}]};
+ if(kind==='connected')return{...base,enabled:true,state:'connected',bootstrap:100,exitIp:'193.32.127.14',prevIp:'185.10.20.30',country:'Netherlands',latencyMs:842,fastestMs:642,racing:false,raceInfo:'5/5',nextRotateAt:base.now+213,lastRotation:{ts:base.now-87,ok:true,old:'185.10.20.30',new:'193.32.127.14',attempts:2,auto:true},log:[{ts:base.now-87,event:'rotate',old:'185.10.20.30',new:'193.32.127.14',ok:true},{ts:base.now-300,event:'connected',old:'185.10.20.30',new:'185.10.20.31',ok:true}]};
  if(kind==='error')return{...base,state:'error',error:'install_failed',errorDetail:'bundle: /usr/local/share/cyber/tor-bundle.tar.gz (7542238 bytes)\ntor --version rc=0: Tor version 0.4.9.18.\n== apk attempt 1/3 via https://dl-cdn.alpinelinux.org/alpine ==\nERROR: unable to select packages:\n  tor (no such package):\n    required by: world[tor]\napk rc=1'};
  return base;
 }
@@ -1370,10 +1751,88 @@ poll();setInterval(poll,1500);
 """
 
 
+class _Server(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _probe_health(timeout=1.5):
+    """Health dict of whoever serves PORT, or None. Direct, no proxy
+    env (localhost must never go through Tor/privoxy)."""
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:%d/health" % PORT,
+                         timeout=timeout) as r:
+            return json.loads(r.read(4096).decode("utf-8", "ignore"))
+    except Exception:
+        return None
+
+
+def _request_shutdown():
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/api/shutdown" % PORT,
+            data=b"{}", headers={"Content-Type": "application/json"})
+        opener.open(req, timeout=2).read()
+    except Exception:
+        pass
+
+
+def _wait_port_free(timeout=6):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _port_open(PORT, 0.3):
+            return True
+        time.sleep(0.2)
+    return not _port_open(PORT, 0.3)
+
+
 def main():
     os.makedirs(BASE, exist_ok=True)
+    # 3.45 single instance: the 3.44 crash-loop was duplicate
+    # backends bind-failing with tracebacks (Java respawned while
+    # the first was still starting). Now: same version already
+    # serving -> reuse and exit quietly; older version -> replace
+    # it cleanly (shutdown endpoint, then pidfile//proc kill).
+    existing = _probe_health()
+    if existing and existing.get("version") == VERSION:
+        print("IP Changer %s already running on 127.0.0.1:%d, "
+              "reusing it." % (VERSION, PORT), flush=True)
+        return
+    if existing or _port_open(PORT, 0.5):
+        print("IP Changer: replacing stale backend on 127.0.0.1:%d "
+              "(was %s)..." % (PORT, (existing or {}).get(
+                  "version", "unknown")), flush=True)
+        _request_shutdown()
+        if not _wait_port_free(4):
+            kill_stale(("ip-changer",), pid_names=("backend",))
+            _wait_port_free(6)
     load_state()
     save_state()
+    server = None
+    for attempt in range(6):
+        try:
+            server = _Server(("127.0.0.1", PORT), Handler)
+            break
+        except OSError:
+            # someone won the race: reuse if it is us, else back off
+            existing = _probe_health()
+            if existing and existing.get("version") == VERSION:
+                print("IP Changer %s already running on "
+                      "127.0.0.1:%d, reusing it."
+                      % (VERSION, PORT), flush=True)
+                return
+            if attempt == 2:
+                kill_stale(("ip-changer",), pid_names=("backend",))
+            time.sleep(min(8, 1 << attempt))
+    if server is None:
+        print("IP Changer: port %d still busy, exiting quietly; "
+              "supervisor will retry." % PORT, flush=True)
+        return
+    _write_pid("backend", os.getpid())
     threading.Thread(target=supervisor, daemon=True).start()
     if S["enabled"]:
         # Tor was ON before app restart: auto-start, fully automatic.
@@ -1381,7 +1840,12 @@ def main():
         threading.Thread(target=master_on, daemon=True).start()
     else:
         threading.Thread(target=refresh_direct_ip, daemon=True).start()
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    print("IP Changer backend %s on 127.0.0.1:%d"
+          % (VERSION, PORT), flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

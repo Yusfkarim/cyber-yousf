@@ -48,19 +48,64 @@ def _ip_routing():
     except Exception:
         return False
 
+_PROXY_KEYS = ("CYBER_PROXY", "all_proxy", "ALL_PROXY", "http_proxy",
+               "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+
+def _privoxy_alive(timeout=0.5):
+    import socket as _socket
+    try:
+        with _socket.create_connection(("127.0.0.1", 8119),
+                                       timeout=timeout):
+            return True
+    except Exception:
+        return False
+
 def _apply_ip_env(env):
-    keys = ("CYBER_PROXY", "all_proxy", "ALL_PROXY", "http_proxy",
-            "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
-    if _ip_routing():
+    # 3.45: proxy env ONLY when Tor routing is on AND privoxy is
+    # actually alive. A dead privoxy must never hang Claude/
+    # OpenCode in infinite thinking: fall back to direct.
+    # no_proxy always set so local FCC/OpenCode/chat endpoints
+    # (127.0.0.1) never go through Tor.
+    if _ip_routing() and _privoxy_alive():
         for k in ("http_proxy", "https_proxy",
                   "HTTP_PROXY", "HTTPS_PROXY"):
             env[k] = "http://127.0.0.1:8119"
-        env["no_proxy"] = "127.0.0.1,localhost"
-        env["NO_PROXY"] = "127.0.0.1,localhost"
     else:
-        for k in keys:
+        for k in _PROXY_KEYS:
             env.pop(k, None)
+    env["no_proxy"] = "127.0.0.1,localhost"
+    env["NO_PROXY"] = "127.0.0.1,localhost"
     return env
+
+def _local_opener():
+    # Localhost traffic: explicit no-proxy opener, env-proof.
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}))
+
+def _tor_guard(emit, wait_s=25):
+    """Before a Claude/OpenCode turn: if Tor routing is on but
+    privoxy is dead, give the supervisor a bounded chance to
+    recover (restart/re-race), then continue DIRECT with a clear
+    Kurdish notice instead of spinning forever. Rotation keeps
+    privoxy on the same port with the fastest identity, so a
+    normal rotation never triggers this or the VPN/limit card."""
+    _apply_ip_env(os.environ)
+    if not _ip_routing() or _privoxy_alive():
+        return True
+    emit({"t": "wait",
+          "text": "Tor دەگەڕێتەوە… چاوەڕێ بکە"})
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        if _current.get("stopped"):
+            return False
+        time.sleep(1)
+        if _privoxy_alive():
+            _apply_ip_env(os.environ)
+            return True
+    _apply_ip_env(os.environ)  # strips dead proxy -> direct
+    emit({"t": "notice",
+          "text": "Tor نەگەڕایەوە، ڕاستەوخۆ بەردەوامە"})
+    return False
 
 _apply_ip_env(os.environ)
 
@@ -908,7 +953,7 @@ def oc_request_method(method, path, data=None, timeout=15):
         OC_BASE + path, method=method,
         data=json.dumps(data).encode("utf-8") if data is not None else None,
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _local_opener().open(req, timeout=timeout) as r:
         body = r.read()
         return r.status, (json.loads(body) if body else None)
 
@@ -1007,6 +1052,15 @@ def wrapper_env():
     except Exception:
         pass
     env.setdefault("ANTHROPIC_BASE_URL", "http://127.0.0.1:%d" % FCC_PORT)
+    # 3.45: Claude CLI's only endpoint is local FCC (127.0.0.1).
+    # Strip every proxy var so local FCC traffic can never enter
+    # Tor/privoxy (Node proxy handling of no_proxy is unreliable);
+    # FCC itself carries the Tor proxy env for provider traffic,
+    # pinned to the same fastest circuit as panel/OpenCode.
+    for k in _PROXY_KEYS:
+        env.pop(k, None)
+    env["no_proxy"] = "127.0.0.1,localhost"
+    env["NO_PROXY"] = "127.0.0.1,localhost"
     env["LANG"] = "C.UTF-8"; env["LC_ALL"] = "C.UTF-8"
     env.setdefault("HOME", "/root")
     return env
@@ -1020,8 +1074,8 @@ def redact(s):
 # ---------- OpenCode bridge: server lifecycle + model refresh ----------
 def oc_health(timeout=2.5):
     try:
-        with urllib.request.urlopen(OC_BASE + "/global/health",
-                                    timeout=timeout) as r:
+        with _local_opener().open(OC_BASE + "/global/health",
+                                  timeout=timeout) as r:
             return r.status == 200
     except Exception:
         return False
@@ -1164,7 +1218,7 @@ JARVIS_MODELS = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.3-astra"]
 # 3.22: AYAI models removed from the picker completely (owner order).
 def fcc_models():
     try:
-        with urllib.request.urlopen(
+        with _local_opener().open(
                 "http://127.0.0.1:%d/v1/models" % FCC_PORT, timeout=3) as r:
             d = json.load(r)
         return [m.get("id") for m in d.get("data", []) if m.get("id")]
@@ -1302,7 +1356,7 @@ def model_list(current, refresh=True):
 
 def fcc_ok():
     try:
-        with urllib.request.urlopen(
+        with _local_opener().open(
                 "http://127.0.0.1:%d/v1/models" % FCC_PORT, timeout=2) as r:
             return r.status == 200
     except Exception:
@@ -6085,6 +6139,7 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
             emit({"t": "done", "session_id": state.get("oc_session_id"),
                   "model": model})
             return
+        _tor_guard(emit)
         waited = 0
         while not fcc_ok() and waited < 1800 \
                 and not _current["stopped"]:
@@ -6253,6 +6308,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.42 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.45 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

@@ -134,6 +134,16 @@ public class MainActivity extends Activity {
     private volatile boolean ipStaleChecked = false;
     private volatile boolean ipRefreshBusy = false;
     private volatile boolean ipDataCancel = false;
+    // 3.45: backend spawn throttle/backoff + Tor-death transition
+    private volatile long ipLastSpawnMs = 0;
+    private volatile long ipSpawnBackoffMs = 5000;
+    private volatile String lastIpState = "";
+    private volatile int ipBackendDownCount = 0;
+    private volatile long ipDeathHandledMs = 0;
+    private volatile long privoxyAliveCacheMs = 0;
+    private volatile boolean privoxyAliveCacheVal = false;
+    private volatile long opencodeStartMs = 0;
+    private volatile boolean opencodeStarting = false;
     private volatile boolean ipDataRunning = false;
     private EditText mtTokenInput;
     private ScrollView promptScroll;
@@ -435,6 +445,7 @@ public class MainActivity extends Activity {
                             ocFails = 0;
                             log("supervisor: OpenCode dead, restarting");
                             opencodeProcess = null;
+                            opencodeStartMs = 0;
                             startOpenCode();
                         }
                     } else ocFails = 0;
@@ -2033,9 +2044,8 @@ public class MainActivity extends Activity {
             while (!destroyed && System.currentTimeMillis() < deadline) {
                 if (gen != (claude ? claudeLoadGen : opencodeLoadGen)) return;
                 try {
-                    HttpURLConnection c = (HttpURLConnection) new URL(
-                            "http://127.0.0.1:" + port + healthPath)
-                            .openConnection();
+                    HttpURLConnection c = localConn(
+                            "http://127.0.0.1:" + port + healthPath);
                     c.setConnectTimeout(1500);
                     c.setReadTimeout(1500);
                     int code = c.getResponseCode();
@@ -3675,12 +3685,20 @@ public class MainActivity extends Activity {
         // master switch + routing toggle are ON do agents get the
         // Tor privoxy env (next start; sessions never wiped).
         // Localhost always bypasses via no_proxy.
-        if (ipRoutingOn()) {
+        // 3.45: localhost bypass in EVERY agent env, Tor or not, so
+        // OpenCode/FCC/chat local endpoints never enter Tor.
+        env.put("no_proxy", "127.0.0.1,localhost");
+        env.put("NO_PROXY", "127.0.0.1,localhost");
+        if (ipRoutingLive()) {
             String px = "http://127.0.0.1:" + PRIVOXY_PORT;
             env.put("http_proxy", px); env.put("https_proxy", px);
             env.put("HTTP_PROXY", px); env.put("HTTPS_PROXY", px);
-            env.put("no_proxy", "127.0.0.1,localhost");
-            env.put("NO_PROXY", "127.0.0.1,localhost");
+        } else if (ipRoutingOn()) {
+            // Tor wanted but privoxy dead: direct env, never hang
+            // Claude/OpenCode on a dead proxy. Backend supervisor
+            // restarts Tor; next agent start picks Tor up again.
+            log("IP: privoxy dead, agent starts direct "
+                    + "(Tor نەگەڕایەوە، ڕاستەوخۆ بەردەوامە)");
         }
         env.put("TMPDIR", "/tmp");
         env.put("LD_LIBRARY_PATH", hostDir.getAbsolutePath());
@@ -3764,10 +3782,24 @@ public class MainActivity extends Activity {
         }, toTerminal ? "term-out" : "opencode-out").start();
     }
 
+    private HttpURLConnection localConn(String url)
+            throws Exception {
+        // 3.45: localhost always direct, never via Tor/system proxy.
+        if (url.contains("127.0.0.1") || url.contains("localhost"))
+            return (HttpURLConnection) new URL(url)
+                    .openConnection(java.net.Proxy.NO_PROXY);
+        return (HttpURLConnection) new URL(url).openConnection();
+    }
+    private boolean portOpen(int port, int timeoutMs) {
+        try (java.net.Socket sk = new java.net.Socket()) {
+            sk.connect(new java.net.InetSocketAddress(
+                    "127.0.0.1", port), timeoutMs);
+            return true;
+        } catch (Exception e) { return false; }
+    }
     private boolean httpOkQuick(String url) {
         try {
-            HttpURLConnection c = (HttpURLConnection)
-                    new URL(url).openConnection();
+            HttpURLConnection c = localConn(url);
             c.setConnectTimeout(700);
             c.setReadTimeout(700);
             int code = c.getResponseCode();
@@ -3788,28 +3820,91 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             log("foreground service failed: " + e);
         }
-        try {
-            status("\u0633\u06ce\u0631\u06a4\u06d5\u0631\u06cc OpenCode \u062f\u06d5\u0633\u062a \u067e\u06ce \u062f\u06d5\u06a9\u0627\u062a \u0644\u06d5\u0633\u06d5\u0631 127.0.0.1:" + PORT + "…");
-            // v3.16: the Claude chat bridge may already have started
-            // OpenCode headless (Claude-only mode, free models). Reuse it
-            // instead of spawning a second server on the same port.
-            if (httpOkQuick("http://127.0.0.1:" + PORT + "/global/health")) {
-                log("OpenCode already running on 127.0.0.1:" + PORT
-                        + " (bridge headless); reusing it.");
-                loadOpenCodeWhenReady();
-                return;
-            }
-            log("Starting: proot -0 opencode serve --port " + PORT + " --hostname 127.0.0.1");
-            opencodeProcess = prootBuilder("/bin/sh", "-c",
-                    "exec " + ipStripPrefix()
-                    + "opencode serve --port " + PORT + " --hostname 127.0.0.1").start();
-            pumpOutput(opencodeProcess, false);
+        if (opencodeStarting) {
             loadOpenCodeWhenReady();
-            waitForServer();
-        } catch (Exception e) {
-            status("OpenCode \u062f\u06d5\u0633\u062a\u06cc \u067e\u06ce \u0646\u06d5\u06a9\u0631\u062f \u2014 \u0644\u06c6\u06af \u0628\u0628\u06cc\u0646\u06d5.");
-            log("ERROR starting opencode: " + e);
+            return;
         }
+        opencodeStarting = true;
+        new Thread(() -> {
+            try {
+                status("سێرڤەری OpenCode دەست پێ دەکات لەسەر 127.0.0.1:"
+                        + PORT + "…");
+                clearStaleProxyBeforeAgents();
+                // Healthy server (ours or Claude-bridge headless):
+                // reuse it, sessions untouched. Localhost health is
+                // direct (NO_PROXY), never through Tor/privoxy.
+                if (httpOkQuick("http://127.0.0.1:" + PORT
+                        + "/global/health")) {
+                    log("OpenCode already running on 127.0.0.1:"
+                            + PORT + "; reusing it.");
+                    loadOpenCodeWhenReady();
+                    return;
+                }
+                boolean oursAlive = opencodeProcess != null
+                        && processExit(opencodeProcess) == null;
+                long ageMs = System.currentTimeMillis()
+                        - opencodeStartMs;
+                if (oursAlive && ageMs < 180000) {
+                    // Still booting on a slow phone: spawning a
+                    // second server was the 3.44 ServeError /
+                    // Address-in-use loop. Just wait for this one.
+                    log("OpenCode still starting (" + ageMs / 1000
+                            + "s), not spawning a duplicate.");
+                    loadOpenCodeWhenReady();
+                    waitForServer();
+                    return;
+                }
+                if (oursAlive || portOpen(PORT, 400)) {
+                    // Hung/stale server holding 4096 (previous
+                    // version orphan): kill only opencode serve,
+                    // wait for the port, then start clean. Session
+                    // data on disk is never wiped.
+                    log("OpenCode stale/hung on " + PORT
+                            + ", restarting it cleanly "
+                            + "(sessions preserved).");
+                    if (opencodeProcess != null) {
+                        destroyProcess(opencodeProcess);
+                        opencodeProcess = null;
+                    }
+                    try {
+                        Process kp = prootBuilder("/bin/sh", "-c",
+                                "pkill -9 -f [o]pencode.serve; true")
+                                .start();
+                        pumpOutput(kp, false, "opencode-cleanup: ");
+                    } catch (Exception ignored) { }
+                    long deadline = System.currentTimeMillis() + 8000;
+                    while (portOpen(PORT, 300)
+                            && System.currentTimeMillis() < deadline) {
+                        try { Thread.sleep(300); }
+                        catch (InterruptedException e) { return; }
+                    }
+                    if (httpOkQuick("http://127.0.0.1:" + PORT
+                            + "/global/health")) {
+                        loadOpenCodeWhenReady();
+                        return;
+                    }
+                }
+                log("Starting: proot -0 opencode serve --port " + PORT
+                        + " --hostname 127.0.0.1");
+                // Localhost bind only. OPENCODE_SERVER_PASSWORD is
+                // intentionally not set: a password would break
+                // the WebView/bridge clients; the server is not
+                // exposed beyond 127.0.0.1.
+                opencodeStartMs = System.currentTimeMillis();
+                opencodeProcess = prootBuilder("/bin/sh", "-c",
+                        "exec " + ipStripPrefix()
+                        + "opencode serve --port " + PORT
+                        + " --hostname 127.0.0.1").start();
+                pumpOutput(opencodeProcess, false);
+                loadOpenCodeWhenReady();
+                waitForServer();
+            } catch (Exception e) {
+                status("OpenCode دەستی پێ نەکرد — لۆگ ببینە.");
+                log("ERROR starting opencode: " + e);
+            } finally {
+                opencodeStarting = false;
+            }
+        }, "opencode-start").start();
     }
 
     private void waitForServer() {
@@ -3817,8 +3912,8 @@ public class MainActivity extends Activity {
             long deadline = System.currentTimeMillis() + 180000;
             while (!destroyed && System.currentTimeMillis() < deadline) {
                 try {
-                    HttpURLConnection c = (HttpURLConnection)
-                            new URL("http://127.0.0.1:" + PORT + "/").openConnection();
+                    HttpURLConnection c = localConn(
+                            "http://127.0.0.1:" + PORT + "/");
                     c.setConnectTimeout(2000);
                     c.setReadTimeout(2000);
                     int code = c.getResponseCode();
@@ -5165,7 +5260,7 @@ public class MainActivity extends Activity {
         long deadline = System.currentTimeMillis() + seconds * 1000L;
         while (!destroyed && System.currentTimeMillis() < deadline) {
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                HttpURLConnection c = localConn(url);
                 c.setConnectTimeout(2000);
                 c.setReadTimeout(2000);
                 int code = c.getResponseCode();
@@ -5192,7 +5287,7 @@ public class MainActivity extends Activity {
     }
     private boolean httpOkOnce(String url, int timeoutMs) {
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            HttpURLConnection c = localConn(url);
             c.setConnectTimeout(timeoutMs);
             c.setReadTimeout(timeoutMs);
             int code = c.getResponseCode();
@@ -5596,6 +5691,7 @@ public class MainActivity extends Activity {
         claudeStarting = true;
         new Thread(() -> {
             try {
+                clearStaleProxyBeforeAgents();
                 setClaudeStatusRaw("Claude دەست پێ دەکات… چاوەڕێ بکە.");
                 ui.post(() -> {
                     if (claudePendingUrl == null
@@ -5970,7 +6066,7 @@ public class MainActivity extends Activity {
     }
 
 
-    // ---------- 3.44 IP Changer (Tor, bundled) ----------
+    // ---------- 3.45 IP Changer (Tor, bundled, fastest) ----------
     // Panel + engine live in Alpine (ip-changer.py, 127.0.0.1:4110);
     // Java owns only what needs Android: Shizuku system proxy,
     // data-cycle, stale-proxy cleanup, agent routing env.
@@ -5980,13 +6076,30 @@ public class MainActivity extends Activity {
         return sp.getBoolean("ipAppInternal", true)
                 && sp.getBoolean("ipTorEnabled", false);
     }
+    private boolean privoxyAlive() {
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - privoxyAliveCacheMs < 4000)
+            return privoxyAliveCacheVal;
+        privoxyAliveCacheVal = portOpen(PRIVOXY_PORT, 350);
+        privoxyAliveCacheMs = nowMs;
+        return privoxyAliveCacheVal;
+    }
+    private boolean ipRoutingLive() {
+        return ipRoutingOn() && privoxyAlive();
+    }
     private String ipStripPrefix() {
-        // "" when routing via Tor (prootBuilder env carries proxy),
-        // else strip every proxy var so agents connect direct.
-        return ipRoutingOn() ? ""
+        // "" when routing via live Tor (prootBuilder env carries
+        // proxy + no_proxy), else strip every proxy var so agents
+        // connect direct; no_proxy is re-added by prootBuilder env
+        // and explicitly here for shell children.
+        return ipRoutingLive()
+                ? "env no_proxy=127.0.0.1,localhost "
+                + "NO_PROXY=127.0.0.1,localhost "
                 : "env -u CYBER_PROXY -u all_proxy -u ALL_PROXY "
                 + "-u http_proxy -u https_proxy -u HTTP_PROXY "
-                + "-u HTTPS_PROXY ";
+                + "-u HTTPS_PROXY "
+                + "no_proxy=127.0.0.1,localhost "
+                + "NO_PROXY=127.0.0.1,localhost ";
     }
     private boolean shizukuReady() {
         try {
@@ -6002,9 +6115,8 @@ public class MainActivity extends Activity {
     }
     private org.json.JSONObject ipStatusJson() {
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(
-                    "http://127.0.0.1:" + IP_PORT + "/api/status")
-                    .openConnection();
+            HttpURLConnection c = localConn(
+                    "http://127.0.0.1:" + IP_PORT + "/api/status");
             c.setConnectTimeout(1500); c.setReadTimeout(3000);
             StringBuilder sb = new StringBuilder();
             try (BufferedReader r = new BufferedReader(
@@ -6055,12 +6167,44 @@ public class MainActivity extends Activity {
             log("IP: tor bundle sync failed: " + e);
         }
     }
+    private org.json.JSONObject ipHealthJson() {
+        try {
+            HttpURLConnection c = localConn(
+                    "http://127.0.0.1:" + IP_PORT + "/health");
+            c.setConnectTimeout(1200); c.setReadTimeout(1200);
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(c.getInputStream(),
+                            StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+            }
+            c.disconnect();
+            return new org.json.JSONObject(sb.toString());
+        } catch (Exception e) { return null; }
+    }
     private void ensureIpBackend() {
         if (!setupDone) return;
         syncTorBundle();
-        if (httpOkQuick("http://127.0.0.1:" + IP_PORT + "/health")) return;
+        org.json.JSONObject h = ipHealthJson();
+        if (h != null && "3.45".equals(h.optString("version"))) {
+            ipSpawnBackoffMs = 5000;
+            return; // same version serving: reuse, never duplicate
+        }
         synchronized (ipLock) {
-            if (httpOkQuick("http://127.0.0.1:" + IP_PORT + "/health"))
+            h = ipHealthJson();
+            if (h != null && "3.45".equals(h.optString("version")))
+                return;
+            long nowMs = System.currentTimeMillis();
+            boolean oursAlive = ipProcess != null
+                    && processExit(ipProcess) == null;
+            // 3.44 crash-loop: respawn every 500ms while the first
+            // backend was still starting. Throttle with backoff;
+            // a stale older backend is replaced by the new python
+            // itself (health version check + clean shutdown/kill).
+            if (oursAlive && nowMs - ipLastSpawnMs < 25000) return;
+            if (!oursAlive && ipLastSpawnMs > 0
+                    && nowMs - ipLastSpawnMs < ipSpawnBackoffMs)
                 return;
             try {
                 File bin = new File(rootfsDir, "usr/local/bin/ip-changer");
@@ -6070,16 +6214,43 @@ public class MainActivity extends Activity {
                     copy(in, os);
                 }
                 chmod(bin, 0755);
+                ipLastSpawnMs = nowMs;
+                ipSpawnBackoffMs = Math.min(60000,
+                        ipSpawnBackoffMs * 2);
                 ipProcess = prootBuilder("/bin/sh", "-c",
                         "exec env -u http_proxy -u https_proxy "
                         + "-u HTTP_PROXY -u HTTPS_PROXY -u all_proxy "
-                        + "-u ALL_PROXY python3 /usr/local/bin/ip-changer")
+                        + "-u ALL_PROXY "
+                        + "no_proxy=127.0.0.1,localhost "
+                        + "NO_PROXY=127.0.0.1,localhost "
+                        + "python3 /usr/local/bin/ip-changer")
                         .start();
                 pumpOutput(ipProcess, false, "ip-changer: ");
-                log("IP Changer backend starting on 127.0.0.1:" + IP_PORT);
+                log("IP Changer backend starting on 127.0.0.1:"
+                        + IP_PORT + (h != null
+                        ? " (replacing stale "
+                          + h.optString("version", "old") + ")"
+                        : ""));
             } catch (Exception e) {
                 log("IP Changer backend failed: " + e);
             }
+        }
+    }
+    // Before agents start: if Android global proxy points at our
+    // privoxy but privoxy is dead, clear it (Shizuku) so WebViews
+    // and other apps are not stuck on a dead proxy.
+    private void clearStaleProxyBeforeAgents() {
+        try {
+            if (!shizukuReady() || privoxyAlive()) return;
+            String cur = hostShellOut(
+                    "settings get global http_proxy");
+            if (("127.0.0.1:" + PRIVOXY_PORT).equals(cur)) {
+                log("IP: stale global proxy (privoxy dead), "
+                        + "clearing before agent start");
+                restoreSystemProxy();
+            }
+        } catch (Exception e) {
+            log("IP stale-proxy clear: " + e);
         }
     }
     private void openIpPanel() {
@@ -6106,9 +6277,24 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 org.json.JSONObject s = ipStatusJson();
-                if (s == null) return;
+                if (s == null) {
+                    // Backend gone while Tor was connected: after
+                    // ~30s treat as Tor death (watchdog also clears
+                    // the system proxy), agents continue direct.
+                    if (("connected".equals(lastIpState)
+                            || "rotating".equals(lastIpState))
+                            && ++ipBackendDownCount >= 3)
+                        onTorDied();
+                    return;
+                }
+                ipBackendDownCount = 0;
                 boolean enabled = s.optBoolean("enabled");
                 String state = s.optString("state", "off");
+                if (("connected".equals(lastIpState)
+                        || "rotating".equals(lastIpState))
+                        && "error".equals(state))
+                    onTorDied();
+                lastIpState = state;
                 getSharedPreferences("cyber", MODE_PRIVATE).edit()
                         .putBoolean("ipTorEnabled", enabled).apply();
                 // Relaunch auto-apply: Tor ON + connected + system
@@ -6137,10 +6323,58 @@ public class MainActivity extends Activity {
             } finally { ipRefreshBusy = false; }
         }, "ip-status").start();
     }
+    // 3.45: Tor died and did not recover (backend error / gone).
+    // Never leave Claude/OpenCode spinning on a dead privoxy:
+    // clear the system proxy, restart FCC (and OpenCode) with a
+    // direct env, show the Kurdish notice. Sessions are preserved
+    // (Claude session id + OpenCode data on disk); in-flight work
+    // auto-resumes via the existing Claude death-recovery path.
+    // Rotation itself never lands here (state stays connected/
+    // rotating), so it cannot trigger the VPN/limit card.
+    private void onTorDied() {
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - ipDeathHandledMs < 60000) return;
+        ipDeathHandledMs = nowMs;
+        lastIpState = "error";
+        log("IP: Tor did not recover, agents continue direct");
+        status("Tor نەگەڕایەوە، ڕاستەوخۆ بەردەوامە");
+        setClaudeStatusRaw("Tor نەگەڕایەوە، ڕاستەوخۆ بەردەوامە");
+        new Thread(() -> {
+            try {
+                if (ipProxySetByUs && shizukuReady())
+                    restoreSystemProxy();
+                if (modeIncludesClaude() && fccSupervisorRunning) {
+                    fccGen++;
+                    fccReady = false;
+                    fccSupervisorRunning = false;
+                    if (fccProcess != null) {
+                        destroyProcess(fccProcess);
+                        fccProcess = null;
+                    }
+                    Thread.sleep(600);
+                    startFccSupervisor();
+                }
+                if (modeIncludesOpenCode()
+                        && opencodeProcess != null) {
+                    destroyProcess(opencodeProcess);
+                    opencodeProcess = null;
+                    opencodeStartMs = 0;
+                    startOpenCode();
+                }
+            } catch (Exception e) {
+                log("IP Tor-death fallback: " + e);
+            }
+        }, "ip-tor-died").start();
+    }
     private void setSystemProxyAsync(boolean on) {
         new Thread(() -> {
             try {
                 if (on) {
+                    if (!privoxyAlive()) {
+                        log("IP: privoxy dead, system proxy NOT set "
+                                + "(never point at a dead proxy)");
+                        return;
+                    }
                     if (!shizukuReady()) {
                         log("IP: Shizuku off, system proxy not set "
                                 + "(Tor app-internal only)");
@@ -6224,7 +6458,8 @@ public class MainActivity extends Activity {
                 org.json.JSONObject s = ipStatusJson();
                 boolean alive = s != null && s.optBoolean("enabled")
                         && !"error".equals(s.optString("state"))
-                        && !"off".equals(s.optString("state"));
+                        && !"off".equals(s.optString("state"))
+                        && privoxyAlive();
                 if (alive) {
                     ipProxySetByUs = true;
                     startIpWatchdog();
@@ -6251,9 +6486,8 @@ public class MainActivity extends Activity {
     }
     private String directIpViaBackend() {
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(
-                    "http://127.0.0.1:" + IP_PORT + "/api/directip")
-                    .openConnection();
+            HttpURLConnection c = localConn(
+                    "http://127.0.0.1:" + IP_PORT + "/api/directip");
             c.setConnectTimeout(3000); c.setReadTimeout(20000);
             StringBuilder sb = new StringBuilder();
             try (BufferedReader r = new BufferedReader(
