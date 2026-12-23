@@ -18,6 +18,68 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.46 (2026-12-24) - Tor really routes the app, other apps keep working
+
+- Phone evidence on 3.45: Tor panel connected/rotating (exit
+  185.150.28.13) but OpenCode shell curl and netid returned the
+  real Asiacell IP 204.154.201.212. Causes: agents kept the env
+  from spawn time ("routing at next start"), phone-shell commands
+  ran on the Android host outside the Alpine env (global proxy
+  does not affect shell curl), claude-chat stripped proxy vars
+  for the Claude CLI (bash children leaked), provider/Jarvis
+  fetches were frozen/forced-direct, and the panel only verified
+  its own privoxy exit, never real agent traffic. Also: with Tor
+  on, his other apps stopped working (3.45 defaulted the Shizuku
+  global HTTP proxy ON).
+- Immediate re-route: toggling Tor ON/OFF (or app start with Tor
+  previously on) automatically restarts only the mismatched
+  agents (OpenCode serve, FCC supervisor, Claude terminal, Jarvis
+  adapter; Alpine terminal env updated in place) with proxy env
+  http/https=http://127.0.0.1:8119, all_proxy=socks5h://127.0.0.1:9052,
+  NO_PROXY=127.0.0.1,localhost. Sessions/work on disk preserved;
+  an in-flight stream may briefly interrupt and reattach. No
+  "next start" anywhere.
+- Every spawn path audited: OpenCode serve, FCC, claude-chat
+  (per-request provider/zen opener from live Tor state, localhost
+  no-proxy opener, Claude CLI + bash children inherit Tor env,
+  bash tool env applied at spawn), Jarvis adapter (per-request,
+  no forced-direct), Java external HTTP (explicit privoxy proxy
+  when Tor on, NO_PROXY when off), Alpine terminal, and
+  phone-bridge/Shizuku/root/app host shell (export proxy prefix
+  injected into every host-shell command). Privoxy forwards
+  127.0.0.1/localhost direct so FCC/OpenCode/bridge endpoints
+  never enter Tor. Model instruction blocks updated (v346):
+  never unset proxy vars, never claim direct while Tor is on.
+- Panel traffic verification: after connect/rotate/reroute and
+  every health cycle, a real child curl with only the agent proxy
+  env fetches the public IP; panel shows the real traffic IP,
+  green only when it is not the real IP, red Kurdish bypass
+  warning + automatic re-route fix when it equals the real IP.
+  Exit-relay IP drift updates the panel exit instead of
+  false-alarming. Rotation line IPs are LTR-isolated in RTL.
+- Other apps keep working: global/system proxy defaults OFF
+  (Tor routes Cyber Yousf itself). One-time 3.46 migration forces
+  the 3.45-persisted default OFF and Java auto-clears any stale
+  global proxy left by 3.45 on first launch. Manual all-phone
+  proxy is set only after a verified external fetch through
+  privoxy succeeds; a 5s watchdog (privoxy port, backend state,
+  ~30s real fetch) clears it immediately on failure/slowness/
+  Tor off so other apps go direct again. Localhost exclusion
+  list set/restored. Panel warns honestly in ku/ar/en that a
+  global proxy breaks some apps (slow/QUIC) and in-app Tor is
+  the reliable route. No VpnService TUN in 3.46 (see report:
+  feasible next version, not half-implemented).
+- Tor death: agents fall back direct (no hang on dead privoxy),
+  Kurdish warning, auto-retry and re-route when Tor returns.
+  Fastest-circuit race on connect + every rotate kept.
+- Tests: test-3.46.py 79 PASS 0 FAIL; live Tor on build server
+  (direct 152.233.61.19 unchanged while Tor on, agent-env IP =
+  panel exit 185.243.218.226, host-shell prefix IP = exit,
+  localhost through privoxy OK, rotate to 192.42.116.62 with
+  agent route following, Tor-kill bounded failure + direct OK,
+  privoxy port closed after off). Server-tested, not
+  phone-proven until the owner confirms on his phone.
+
 ## v3.44 (2026-12-24) - Tor bundled in the APK, zero download
 
 - 3.43 added the IP Changer (Tor, one master switch, auto-rotate

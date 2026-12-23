@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Cyber Yousf 3.45: IP Changer — Tor network inside the app Alpine.
+# Cyber Yousf 3.46: IP Changer — Tor network inside the app Alpine.
 # ONE master switch, everything automatic: tor + privoxy + lyrebird
 # (obfs4 transport) + libseccomp are BUNDLED inside the APK
 # (assets/tor-bundle.tar.gz, Alpine v3.22 aarch64, see
@@ -28,7 +28,7 @@ import threading, time
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.45"
+VERSION = "3.46"
 PORT = int(os.environ.get("CYBER_IP_PORT", "4110"))
 PRIVOXY_PORT = int(os.environ.get("CYBER_PRIVOXY_PORT", "8119"))
 SOCKS_PORT = int(os.environ.get("CYBER_TOR_SOCKS", "9052"))
@@ -91,8 +91,17 @@ S = {  # live status (persisted subset marked in save_state)
     "attempt": 0, "restarts": 0,
     "autoRotateMin": 5,        # default ON, 5 min (persisted)
     "appInternal": True,       # route agents via Tor (persisted)
-    "systemProxy": True,       # want Shizuku proxy (persisted)
+    # 3.46: global/system proxy DEFAULT OFF. 3.45 default ON broke
+    # his other apps (global HTTP proxy -> slow/dead privoxy, apps
+    # mishandling it, QUIC/UDP). Tor routes Cyber Yousf itself;
+    # all-phone proxy is manual opt-in only.
+    "systemProxy": False,      # want Shizuku proxy (persisted)
+    "sysProxyMigrated346": False,
     "lastRotation": None,      # {ts,ok,old,new,attempts,auto}
+    # 3.46: REAL traffic verification (curl with the exact proxy
+    # env agents get). trafficOk True only when that IP is the Tor
+    # exit and not the real IP; False = bypass detected.
+    "trafficIp": "", "trafficOk": None, "trafficAt": 0,
     "connectedAt": 0, "nextRotateAt": 0,
     "log": [],                 # last changes, newest first (persisted)
 }
@@ -112,7 +121,8 @@ def now():
 def save_state():
     try:
         d = {k: S[k] for k in ("enabled", "autoRotateMin", "appInternal",
-                               "systemProxy", "exitIp", "prevIp",
+                               "systemProxy", "sysProxyMigrated346",
+                               "exitIp", "prevIp",
                                "fastestMs",
                                "lastRotation", "log", "bridgeMode",
                                "errorDetail", "bundle")}
@@ -134,13 +144,22 @@ def load_state():
         with open(STATE_FILE, encoding="utf-8") as f:
             d = json.load(f)
         for k in ("enabled", "autoRotateMin", "appInternal",
-                  "systemProxy", "exitIp", "prevIp", "fastestMs",
+                  "systemProxy", "sysProxyMigrated346",
+                  "exitIp", "prevIp", "fastestMs",
                   "lastRotation",
                   "log", "bridgeMode", "errorDetail", "bundle"):
             if k in d:
                 S[k] = d[k]
     except Exception:
         pass
+    # 3.46 migration: a systemProxy=True persisted by 3.45 was the
+    # old DEFAULT, not his choice, and it broke his other apps.
+    # Force it OFF once; Java clears the stale global proxy so
+    # other apps recover immediately. A manual enable after this
+    # migration persists normally.
+    if not S.get("sysProxyMigrated346"):
+        S["systemProxy"] = False
+        S["sysProxyMigrated346"] = True
 
 
 def log_event(event, old="", new="", ok=True, note=""):
@@ -219,6 +238,13 @@ def privoxy_text(identity=None):
     return "\n".join([
         "listen-address 127.0.0.1:%d" % PRIVOXY_PORT,
         "forward-socks5t / %s127.0.0.1:%d ." % (auth, SOCKS_PORT),
+        # 3.46: localhost DIRECT (listed after the socks rule;
+        # privoxy uses the last matching forward). Local agent
+        # endpoints (FCC/OpenCode/bridge/chat) must never enter
+        # Tor, even from clients that ignore no_proxy.
+        "forward 127.0.0.1 .",
+        "forward localhost .",
+        "forward ::1 .",
         "toggle 1",
         "enable-remote-toggle 0",
         "enable-edit-actions 0",
@@ -226,7 +252,7 @@ def privoxy_text(identity=None):
         "accept-intercepted-requests 0",
         "logfile %s/privoxy.log" % BASE,
         "debug 0",
-        "max-client-connections 64",
+        "max-client-connections 256",
         "keep-alive-timeout 15",
         "socket-timeout 60",
     ]) + "\n"
@@ -264,7 +290,7 @@ def fetch_ip(via_proxy, timeout=25):
         t0 = time.time()
         try:
             req = urllib.request.Request(
-                url, headers={"User-Agent": "CyberYousf-IP/3.45"})
+                url, headers={"User-Agent": "CyberYousf-IP/3.46"})
             with opener.open(req, timeout=timeout) as r:
                 body = r.read(4096).decode("utf-8", "ignore")
             m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", body)
@@ -285,7 +311,7 @@ def fetch_country(ip):
     try:
         req = urllib.request.Request(
             "https://ipwho.is/%s?fields=country" % ip,
-            headers={"User-Agent": "CyberYousf-IP/3.45"})
+            headers={"User-Agent": "CyberYousf-IP/3.46"})
         with _opener(True).open(req, timeout=15) as r:
             country = (json.load(r).get("country") or "").strip()
     except Exception:
@@ -315,6 +341,95 @@ def refresh_direct_ip():
         with _lock:
             S["directIp"] = ip
     return ip
+
+
+def agent_proxy_env(base=None):
+    """The EXACT proxy env OpenCode/Claude/bash children receive
+    (MainActivity prootBuilder + claude-chat _apply_ip_env)."""
+    env = dict(os.environ if base is None else base)
+    for k in list(env):
+        if "proxy" in k.lower():
+            env.pop(k, None)
+    px = "http://127.0.0.1:%d" % PRIVOXY_PORT
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        env[k] = px
+    env["all_proxy"] = "socks5h://127.0.0.1:%d" % SOCKS_PORT
+    env["ALL_PROXY"] = env["all_proxy"]
+    env["no_proxy"] = "127.0.0.1,localhost"
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    return env
+
+
+def traffic_ip_via_agent_env(timeout=25, _run=None):
+    """IP seen by a REAL child process using only the agent proxy
+    env (curl if present, else python urllib honouring env).
+    This is the route OpenCode bash / Claude bash actually take;
+    panel exitIp alone proved nothing on the phone (3.45)."""
+    env = agent_proxy_env()
+    run = _run or subprocess.run
+    curl = shutil.which("curl")
+    for url in IP_URLS:
+        try:
+            if curl:
+                cmd = [curl, "-s", "-m", str(timeout), url]
+            else:
+                cmd = ["python3", "-c",
+                       "import sys,urllib.request;"
+                       "sys.stdout.write(urllib.request.urlopen("
+                       "sys.argv[1],timeout=%d).read().decode("
+                       "'utf-8','ignore'))" % timeout, url]
+            r = run(cmd, env=env, capture_output=True, text=True,
+                    timeout=timeout + 10)
+            m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b",
+                          getattr(r, "stdout", "") or "")
+            if m:
+                return m.group(1)
+        except Exception:
+            continue
+    return None
+
+
+def verify_traffic(_fetch=None):
+    """Compare agent-route IP vs Tor exit vs real IP.
+    Returns True (routed), False (bypass/direct), None (unknown:
+    check itself failed, never claim either way)."""
+    fetch = _fetch or traffic_ip_via_agent_env
+    ip = fetch()
+    if ip and not S["directIp"]:
+        refresh_direct_ip()
+    with _lock:
+        exit_ip = S["exitIp"]
+        direct_ip = S["directIp"]
+        S["trafficAt"] = now()
+        if ip:
+            S["trafficIp"] = ip
+    if not ip or not direct_ip:
+        with _lock:
+            S["trafficOk"] = None
+        return None
+    # Routed = agent-route IP is NOT the real IP. Exact equality
+    # with the last panel exit is too strict: exit relays carry
+    # several IPs and circuits rebuild (live test .18 -> .143 on
+    # the same pinned privoxy identity). Update panel exit to the
+    # current truth; bypass is traffic == real direct IP.
+    ok = ip != direct_ip
+    with _lock:
+        S["trafficOk"] = ok
+        if ok and ip != exit_ip:
+            if exit_ip:
+                S["prevIp"] = exit_ip
+            S["exitIp"] = ip
+    if not ok:
+        log_event("traffic_bypass", direct_ip, ip, False,
+                  "agent traffic equals real IP, Tor exit was "
+                  + (exit_ip or "?"))
+    save_state()
+    return ok
+
+
+def verify_traffic_async():
+    threading.Thread(target=lambda: verify_traffic(),
+                     daemon=True).start()
 
 
 
@@ -698,6 +813,8 @@ def rotate_ip(auto=False, max_attempts=5, _newnym=None, _fetch=None,
         if S["autoRotateMin"]:
             S["nextRotateAt"] = now() + int(S["autoRotateMin"]) * 60
     set_state("connected" if S["enabled"] else "off")
+    if S["enabled"]:
+        verify_traffic_async()  # 3.46: rotation keeps routing
     log_event("rotate", result["old"], result["new"], result["ok"],
               "auto" if auto else "manual")
     save_state()
@@ -1263,6 +1380,7 @@ def start_tor(use_bridges, timeout=BOOTSTRAP_TIMEOUT):
                 if S["autoRotateMin"]:
                     S["nextRotateAt"] = now() + int(S["autoRotateMin"]) * 60
             set_state("connected")
+            verify_traffic_async()  # 3.46: prove agent route
             log_event("connected", S["directIp"], ip, True,
                       S["bridgeMode"] + ("/" + src if src else ""))
             save_state()
@@ -1334,6 +1452,9 @@ def master_off():
             S["nextRotateAt"] = 0
         kill_proc(_privoxy)
         kill_proc(_tor)
+        with _lock:
+            S["trafficIp"] = ""
+            S["trafficOk"] = None
         set_state("off")
         log_event("off", S["exitIp"], S["directIp"], True)
         save_state()
@@ -1400,6 +1521,19 @@ def supervisor():
                     ip, lat = fetch_ip(True, timeout=30)
                     if ip:
                         health_fails = 0
+                        if verify_traffic() is False:
+                            # bypass: privoxy identity may be stale;
+                            # re-race + re-pin, then verify again.
+                            try:
+                                chosen, _r = race_circuits()
+                                if chosen and apply_identity(
+                                        chosen["identity"]):
+                                    with _lock:
+                                        S["exitIp"] = chosen["ip"]
+                                        S["fastestMs"] = chosen["ms"]
+                                    verify_traffic()
+                            except Exception:
+                                pass
                         with _lock:
                             S["exitIp"] = ip
                             S["latencyMs"] = lat
@@ -1520,6 +1654,10 @@ class Handler(BaseHTTPRequestHandler):
                 kill_proc(_tor)
                 os._exit(0)
             threading.Thread(target=_die, daemon=True).start()
+        elif path == "/api/verifytraffic":
+            threading.Thread(target=lambda: verify_traffic(),
+                             daemon=True).start()
+            self._json({"ok": True})
         elif path == "/api/config":
             with _lock:
                 if "autoRotateMin" in data:
@@ -1636,9 +1774,9 @@ const Q=new URLSearchParams(location.search);
 let lang=Q.get('lang')||(window.IpBridge&&IpBridge.getLang&&IpBridge.getLang())||'ku';
 if(!['ku','ar','en'].includes(lang))lang='ku';
 const T={
-ku:{title:'گۆڕەری IP — تۆڕی Tor',off:'کوژاوەتەوە',installing:'دادەمەزرێت لەناو ئەپەکە… بێ دابەزاندن',starting:'دەست پێ دەکات…',bootstrapping:'پەیوەست دەبێت بە تۆڕی Tor…',connected:'پەیوەستە ✓ IP گۆڕاوە',rotating:'IPـی نوێ دەهێنێت…',stopping:'دەکوژێتەوە…',error:'هەڵە ڕوویدا',master:'Tor داگیرسێنە',mastersub:'هەمووی خۆکارە و لەناو ئەپەکەدایە: ڕێکخستن، پەیوەستبوون، گۆڕینی IP — هیچ دابەزاندنێک نییە.',newip:'IPـی نوێ',retry:'دووبارە هەوڵ بدە',rot:'گۆڕینی خۆکارانەی IP',offm:'کوژاوە',min:'خولەک',iplbl:'IPـی دەرچوونی ئێستا',prev:'پێشوو',direct:'IPـی ڕاستەقینەی خۆت',country:'وڵات',latency:'خێرایی پشکنین',lastrot:'دوایین گۆڕین',attempt:'هەوڵ',bridge:'ڕێگا',directm:'ڕاستەوخۆ',sys:'پرۆکسی سیستەم (Shizuku)',syssub:'بۆ ئەپەکانی تر — خۆکار دادەنرێت کاتێک Tor داگیرسا.',app:'Claude و OpenCode بە Torـدا',appsub:'لە دەستپێکی داهاتووی ئەجێنتەکە؛ دانیشتنەکان ناسڕدرێنەوە.',noshizuku:'Shizuku ناچالاکە — Tor تەنها لەناو ئەپەکە کاردەکات. بۆ هەموو مۆبایلەکە Shizuku داگیرسێنە.',shizukuok:'Shizuku چالاکە ✓ پرۆکسی سیستەم خۆکار دادەنرێت.',data:'ڕێگای دووەم: گۆڕینی IP بە داتا',datasub:'داتا دەکوژێنێتەوە و داگیرسێنێتەوە تا IP بگۆڕێت (زۆرترین ٥ هەوڵ). پەیوەندی هەمیشە دەگەڕێتەوە.',databtn:'بە داتا IP بگۆڕە',cancel:'وەستاندن',warn:'⚠ Tor هێواشترە و داتا/پاتری زیاتر دەخوات. هەندێک ئەپ پرۆکسی سیستەم پشتگوێ دەخەن (ئەمە تونێلی تەواوی مۆبایل نییە) و هەندێک ماڵپەڕ IPـی Tor بلۆک دەکەن. IPـی نوێ هەمیشە دەپشکنرێت.',log:'دوایین گۆڕینەکان',nextrot:'گۆڕینی داهاتوو لە',sec:'چرکە',err_install_failed:'دامەزراندنی tor/privoxy سەرکەوتوو نەبوو. وردەکارییەکە لە خوارەوە بکەرەوە و دووبارە هەوڵ بدە.',detail:'وردەکاری هەڵە (لۆگی ڕاستەقینە)',err_no_apk:'apk نەدۆزرایەوە لەناو Alpine.',err_bootstrap_failed_bridges:'پەیوەستبوون بە Tor سەرکەوتوو نەبوو، تەنانەت بە bridgeـەکانیش. ڕەنگە ئینتەرنێتەکەت Tor بلۆک بکات — دواتر دووبارە هەوڵ بدە.',err_bootstrap_failed_no_obfs4:'پەیوەستبوون ڕاستەوخۆ بە Tor سەرکەوتوو نەبوو و obfs4 بەردەست نییە بۆ bridge.',err_restart_failed:'Tor وەستا و دەستپێکردنەوەی خۆکار سەرکەوتوو نەبوو. پرۆکسی سیستەم پاک کرایەوە.',connectedEv:'پەیوەست بوو',rotateEv:'IP گۆڕا',offEv:'کوژایەوە',installEv:'دامەزرا',bridgeEv:'bridge بەکارهات',diedEv:'Tor وەستا — خۆکار دەست پێ دەکاتەوە',healthEv:'پشکنینی تەندروستی سەرکەوتوو نەبوو',dataEv:'گۆڕین بە داتا',sameip:'IP هەر وەک خۆی مایەوە دوای هەموو هەوڵەکان',changed:'گۆڕا ✓',fastest:'خێراترین',racing:'خێراترین دەدۆزێتەوە…',raceEv:'خێراترین هەڵبژێردرا'},
-ar:{title:'مغيّر IP — شبكة Tor',off:'مطفأ',installing:'جارٍ التثبيت من داخل التطبيق… بدون تنزيل',starting:'جارٍ البدء…',bootstrapping:'جارٍ الاتصال بشبكة Tor…',connected:'متصل ✓ تغيّر IP',rotating:'جارٍ جلب IP جديد…',stopping:'جارٍ الإطفاء…',error:'حدث خطأ',master:'تشغيل Tor',mastersub:'كل شيء تلقائي وداخل التطبيق: الإعداد والاتصال وتغيير IP — بدون أي تنزيل.',newip:'IP جديد',retry:'حاول مجدداً',rot:'تغيير IP تلقائياً',offm:'مطفأ',min:'دقيقة',iplbl:'IP الخروج الحالي',prev:'السابق',direct:'IP الحقيقي',country:'الدولة',latency:'زمن الفحص',lastrot:'آخر تغيير',attempt:'محاولة',bridge:'المسار',directm:'مباشر',sys:'بروكسي النظام (Shizuku)',syssub:'للتطبيقات الأخرى — يُضبط تلقائياً عند تشغيل Tor.',app:'Claude وOpenCode عبر Tor',appsub:'عند بدء الوكيل التالي؛ الجلسات لا تُمسح.',noshizuku:'Shizuku غير نشط — Tor يعمل داخل التطبيق فقط. شغّل Shizuku لكل الهاتف.',shizukuok:'Shizuku نشط ✓ سيُضبط بروكسي النظام تلقائياً.',data:'الطريقة الثانية: تغيير IP بالبيانات',datasub:'يطفئ البيانات ويشغّلها حتى يتغيّر IP (٥ محاولات كحد أقصى). الاتصال يعود دائماً.',databtn:'غيّر IP بالبيانات',cancel:'إيقاف',warn:'⚠ Tor أبطأ ويستهلك بيانات وبطارية أكثر. بعض التطبيقات تتجاهل بروكسي النظام (ليس نفقاً كاملاً للهاتف) وبعض المواقع تحظر IP الخاص بـ Tor. يُتحقق دائماً من IP الجديد.',log:'آخر التغييرات',nextrot:'التغيير التالي بعد',sec:'ثانية',err_install_failed:'فشل تثبيت tor/privoxy. افتح التفاصيل بالأسفل وحاول مجدداً.',detail:'تفاصيل الخطأ (السجل الحقيقي)',err_no_apk:'لم يُعثر على apk داخل Alpine.',err_bootstrap_failed_bridges:'فشل الاتصال بـ Tor حتى عبر الجسور. ربما يحظر مزوّدك Tor — حاول لاحقاً.',err_bootstrap_failed_no_obfs4:'فشل الاتصال المباشر بـ Tor وobfs4 غير متاح للجسور.',err_restart_failed:'توقف Tor وفشلت إعادة التشغيل التلقائية. نُظّف بروكسي النظام.',connectedEv:'اتصل',rotateEv:'تغيّر IP',offEv:'أُطفئ',installEv:'تم التثبيت',bridgeEv:'استُخدم جسر',diedEv:'توقف Tor — إعادة تشغيل تلقائية',healthEv:'فشل فحص الصحة',dataEv:'تغيير بالبيانات',sameip:'بقي IP كما هو بعد كل المحاولات',changed:'تغيّر ✓',fastest:'الأسرع',racing:'جارٍ البحث عن الأسرع…',raceEv:'اختير الأسرع'},
-en:{title:'IP Changer — Tor network',off:'Off',installing:'Installing from inside the app… no download',starting:'Starting…',bootstrapping:'Connecting to Tor network…',connected:'Connected ✓ IP changed',rotating:'Getting a new IP…',stopping:'Turning off…',error:'Something failed',master:'Turn Tor on',mastersub:'Everything automatic, built into the app: setup, connect, IP rotation — no download needed.',newip:'New IP',retry:'Try again',rot:'Automatic IP rotation',offm:'Off',min:'min',iplbl:'Current exit IP',prev:'Previous',direct:'Your real IP',country:'Country',latency:'Check latency',lastrot:'Last rotation',attempt:'attempt',bridge:'Route',directm:'Direct',sys:'System proxy (Shizuku)',syssub:'For other apps — set automatically when Tor is on.',app:'Claude & OpenCode via Tor',appsub:'From next agent start; sessions are never wiped.',noshizuku:'Shizuku is off — Tor works inside the app only. Start Shizuku for the whole phone.',shizukuok:'Shizuku active ✓ system proxy will be set automatically.',data:'Second method: change IP via mobile data',datasub:'Cycles data off/on until the IP changes (max 5 tries). Connectivity always restored.',databtn:'Change IP via data',cancel:'Stop',warn:'⚠ Tor is slower and uses more data/battery. Some apps ignore the system proxy (this is not a full-device tunnel) and some sites block Tor exit IPs. The new IP is always verified.',log:'Recent changes',nextrot:'Next rotation in',sec:'s',err_install_failed:'Installing tor/privoxy failed. Open the detail below and retry.',detail:'Error detail (real log)',err_no_apk:'apk not found inside Alpine.',err_bootstrap_failed_bridges:'Could not connect to Tor, even via bridges. Your ISP may block Tor — try again later.',err_bootstrap_failed_no_obfs4:'Direct Tor connection failed and obfs4 is unavailable for bridges.',err_restart_failed:'Tor died and auto-restart failed. System proxy was cleared.',connectedEv:'Connected',rotateEv:'IP changed',offEv:'Turned off',installEv:'Installed',bridgeEv:'Bridge used',diedEv:'Tor died — auto-restarting',healthEv:'Health check failed',dataEv:'Data cycle',sameip:'IP stayed the same after all attempts',changed:'Changed ✓',fastest:'Fastest',racing:'Finding the fastest…',raceEv:'Fastest chosen'}};
+ku:{title:'گۆڕەری IP — تۆڕی Tor',off:'کوژاوەتەوە',installing:'دادەمەزرێت لەناو ئەپەکە… بێ دابەزاندن',starting:'دەست پێ دەکات…',bootstrapping:'پەیوەست دەبێت بە تۆڕی Tor…',connected:'پەیوەستە ✓ IP گۆڕاوە',rotating:'IPـی نوێ دەهێنێت…',stopping:'دەکوژێتەوە…',error:'هەڵە ڕوویدا',master:'Tor داگیرسێنە',mastersub:'هەمووی خۆکارە و لەناو ئەپەکەدایە: ڕێکخستن، پەیوەستبوون، گۆڕینی IP — هیچ دابەزاندنێک نییە.',newip:'IPـی نوێ',retry:'دووبارە هەوڵ بدە',rot:'گۆڕینی خۆکارانەی IP',offm:'کوژاوە',min:'خولەک',iplbl:'IPـی دەرچوونی ئێستا',prev:'پێشوو',direct:'IPـی ڕاستەقینەی خۆت',country:'وڵات',latency:'خێرایی پشکنین',lastrot:'دوایین گۆڕین',attempt:'هەوڵ',bridge:'ڕێگا',directm:'بێ بریج',sys:'پرۆکسی گشتی بۆ هەموو مۆبایلەکە (Shizuku)',sysok:'پرۆکسی گشتی دانرا و پشکنرا ✓ IP: ',sysfail:'پرۆکسی گشتی دانەنرا — Tor وەڵامی نەدایەوە، ئەپەکانی تر وەک خۆیان کاردەکەن',syschecking:'پرۆکسی گشتی دەپشکنرێت پێش دانان…',syssub:'بە بنەڕەت کوژاوەیە تا ئەپەکانی ترت کار بکەن. Tor لەناو ئەپەکەدا ڕێگا متمانەپێکراوەکەیە؛ پرۆکسی گشتی هەندێک ئەپ دەشکێنێت (هێواش/QUIC). تەنها بە دەستی خۆت دایگیرسێنە.',app:'Claude و OpenCode بە Torـدا',appsub:'یەکسەر کاردەکات: OpenCode و Claude خۆکار دەگوازرێنەوە بۆ Tor؛ دانیشتنەکان ناسڕدرێنەوە.',noshizuku:'Shizuku ناچالاکە — Tor تەنها لەناو ئەپەکە کاردەکات. بۆ هەموو مۆبایلەکە Shizuku داگیرسێنە.',shizukuok:'Shizuku چالاکە ✓',data:'ڕێگای دووەم: گۆڕینی IP بە داتا',datasub:'داتا دەکوژێنێتەوە و داگیرسێنێتەوە تا IP بگۆڕێت (زۆرترین ٥ هەوڵ). پەیوەندی هەمیشە دەگەڕێتەوە.',databtn:'بە داتا IP بگۆڕە',cancel:'وەستاندن',warn:'⚠ Tor هێواشترە و داتا/پاتری زیاتر دەخوات. هەندێک ئەپ پرۆکسی سیستەم پشتگوێ دەخەن (ئەمە تونێلی تەواوی مۆبایل نییە) و هەندێک ماڵپەڕ IPـی Tor بلۆک دەکەن. IPـی نوێ هەمیشە دەپشکنرێت.',log:'دوایین گۆڕینەکان',nextrot:'گۆڕینی داهاتوو لە',sec:'چرکە',err_install_failed:'دامەزراندنی tor/privoxy سەرکەوتوو نەبوو. وردەکارییەکە لە خوارەوە بکەرەوە و دووبارە هەوڵ بدە.',detail:'وردەکاری هەڵە (لۆگی ڕاستەقینە)',err_no_apk:'apk نەدۆزرایەوە لەناو Alpine.',err_bootstrap_failed_bridges:'پەیوەستبوون بە Tor سەرکەوتوو نەبوو، تەنانەت بە bridgeـەکانیش. ڕەنگە ئینتەرنێتەکەت Tor بلۆک بکات — دواتر دووبارە هەوڵ بدە.',err_bootstrap_failed_no_obfs4:'پەیوەستبوون ڕاستەوخۆ بە Tor سەرکەوتوو نەبوو و obfs4 بەردەست نییە بۆ bridge.',err_restart_failed:'Tor وەستا و دەستپێکردنەوەی خۆکار سەرکەوتوو نەبوو. پرۆکسی سیستەم پاک کرایەوە.',connectedEv:'پەیوەست بوو',rotateEv:'IP گۆڕا',offEv:'کوژایەوە',installEv:'دامەزرا',bridgeEv:'bridge بەکارهات',diedEv:'Tor وەستا — خۆکار دەست پێ دەکاتەوە',healthEv:'پشکنینی تەندروستی سەرکەوتوو نەبوو',dataEv:'گۆڕین بە داتا',sameip:'IP هەر وەک خۆی مایەوە دوای هەموو هەوڵەکان',changed:'گۆڕا ✓',fastest:'خێراترین',racing:'خێراترین دەدۆزێتەوە…',raceEv:'خێراترین هەڵبژێردرا',traffic:'IPـی ڕاستەقینەی ترافیک',trafficok:'ترافیک بە Torدا دەڕوات ✓',trafficbad:'⚠ ترافیک بە Torدا ناڕوات! خۆکار چاک دەکرێتەوە…',trafficwait:'ترافیک دەپشکنرێت…',bypassEv:'ترافیک بە Torدا نەڕۆیشت'},
+ar:{title:'مغيّر IP — شبكة Tor',off:'مطفأ',installing:'جارٍ التثبيت من داخل التطبيق… بدون تنزيل',starting:'جارٍ البدء…',bootstrapping:'جارٍ الاتصال بشبكة Tor…',connected:'متصل ✓ تغيّر IP',rotating:'جارٍ جلب IP جديد…',stopping:'جارٍ الإطفاء…',error:'حدث خطأ',master:'تشغيل Tor',mastersub:'كل شيء تلقائي وداخل التطبيق: الإعداد والاتصال وتغيير IP — بدون أي تنزيل.',newip:'IP جديد',retry:'حاول مجدداً',rot:'تغيير IP تلقائياً',offm:'مطفأ',min:'دقيقة',iplbl:'IP الخروج الحالي',prev:'السابق',direct:'IP الحقيقي',country:'الدولة',latency:'زمن الفحص',lastrot:'آخر تغيير',attempt:'محاولة',bridge:'المسار',directm:'بدون جسر',sys:'بروكسي عام لكل الهاتف (Shizuku)',sysok:'وُضع البروكسي العام وتُحقق منه ✓ IP: ',sysfail:'لم يُوضع البروكسي العام — Tor لم يرد، تطبيقاتك الأخرى تعمل كما هي',syschecking:'جارٍ فحص البروكسي العام قبل وضعه…',syssub:'مطفأ افتراضياً حتى تعمل تطبيقاتك الأخرى. Tor داخل التطبيق هو الطريق الموثوق؛ البروكسي العام يكسر بعض التطبيقات. شغّله يدوياً فقط.',app:'Claude وOpenCode عبر Tor',appsub:'يعمل فوراً: يُنقل OpenCode وClaude تلقائياً عبر Tor؛ الجلسات لا تُمسح.',noshizuku:'Shizuku غير نشط — Tor يعمل داخل التطبيق فقط. شغّل Shizuku لكل الهاتف.',shizukuok:'Shizuku يعمل ✓',data:'الطريقة الثانية: تغيير IP بالبيانات',datasub:'يطفئ البيانات ويشغّلها حتى يتغيّر IP (٥ محاولات كحد أقصى). الاتصال يعود دائماً.',databtn:'غيّر IP بالبيانات',cancel:'إيقاف',warn:'⚠ Tor أبطأ ويستهلك بيانات وبطارية أكثر. بعض التطبيقات تتجاهل بروكسي النظام (ليس نفقاً كاملاً للهاتف) وبعض المواقع تحظر IP الخاص بـ Tor. يُتحقق دائماً من IP الجديد.',log:'آخر التغييرات',nextrot:'التغيير التالي بعد',sec:'ثانية',err_install_failed:'فشل تثبيت tor/privoxy. افتح التفاصيل بالأسفل وحاول مجدداً.',detail:'تفاصيل الخطأ (السجل الحقيقي)',err_no_apk:'لم يُعثر على apk داخل Alpine.',err_bootstrap_failed_bridges:'فشل الاتصال بـ Tor حتى عبر الجسور. ربما يحظر مزوّدك Tor — حاول لاحقاً.',err_bootstrap_failed_no_obfs4:'فشل الاتصال المباشر بـ Tor وobfs4 غير متاح للجسور.',err_restart_failed:'توقف Tor وفشلت إعادة التشغيل التلقائية. نُظّف بروكسي النظام.',connectedEv:'اتصل',rotateEv:'تغيّر IP',offEv:'أُطفئ',installEv:'تم التثبيت',bridgeEv:'استُخدم جسر',diedEv:'توقف Tor — إعادة تشغيل تلقائية',healthEv:'فشل فحص الصحة',dataEv:'تغيير بالبيانات',sameip:'بقي IP كما هو بعد كل المحاولات',changed:'تغيّر ✓',fastest:'الأسرع',racing:'جارٍ البحث عن الأسرع…',raceEv:'اختير الأسرع',traffic:'IP حركة المرور الحقيقي',trafficok:'حركة المرور عبر Tor ✓',trafficbad:'⚠ حركة المرور لا تمر عبر Tor! يُصلح تلقائياً…',trafficwait:'جارٍ فحص حركة المرور…',bypassEv:'حركة المرور لم تمر عبر Tor'},
+en:{title:'IP Changer — Tor network',off:'Off',installing:'Installing from inside the app… no download',starting:'Starting…',bootstrapping:'Connecting to Tor network…',connected:'Connected ✓ IP changed',rotating:'Getting a new IP…',stopping:'Turning off…',error:'Something failed',master:'Turn Tor on',mastersub:'Everything automatic, built into the app: setup, connect, IP rotation — no download needed.',newip:'New IP',retry:'Try again',rot:'Automatic IP rotation',offm:'Off',min:'min',iplbl:'Current exit IP',prev:'Previous',direct:'Your real IP',country:'Country',latency:'Check latency',lastrot:'Last rotation',attempt:'attempt',bridge:'Route',directm:'no bridge',sys:'All-phone system proxy (Shizuku)',sysok:'System proxy set and verified ✓ IP: ',sysfail:'System proxy NOT set — Tor did not answer, your other apps keep working',syschecking:'Verifying system proxy before setting…',syssub:'OFF by default so your other apps keep working. Tor inside this app is the reliable route; a global proxy breaks some apps (slow/QUIC). Enable manually only.',app:'Claude & OpenCode via Tor',appsub:'Applies immediately: OpenCode & Claude are re-routed via Tor automatically; sessions are never wiped.',noshizuku:'Shizuku is off — Tor works inside the app only. Start Shizuku for the whole phone.',shizukuok:'Shizuku is on ✓',data:'Second method: change IP via mobile data',datasub:'Cycles data off/on until the IP changes (max 5 tries). Connectivity always restored.',databtn:'Change IP via data',cancel:'Stop',warn:'⚠ Tor is slower and uses more data/battery. Some apps ignore the system proxy (this is not a full-device tunnel) and some sites block Tor exit IPs. The new IP is always verified.',log:'Recent changes',nextrot:'Next rotation in',sec:'s',err_install_failed:'Installing tor/privoxy failed. Open the detail below and retry.',detail:'Error detail (real log)',err_no_apk:'apk not found inside Alpine.',err_bootstrap_failed_bridges:'Could not connect to Tor, even via bridges. Your ISP may block Tor — try again later.',err_bootstrap_failed_no_obfs4:'Direct Tor connection failed and obfs4 is unavailable for bridges.',err_restart_failed:'Tor died and auto-restart failed. System proxy was cleared.',connectedEv:'Connected',rotateEv:'IP changed',offEv:'Turned off',installEv:'Installed',bridgeEv:'Bridge used',diedEv:'Tor died — auto-restarting',healthEv:'Health check failed',dataEv:'Data cycle',sameip:'IP stayed the same after all attempts',changed:'Changed ✓',fastest:'Fastest',racing:'Finding the fastest…',raceEv:'Fastest chosen',traffic:'Real traffic IP',trafficok:'Traffic goes via Tor ✓',trafficbad:'⚠ Traffic is NOT going via Tor! Auto-fixing…',trafficwait:'Checking traffic…',bypassEv:'Traffic bypassed Tor'}};
 const t=T[lang];
 document.documentElement.lang=lang;
 document.documentElement.dir=(lang==='en')?'ltr':'rtl';
@@ -1661,7 +1799,7 @@ async function post(p,d){try{await fetch(p,{method:'POST',headers:{'Content-Type
 function bridgePrefs(){try{return JSON.parse(IpBridge.getPrefs())}catch(e){return{}}}
 function fmtTime(ts){if(!ts)return'';const d=new Date(ts*1000);
  return d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}
-const evName={connected:'connectedEv',rotate:'rotateEv',off:'offEv',install:'installEv',bridge_fallback:'bridgeEv',tor_died_restart:'diedEv',health_fail:'healthEv',data:'dataEv',fastest_rerace:'raceEv'};
+const evName={connected:'connectedEv',rotate:'rotateEv',off:'offEv',install:'installEv',bridge_fallback:'bridgeEv',tor_died_restart:'diedEv',health_fail:'healthEv',data:'dataEv',fastest_rerace:'raceEv',traffic_bypass:'bypassEv'};
 function render(s){S=s;
  $('master').classList.toggle('on',!!s.enabled);
  $('systgl').classList.toggle('on',!!s.systemProxy);
@@ -1695,8 +1833,13 @@ function render(s){S=s;
  if(s.directIp)m+=t.direct+': <b>'+s.directIp+'</b><br>';
  if(s.fastestMs!=null&&s.exitIp)m+=t.fastest+': <b>'+s.fastestMs+' ms</b><br>';
  else if(s.latencyMs!=null&&s.exitIp)m+=t.latency+': <b>'+s.latencyMs+' ms</b><br>';
+ if(s.state==='connected'&&s.appInternal){
+   if(s.trafficIp)m+=t.traffic+': <b dir="ltr">'+s.trafficIp+'</b><br>';
+   m+=(s.trafficOk===true?'<span style="color:#8fd18a">'+t.trafficok+'</span>'
+     :s.trafficOk===false?'<span style="color:#ff9d8a;font-weight:700">'+t.trafficbad+'</span>'
+     :t.trafficwait)+'<br>'}
  if(s.lastRotation){const r=s.lastRotation;
-   m+=t.lastrot+' '+fmtTime(r.ts)+': <b>'+(r.old||'?')+' → '+(r.new||'?')+'</b> '
+   m+=t.lastrot+' '+fmtTime(r.ts)+': <b dir="ltr">'+(r.old||'?')+' → '+(r.new||'?')+'</b> '
    +(r.ok?t.changed:t.sameip)+' ('+r.attempts+' '+t.attempt+')'}
  $('ipmeta').innerHTML=m;
  const prefs=window.IpBridge?bridgePrefs():{};
@@ -1705,12 +1848,12 @@ function render(s){S=s;
  if(window.IpBridge&&IpBridge.setSystemProxy){
    if(s.state==='connected'&&s.systemProxy&&!proxyApplied){
      proxyApplied=true;IpBridge.setSystemProxy(true)}
-   if((s.state==='off'||s.state==='error')&&proxyApplied){
+   if(((s.state==='off'||s.state==='error')||!s.systemProxy)&&proxyApplied){
      proxyApplied=false;IpBridge.setSystemProxy(false)}
  }
  $('log').innerHTML=(s.log||[]).map(e=>'<div><span class="t">'+fmtTime(e.ts)
    +'</span> '+(t[evName[e.event]]||e.event)
-   +(e.old||e.new?' <b>'+(e.old||'')+(e.new?' → '+e.new:'')+'</b>':'')
+   +(e.old||e.new?' <b dir="ltr">'+(e.old||'')+(e.new?' → '+e.new:'')+'</b>':'')
    +(e.ok?'':' ✗')+'</div>').join('');
 }
 async function poll(){
@@ -1719,16 +1862,17 @@ async function poll(){
  try{const r=await fetch('/api/status');render(await r.json())}catch(e){}
 }
 function mockState(kind){
- const base={enabled:false,state:'off',bootstrap:0,installPct:null,exitIp:'',prevIp:'',directIp:'185.10.20.30',country:'',latencyMs:null,bridgeMode:'direct',error:'',attempt:0,autoRotateMin:5,appInternal:true,systemProxy:true,lastRotation:null,nextRotateAt:0,now:Math.floor(Date.now()/1000),log:[]};
+ const base={enabled:false,state:'off',bootstrap:0,installPct:null,exitIp:'',prevIp:'',directIp:'185.10.20.30',country:'',latencyMs:null,bridgeMode:'direct',error:'',attempt:0,autoRotateMin:5,appInternal:true,systemProxy:false,lastRotation:null,nextRotateAt:0,now:Math.floor(Date.now()/1000),log:[]};
  if(kind==='connecting')return{...base,enabled:true,state:'bootstrapping',bootstrap:65};
  if(kind==='installing')return{...base,enabled:true,state:'installing',installPct:42};
- if(kind==='connected')return{...base,enabled:true,state:'connected',bootstrap:100,exitIp:'193.32.127.14',prevIp:'185.10.20.30',country:'Netherlands',latencyMs:842,fastestMs:642,racing:false,raceInfo:'5/5',nextRotateAt:base.now+213,lastRotation:{ts:base.now-87,ok:true,old:'185.10.20.30',new:'193.32.127.14',attempts:2,auto:true},log:[{ts:base.now-87,event:'rotate',old:'185.10.20.30',new:'193.32.127.14',ok:true},{ts:base.now-300,event:'connected',old:'185.10.20.30',new:'185.10.20.31',ok:true}]};
+ if(kind==='connected')return{...base,enabled:true,state:'connected',bootstrap:100,exitIp:'193.32.127.14',prevIp:'185.10.20.30',country:'Netherlands',latencyMs:842,fastestMs:642,racing:false,raceInfo:'5/5',trafficIp:'193.32.127.14',trafficOk:true,trafficAt:base.now-30,nextRotateAt:base.now+213,lastRotation:{ts:base.now-87,ok:true,old:'185.10.20.30',new:'193.32.127.14',attempts:2,auto:true},log:[{ts:base.now-87,event:'rotate',old:'185.10.20.30',new:'193.32.127.14',ok:true},{ts:base.now-300,event:'connected',old:'185.10.20.30',new:'185.10.20.31',ok:true}]};
  if(kind==='error')return{...base,state:'error',error:'install_failed',errorDetail:'bundle: /usr/local/share/cyber/tor-bundle.tar.gz (7542238 bytes)\ntor --version rc=0: Tor version 0.4.9.18.\n== apk attempt 1/3 via https://dl-cdn.alpinelinux.org/alpine ==\nERROR: unable to select packages:\n  tor (no such package):\n    required by: world[tor]\napk rc=1'};
  return base;
 }
 $('master').onclick=()=>{
  if(S&&S.enabled){if(window.IpBridge&&IpBridge.setSystemProxy){proxyApplied=false;IpBridge.setSystemProxy(false)}post('/api/off')}
- else post('/api/on')};
+ else post('/api/on');
+ if(window.IpBridge&&IpBridge.notifyTorToggle)IpBridge.notifyTorToggle()};
 $('retry').onclick=()=>post('/api/on');
 $('newip').onclick=()=>post('/api/newip');
 $('systgl').onclick=()=>{const v=!(S&&S.systemProxy);
@@ -1742,6 +1886,9 @@ $('apptgl').onclick=()=>{const v=!(S&&S.appInternal);
 $('databtn').onclick=()=>{if(window.IpBridge&&IpBridge.dataCycle){
   $('datacancel').style.display='block';$('databtn').disabled=true;IpBridge.dataCycle()}};
 $('datacancel').onclick=()=>{if(window.IpBridge&&IpBridge.cancelData)IpBridge.cancelData()};
+window.__sysProxyResult=j=>{try{const d=JSON.parse(j);
+ $('shizukumeta').textContent=d.ok?(t.sysok+(d.ip||'')):t.sysfail;
+ if(!d.ok){proxyApplied=false;poll()}}catch(e){}};
 window.__dataCycle=j=>{try{const d=JSON.parse(j);
  $('datameta').textContent=d.msg||'';
  if(d.done){$('datacancel').style.display='none';$('databtn').disabled=false;poll()}

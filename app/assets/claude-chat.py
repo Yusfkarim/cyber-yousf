@@ -70,6 +70,10 @@ def _apply_ip_env(env):
         for k in ("http_proxy", "https_proxy",
                   "HTTP_PROXY", "HTTPS_PROXY"):
             env[k] = "http://127.0.0.1:8119"
+        # 3.46: SOCKS for tools that prefer all_proxy (curl etc.);
+        # socks5h = remote DNS through Tor, no local DNS leak.
+        env["all_proxy"] = "socks5h://127.0.0.1:9052"
+        env["ALL_PROXY"] = env["all_proxy"]
     else:
         for k in _PROXY_KEYS:
             env.pop(k, None)
@@ -81,6 +85,17 @@ def _local_opener():
     # Localhost traffic: explicit no-proxy opener, env-proof.
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}))
+
+def _ext_opener():
+    """3.46: external traffic opener decided PER REQUEST from the
+    live Tor flag + privoxy health. urllib.request.urlopen reads
+    proxy env once at import, so toggling Tor after this server
+    started never reached provider fetch/test or zen models."""
+    if _ip_routing() and _privoxy_alive():
+        px = "http://127.0.0.1:8119"
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": px, "https": px}))
+    return _local_opener()  # Tor off/dead: direct, never hang
 
 def _tor_guard(emit, wait_s=25):
     """Before a Claude/OpenCode turn: if Tor routing is on but
@@ -1052,15 +1067,12 @@ def wrapper_env():
     except Exception:
         pass
     env.setdefault("ANTHROPIC_BASE_URL", "http://127.0.0.1:%d" % FCC_PORT)
-    # 3.45: Claude CLI's only endpoint is local FCC (127.0.0.1).
-    # Strip every proxy var so local FCC traffic can never enter
-    # Tor/privoxy (Node proxy handling of no_proxy is unreliable);
-    # FCC itself carries the Tor proxy env for provider traffic,
-    # pinned to the same fastest circuit as panel/OpenCode.
-    for k in _PROXY_KEYS:
-        env.pop(k, None)
-    env["no_proxy"] = "127.0.0.1,localhost"
-    env["NO_PROXY"] = "127.0.0.1,localhost"
+    # 3.46: Claude CLI talks to local FCC (127.0.0.1) but its
+    # bash/tool children must inherit the Tor proxy env, else
+    # every Claude bash curl leaks the real IP (3.45 phone bug).
+    # FCC stays direct: no_proxy below + privoxy forwards
+    # 127.0.0.1/localhost direct even if no_proxy is ignored.
+    env = _apply_ip_env(env)
     env["LANG"] = "C.UTF-8"; env["LC_ALL"] = "C.UTF-8"
     env.setdefault("HOME", "/root")
     return env
@@ -1124,7 +1136,7 @@ def oc_request(path, data=None, timeout=30):
         OC_BASE + path,
         data=json.dumps(data).encode("utf-8") if data is not None else None,
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _local_opener().open(req, timeout=timeout) as r:
         body = r.read()
         return r.status, (json.loads(body) if body else None)
 
@@ -1172,7 +1184,7 @@ def zen_free_models():
     try:
         req = urllib.request.Request("https://opencode.ai/zen/v1/models",
             headers={"User-Agent": "CyberYousf/3.25"})
-        with urllib.request.urlopen(req, timeout=6) as r:
+        with _ext_opener().open(req, timeout=6) as r:
             d = json.load(r)
         out = []
         for m in d.get("data", []):
@@ -1958,7 +1970,7 @@ def bridge_turn(text, model_id, state, emit):
                 req = urllib.request.Request(
                     OC_BASE + "/event",
                     headers={"Accept": "text/event-stream"})
-                with urllib.request.urlopen(req, timeout=120) as r:
+                with _local_opener().open(req, timeout=120) as r:
                     sse_ready.set()  # 3.42: subscribed, go now
                     for raw in r:
                         if done.is_set() or _current["stopped"]:
@@ -2462,7 +2474,7 @@ def prov_open(p, path, data=None, timeout=60):
             headers=prov_headers(p),
             method="POST" if data is not None else "GET")
         try:
-            return urllib.request.urlopen(req, timeout=timeout)
+            return _ext_opener().open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             try:
                 body = e.read().decode("utf-8", "replace")
@@ -2613,7 +2625,9 @@ def run_bash_tool(command, emit, tool_id=None, announced=False):
     rc = 0
     try:
         os.makedirs(WORK, exist_ok=True)
-        env = dict(os.environ)
+        # 3.46: proxy env from the LIVE Tor flag at spawn time;
+        # dict(os.environ) froze routing at chat-server start.
+        env = _apply_ip_env(dict(os.environ))
         env.setdefault("HOME", "/root")
         env["LANG"] = "C.UTF-8"; env["LC_ALL"] = "C.UTF-8"
         proc = subprocess.Popen(["/bin/sh", "-c", command], cwd=WORK,
