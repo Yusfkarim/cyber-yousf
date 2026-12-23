@@ -123,6 +123,18 @@ public class MainActivity extends Activity {
     private EditText virtMacInput, jarvisKeyInput;
     private TextView macCurrentView, macStatusView, shizukuStatusView, mtStatusView;
     private TextView authorityStatusView;
+    // 3.43 IP Changer (Tor)
+    private LinearLayout ipPanel;
+    private WebView ipWebView;
+    private TextView ipStatusView;
+    private Process ipProcess;
+    private final Object ipLock = new Object();
+    private volatile boolean ipProxySetByUs = false;
+    private volatile boolean ipWatchdogRunning = false;
+    private volatile boolean ipStaleChecked = false;
+    private volatile boolean ipRefreshBusy = false;
+    private volatile boolean ipDataCancel = false;
+    private volatile boolean ipDataRunning = false;
     private EditText mtTokenInput;
     private ScrollView promptScroll;
     private EditText promptInput;
@@ -167,6 +179,8 @@ public class MainActivity extends Activity {
     private static final int FCC_PORT = 8082;
     private static final int CLAUDE_TERM_PORT = 4099;
     private static final int CLAUDE_CHAT_PORT = 4100; // v3.15 RTL chat UI
+    private static final int IP_PORT = 4110; // 3.43 IP Changer panel/API
+    private static final int PRIVOXY_PORT = 8119; // 3.43 Tor HTTP proxy
     private final java.util.List<Button> tabButtons = new ArrayList<>();
     private LinearLayout jarvisKeysList;
     private final Object jarvisLock = new Object();
@@ -410,6 +424,9 @@ public class MainActivity extends Activity {
                 try {
                     if (!setupDone) continue;
                     startKeepAlive();
+                    ensureIpBackend();
+                    checkStaleIpProxy();
+                    refreshIpStatus();
                     if (modeIncludesOpenCode()
                             && !httpOkQuick("http://127.0.0.1:" + PORT
                                     + "/global/health")) {
@@ -1032,6 +1049,56 @@ public class MainActivity extends Activity {
         claudePanel.setVisibility(View.GONE);
         frame.addView(claudePanel);
 
+        // ---- IP Changer panel (3.43): WebView over ip-changer.py ----
+        ipPanel = new LinearLayout(this);
+        ipPanel.setOrientation(LinearLayout.VERTICAL);
+        ipPanel.setBackgroundColor(Color.rgb(23, 20, 18));
+        ipWebView = new WebView(this);
+        WebSettings ipws = ipWebView.getSettings();
+        ipws.setJavaScriptEnabled(true);
+        ipws.setDomStorageEnabled(true);
+        ipWebView.setBackgroundColor(Color.rgb(23, 20, 18));
+        ipWebView.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public String getLang() { return appLang; }
+            @JavascriptInterface
+            public String getPrefs() {
+                try {
+                    org.json.JSONObject o = new org.json.JSONObject();
+                    o.put("shizuku", shizukuReady());
+                    android.content.SharedPreferences sp =
+                            getSharedPreferences("cyber", MODE_PRIVATE);
+                    o.put("appInternal",
+                            sp.getBoolean("ipAppInternal", true));
+                    return o.toString();
+                } catch (Exception e) { return "{}"; }
+            }
+            @JavascriptInterface
+            public void setSystemProxy(boolean on) {
+                setSystemProxyAsync(on);
+            }
+            @JavascriptInterface
+            public void setAppInternal(boolean on) {
+                getSharedPreferences("cyber", MODE_PRIVATE).edit()
+                        .putBoolean("ipAppInternal", on).apply();
+                log("IP: agent routing via Tor " + (on ? "on" : "off")
+                        + " (next agent start)");
+            }
+            @JavascriptInterface
+            public void dataCycle() { runDataCycle(); }
+            @JavascriptInterface
+            public void cancelData() { ipDataCancel = true; }
+            @JavascriptInterface
+            public void closePanel() {
+                ui.post(() -> show(accessScroll));
+            }
+        }, "IpBridge");
+        ipWebView.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        ipPanel.addView(ipWebView);
+        ipPanel.setVisibility(View.GONE);
+        frame.addView(ipPanel);
+
         logView = monoText();
         logView.setTextIsSelectable(true);
         String crashLog = readCrashLog();
@@ -1433,6 +1500,21 @@ public class MainActivity extends Activity {
         btnIcon(claudeTermBtn2, "ic_terminal", 18, C_ACCENT);
         cardSubtitle(modeCard, "یەکەم جار Claude: پاکێجەکە (245 MB) بەخۆکار دادەبەزێت — ئەگەر پچڕا لەو شوێنەوە بەردەوام دەبێت و بە SHA-256 دەپشکنرێت، پاشان دەردەهێنرێت. Jarvis بەخۆکار لە کلیله‌کانی خۆت ڕێکدەخرێت (gpt-6.1-sol)؛ تەنها چاوەڕێ بکە تا FCC ئامادە دەبێت، پاشان لە Claude بپرسە.");
 
+        // ---- IP Changer card (3.43: Tor, one master switch) ----
+        LinearLayout ipCard = accessCard(accessCol, "ic_globe",
+                "گۆڕەری IP — Tor");
+        cardSubtitle(ipCard, "یەک سویچ: Tor لەناو ئەپەکەدا دادەبەزێت، پەیوەست دەبێت و IPـەکەت دەگۆڕێت — هەمووی خۆکارە. IPـی نوێ هەر ٥ خولەک جارێک خۆکار دەگۆڕێت.");
+        ipStatusView = monoText();
+        ipStatusView.setTextColor(C_MUTED);
+        ipStatusView.setTextSize(13);
+        ipStatusView.setPadding(0, dp(8), 0, 0);
+        ipStatusView.setTextIsSelectable(true);
+        ipStatusView.setText("کوژاوەتەوە — یەک سویچ، هەمووی خۆکارە");
+        ipCard.addView(ipStatusView);
+        Button ipOpenBtn = styledButton(ipCard,
+                "پانێڵی گۆڕەری IP بکەرەوە", true, v -> openIpPanel());
+        btnIcon(ipOpenBtn, "ic_globe", 18, C_ON_GREEN);
+
         // ---- MAC card ----
         LinearLayout macCard = accessCard(accessCol, "ic_network", "\u0646\u0627\u0648\u0646\u06cc\u0634\u0627\u0646\u06cc MAC");
         TextView macNowLabel = new TextView(this);
@@ -1728,6 +1810,22 @@ public class MainActivity extends Activity {
         m.put("MAC \u0647\u06d5\u06b5\u06d5\u06cc\u06d5 \u2014 \u0646\u0645\u0648\u0648\u0646\u06d5 02:11:22:33:44:55", new String[]{"MAC \u063a\u064a\u0631 \u0635\u0627\u0644\u062d \u2014 \u0645\u062b\u0627\u0644 02:11:22:33:44:55","Invalid MAC \u2014 e.g. 02:11:22:33:44:55"});
         m.put("\u0626\u06d5\u0646\u062c\u0627\u0645\u06cc \u0645\u06c6\u06b5\u06d5\u062a\u06cc Shizuku: ", new String[]{"\u0646\u062a\u064a\u062c\u0629 \u0625\u0630\u0646 Shizuku: ","Shizuku permission result: "});
         m.put("\u062f\u0627\u0646\u0631\u0627 \u2713 \u0628\u06c6 \u0628\u06cc\u0646\u06cc\u0646 \u0644\u06d5 OpenCode \u0695\u06cc\u0633\u062a\u0627\u0631\u062a \u0628\u06a9\u06d5", new String[]{"\u062a\u0645 \u0627\u0644\u062a\u0639\u064a\u064a\u0646 \u2713 \u0623\u0639\u062f \u062a\u0634\u063a\u064a\u0644 OpenCode \u0644\u0644\u0631\u0624\u064a\u0629","Set \u2713 restart OpenCode to see it"});
+        m.put("گۆڕەری IP — Tor", new String[]{"مغيّر IP — Tor","IP Changer — Tor"});
+        m.put("یەک سویچ: Tor لەناو ئەپەکەدا دادەبەزێت، پەیوەست دەبێت و IPـەکەت دەگۆڕێت — هەمووی خۆکارە. IPـی نوێ هەر ٥ خولەک جارێک خۆکار دەگۆڕێت.", new String[]{"مفتاح واحد: ينزّل Tor داخل التطبيق ويتصل ويغيّر IP — كل شيء تلقائي. IP جديد كل ٥ دقائق تلقائياً.","One switch: Tor downloads inside the app, connects and changes your IP — everything automatic. New IP every 5 minutes automatically."});
+        m.put("پانێڵی گۆڕەری IP بکەرەوە", new String[]{"افتح لوحة مغيّر IP","Open IP Changer panel"});
+        m.put("کوژاوەتەوە — یەک سویچ، هەمووی خۆکارە", new String[]{"مطفأ — مفتاح واحد، كل شيء تلقائي","Off — one switch, everything automatic"});
+        m.put("پەیوەستە ✓ IP: ", new String[]{"متصل ✓ IP: ","Connected ✓ IP: "});
+        m.put("پەیوەست دەبێت بە Tor… ", new String[]{"جارٍ الاتصال بـ Tor… ","Connecting to Tor… "});
+        m.put("Tor دادەبەزێت… ", new String[]{"جارٍ تنزيل Tor… ","Downloading Tor… "});
+        m.put("هەڵە — پانێڵەکە بکەرەوە", new String[]{"خطأ — افتح اللوحة","Error — open the panel"});
+        m.put("کاردەکات…", new String[]{"جارٍ العمل…","Working…"});
+        m.put("Shizuku ناچالاکە — سەرەتا Shizuku داگیرسێنە", new String[]{"Shizuku غير نشط — شغّله أولاً","Shizuku is off — start it first"});
+        m.put("IPـی ئێستا: ", new String[]{"IP الحالي: ","Current IP: "});
+        m.put("هەوڵ", new String[]{"محاولة","attempt"});
+        m.put("گۆڕا ✓ ", new String[]{"تغيّر ✓ ","Changed ✓ "});
+        m.put("وەستێنرا — پەیوەندی گەڕایەوە", new String[]{"أُوقف — عاد الاتصال","Stopped — connectivity restored"});
+        m.put("IP نەگۆڕا دوای ٥ هەوڵ — ڕەنگە کۆمپانیاکەت هەمان IP بداتەوە", new String[]{"لم يتغيّر IP بعد ٥ محاولات — ربما يعيد المزوّد نفس IP","IP did not change after 5 tries — your carrier may reassign the same IP"});
+        m.put("هەڵە: ", new String[]{"خطأ: ","Error: "});
     }
     private String tr(String s) {
         if (s == null || "ku".equals(appLang)) return s;
@@ -1747,6 +1845,11 @@ public class MainActivity extends Activity {
         applyAppLanguage(rootView);
         updateLangUi();
         refreshAccess();
+        refreshIpStatus();
+        if (ipWebView != null && ipWebView.getUrl() != null
+                && ipWebView.getUrl().contains(":" + IP_PORT))
+            ipWebView.loadUrl("http://127.0.0.1:" + IP_PORT
+                    + "/?lang=" + code);
         // v3.18: Claude chat dialogs (revert/stop) follow app language
         if (claudeWebView != null && claudeWebView.getUrl() != null
                 && claudeWebView.getUrl().contains(":" + CLAUDE_CHAT_PORT))
@@ -1775,7 +1878,7 @@ public class MainActivity extends Activity {
             Object tag = e.getTag();
             if (!(tag instanceof String)) { tag = String.valueOf(e.getHint()); e.setTag(tag); }
             e.setHint(tr((String) tag));
-        } else if (v instanceof TextView && v != headerLangBtn && v != macCurrentView) {
+        } else if (v instanceof TextView && v != headerLangBtn && v != macCurrentView && v != ipStatusView) {
             TextView t = (TextView) v;
             boolean dynamic = t == statusView || t == accessView || t == shizukuStatusView || t == macStatusView || t == promptStatusView
                     || t == claudePromptStatusView || t == agentModeStatusView || t == claudeStatusView
@@ -1817,6 +1920,8 @@ public class MainActivity extends Activity {
                     ? View.VISIBLE : View.GONE);
         if (claudePanel != null)
             claudePanel.setVisibility(v == claudePanel ? View.VISIBLE : View.GONE);
+        if (ipPanel != null)
+            ipPanel.setVisibility(v == ipPanel ? View.VISIBLE : View.GONE);
         logPanel.setVisibility(v == logPanel ? View.VISIBLE : View.GONE);
         termPanel.setVisibility(v == termPanel ? View.VISIBLE : View.GONE);
         if (accessScroll != null) {
@@ -1829,7 +1934,7 @@ public class MainActivity extends Activity {
         highlightTab(v == webView ? tabButtons.get(0)
                 : v == claudePanel ? tabButtons.get(1)
                 : v == logPanel ? tabButtons.get(2)
-                : v == accessScroll ? tabButtons.get(3)
+                : (v == accessScroll || v == ipPanel) ? tabButtons.get(3)
                 : v == promptScroll ? tabButtons.get(4) : null);
     }
 
@@ -2763,8 +2868,7 @@ public class MainActivity extends Activity {
             // proxy: proxychains tcp_read_time_out + unstable free proxies
             // reset the long Responses stream (ECONNRESET in OpenCode).
             jarvisProcess = prootBuilder("/bin/sh", "-c",
-                    "exec env -u all_proxy -u ALL_PROXY -u http_proxy -u https_proxy "
-                    + "-u HTTP_PROXY -u HTTPS_PROXY -u CYBER_PROXY "
+                    "exec " + ipStripPrefix()
                     + "python3 /usr/local/bin/jarvis-adapter").start();
             pumpOutput(jarvisProcess, false);
             log("Jarvis adapter starting on 127.0.0.1:4098 (Responses conversion, direct/no proxy).");
@@ -3567,8 +3671,17 @@ public class MainActivity extends Activity {
         String[] netidCfg = readNetidConfig();
         env.put("CYBER_VIRTUAL_IP", netidCfg[0]);
         env.put("CYBER_VIRTUAL_MAC", netidCfg[1]);
-        // v2.2: proxy removed. OpenCode/shells always connect DIRECT;
-        // a saved proxy from older versions is never put in the env.
+        // v2.2: direct by default. 3.43: only when the IP Changer
+        // master switch + routing toggle are ON do agents get the
+        // Tor privoxy env (next start; sessions never wiped).
+        // Localhost always bypasses via no_proxy.
+        if (ipRoutingOn()) {
+            String px = "http://127.0.0.1:" + PRIVOXY_PORT;
+            env.put("http_proxy", px); env.put("https_proxy", px);
+            env.put("HTTP_PROXY", px); env.put("HTTPS_PROXY", px);
+            env.put("no_proxy", "127.0.0.1,localhost");
+            env.put("NO_PROXY", "127.0.0.1,localhost");
+        }
         env.put("TMPDIR", "/tmp");
         env.put("LD_LIBRARY_PATH", hostDir.getAbsolutePath());
         env.put("PROOT_TMP_DIR", tmpDir.getAbsolutePath());
@@ -3688,9 +3801,8 @@ public class MainActivity extends Activity {
             }
             log("Starting: proot -0 opencode serve --port " + PORT + " --hostname 127.0.0.1");
             opencodeProcess = prootBuilder("/bin/sh", "-c",
-                    "exec env -u CYBER_PROXY -u all_proxy -u ALL_PROXY -u http_proxy"
-                    + " -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY"
-                    + " opencode serve --port " + PORT + " --hostname 127.0.0.1").start();
+                    "exec " + ipStripPrefix()
+                    + "opencode serve --port " + PORT + " --hostname 127.0.0.1").start();
             pumpOutput(opencodeProcess, false);
             loadOpenCodeWhenReady();
             waitForServer();
@@ -5848,11 +5960,343 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (webView.getVisibility() == View.VISIBLE && webView.canGoBack()) webView.goBack();
+        if (ipPanel != null && ipPanel.getVisibility() == View.VISIBLE)
+            show(accessScroll);
+        else if (webView.getVisibility() == View.VISIBLE && webView.canGoBack()) webView.goBack();
         else if (claudePanel != null && claudePanel.getVisibility() == View.VISIBLE
                 && claudeWebView != null && claudeWebView.canGoBack())
             claudeWebView.goBack();
         else super.onBackPressed();
+    }
+
+
+    // ---------- 3.43 IP Changer (Tor) ----------
+    // Panel + engine live in Alpine (ip-changer.py, 127.0.0.1:4110);
+    // Java owns only what needs Android: Shizuku system proxy,
+    // data-cycle, stale-proxy cleanup, agent routing env.
+    private boolean ipRoutingOn() {
+        android.content.SharedPreferences sp =
+                getSharedPreferences("cyber", MODE_PRIVATE);
+        return sp.getBoolean("ipAppInternal", true)
+                && sp.getBoolean("ipTorEnabled", false);
+    }
+    private String ipStripPrefix() {
+        // "" when routing via Tor (prootBuilder env carries proxy),
+        // else strip every proxy var so agents connect direct.
+        return ipRoutingOn() ? ""
+                : "env -u CYBER_PROXY -u all_proxy -u ALL_PROXY "
+                + "-u http_proxy -u https_proxy -u HTTP_PROXY "
+                + "-u HTTPS_PROXY ";
+    }
+    private boolean shizukuReady() {
+        try {
+            return Shizuku.pingBinder()
+                    && Shizuku.checkSelfPermission()
+                            == PackageManager.PERMISSION_GRANTED;
+        } catch (Exception e) { return false; }
+    }
+    private String hostShellOut(String cmd) {
+        String r = hostShell(cmd, true);
+        int nl = r.indexOf('\n');
+        return (nl >= 0 ? r.substring(nl + 1) : r).trim();
+    }
+    private org.json.JSONObject ipStatusJson() {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + IP_PORT + "/api/status")
+                    .openConnection();
+            c.setConnectTimeout(1500); c.setReadTimeout(3000);
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(c.getInputStream(),
+                            StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+            }
+            c.disconnect();
+            return new org.json.JSONObject(sb.toString());
+        } catch (Exception e) { return null; }
+    }
+    private void ensureIpBackend() {
+        if (!setupDone) return;
+        if (httpOkQuick("http://127.0.0.1:" + IP_PORT + "/health")) return;
+        synchronized (ipLock) {
+            if (httpOkQuick("http://127.0.0.1:" + IP_PORT + "/health"))
+                return;
+            try {
+                File bin = new File(rootfsDir, "usr/local/bin/ip-changer");
+                bin.getParentFile().mkdirs();
+                try (InputStream in = getAssets().open("ip-changer.py");
+                     OutputStream os = new FileOutputStream(bin)) {
+                    copy(in, os);
+                }
+                chmod(bin, 0755);
+                ipProcess = prootBuilder("/bin/sh", "-c",
+                        "exec env -u http_proxy -u https_proxy "
+                        + "-u HTTP_PROXY -u HTTPS_PROXY -u all_proxy "
+                        + "-u ALL_PROXY python3 /usr/local/bin/ip-changer")
+                        .start();
+                pumpOutput(ipProcess, false, "ip-changer: ");
+                log("IP Changer backend starting on 127.0.0.1:" + IP_PORT);
+            } catch (Exception e) {
+                log("IP Changer backend failed: " + e);
+            }
+        }
+    }
+    private void openIpPanel() {
+        show(ipPanel);
+        new Thread(() -> {
+            ensureIpBackend();
+            long deadline = System.currentTimeMillis() + 25000;
+            while (System.currentTimeMillis() < deadline
+                    && !httpOkQuick("http://127.0.0.1:" + IP_PORT
+                            + "/health")) {
+                try { Thread.sleep(500); }
+                catch (InterruptedException e) { return; }
+                ensureIpBackend();
+            }
+            ui.post(() -> {
+                if (ipWebView != null) ipWebView.loadUrl(
+                        "http://127.0.0.1:" + IP_PORT + "/?lang=" + appLang);
+            });
+        }, "ip-panel").start();
+    }
+    private void refreshIpStatus() {
+        if (ipRefreshBusy) return;
+        ipRefreshBusy = true;
+        new Thread(() -> {
+            try {
+                org.json.JSONObject s = ipStatusJson();
+                if (s == null) return;
+                boolean enabled = s.optBoolean("enabled");
+                String state = s.optString("state", "off");
+                getSharedPreferences("cyber", MODE_PRIVATE).edit()
+                        .putBoolean("ipTorEnabled", enabled).apply();
+                // Relaunch auto-apply: Tor ON + connected + system
+                // proxy wanted -> set it again automatically.
+                if (enabled && "connected".equals(state)
+                        && s.optBoolean("systemProxy", true)
+                        && !ipProxySetByUs && shizukuReady())
+                    setSystemProxyAsync(true);
+                if (ipStatusView != null) {
+                    String key = "connected".equals(state)
+                            ? "پەیوەستە ✓ IP: "
+                            : "bootstrapping".equals(state)
+                            ? "پەیوەست دەبێت بە Tor… "
+                            : "installing".equals(state)
+                            ? "Tor دادەبەزێت… "
+                            : "error".equals(state) ? "هەڵە — پانێڵەکە بکەرەوە"
+                            : enabled ? "کاردەکات…"
+                            : "کوژاوەتەوە — یەک سویچ، هەمووی خۆکارە";
+                    String extra = "connected".equals(state)
+                            ? s.optString("exitIp", "")
+                            : "bootstrapping".equals(state)
+                            ? s.optInt("bootstrap") + "%" : "";
+                    final String text = tr(key) + extra;
+                    ui.post(() -> ipStatusView.setText(text));
+                }
+            } finally { ipRefreshBusy = false; }
+        }, "ip-status").start();
+    }
+    private void setSystemProxyAsync(boolean on) {
+        new Thread(() -> {
+            try {
+                if (on) {
+                    if (!shizukuReady()) {
+                        log("IP: Shizuku off, system proxy not set "
+                                + "(Tor app-internal only)");
+                        return;
+                    }
+                    String cur = hostShellOut(
+                            "settings get global http_proxy");
+                    String ours = "127.0.0.1:" + PRIVOXY_PORT;
+                    if (!ours.equals(cur))
+                        getSharedPreferences("cyber", MODE_PRIVATE)
+                                .edit().putString("ipPrevProxy", cur)
+                                .apply();
+                    hostShellOut("settings put global http_proxy " + ours);
+                    String verify = hostShellOut(
+                            "settings get global http_proxy");
+                    ipProxySetByUs = ours.equals(verify);
+                    log("IP: system proxy " + (ipProxySetByUs
+                            ? "set to " + ours : "FAILED verify=" + verify));
+                    if (ipProxySetByUs) startIpWatchdog();
+                } else {
+                    restoreSystemProxy();
+                }
+            } catch (Exception e) { log("IP proxy: " + e); }
+        }, "ip-proxy").start();
+    }
+    private void restoreSystemProxy() {
+        String prev = getSharedPreferences("cyber", MODE_PRIVATE)
+                .getString("ipPrevProxy", "");
+        String restore = (prev == null || prev.isEmpty()
+                || "null".equals(prev)) ? ":0" : prev;
+        hostShellOut("settings put global http_proxy " + restore);
+        ipProxySetByUs = false;
+        log("IP: system proxy restored to " + restore);
+    }
+    // Kill-switch within limits: Tor down/error while our proxy is
+    // set -> clear it, never leave a dead proxy / no internet.
+    private void startIpWatchdog() {
+        if (ipWatchdogRunning) return;
+        ipWatchdogRunning = true;
+        new Thread(() -> {
+            int down = 0;
+            try {
+                while (ipProxySetByUs) {
+                    try { Thread.sleep(10000); }
+                    catch (InterruptedException e) { return; }
+                    org.json.JSONObject s = ipStatusJson();
+                    if (s == null) {
+                        if (++down >= 3) {
+                            log("IP: backend down, clearing proxy");
+                            restoreSystemProxy();
+                            return;
+                        }
+                        continue;
+                    }
+                    down = 0;
+                    String state = s.optString("state", "off");
+                    if (!s.optBoolean("enabled")
+                            || "error".equals(state)
+                            || "off".equals(state)) {
+                        log("IP: Tor " + state + ", clearing proxy");
+                        restoreSystemProxy();
+                        return;
+                    }
+                }
+            } finally { ipWatchdogRunning = false; }
+        }, "ip-watchdog").start();
+    }
+    // On launch: stale proxy pointing at our port with Tor off
+    // (app killed while ON) is cleaned automatically via Shizuku.
+    private void checkStaleIpProxy() {
+        if (ipStaleChecked || !setupDone) return;
+        ipStaleChecked = true;
+        new Thread(() -> {
+            try {
+                Thread.sleep(6000);  // let backend auto-start first
+                ensureIpBackend();
+                if (!shizukuReady()) return;
+                String cur = hostShellOut(
+                        "settings get global http_proxy");
+                if (!("127.0.0.1:" + PRIVOXY_PORT).equals(cur)) return;
+                org.json.JSONObject s = ipStatusJson();
+                boolean alive = s != null && s.optBoolean("enabled")
+                        && !"error".equals(s.optString("state"))
+                        && !"off".equals(s.optString("state"));
+                if (alive) {
+                    ipProxySetByUs = true;
+                    startIpWatchdog();
+                    log("IP: Tor auto-started, proxy kept");
+                } else {
+                    log("IP: stale proxy found, clearing");
+                    restoreSystemProxy();
+                }
+            } catch (Exception e) { log("IP stale check: " + e); }
+        }, "ip-stale").start();
+    }
+    private void ipPanelJs(String js) {
+        ui.post(() -> {
+            if (ipWebView != null) ipWebView.evaluateJavascript(js, null);
+        });
+    }
+    private void dataCycleMsg(String msg, boolean done) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("msg", msg); o.put("done", done);
+            ipPanelJs("window.__dataCycle && window.__dataCycle("
+                    + org.json.JSONObject.quote(o.toString()) + ")");
+        } catch (Exception ignored) { }
+    }
+    private String directIpViaBackend() {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + IP_PORT + "/api/directip")
+                    .openConnection();
+            c.setConnectTimeout(3000); c.setReadTimeout(20000);
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(c.getInputStream(),
+                            StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+            }
+            c.disconnect();
+            return new org.json.JSONObject(sb.toString())
+                    .optString("ip", "");
+        } catch (Exception e) { return ""; }
+    }
+    // Second method: data/airplane cycle until IP changes, max 5.
+    // Connectivity is ALWAYS restored (finally), even on cancel.
+    private void runDataCycle() {
+        if (ipDataRunning) return;
+        ipDataRunning = true;
+        ipDataCancel = false;
+        new Thread(() -> {
+            boolean airplaneUsed = false;
+            try {
+                if (!shizukuReady()) {
+                    dataCycleMsg(tr("Shizuku ناچالاکە — سەرەتا Shizuku داگیرسێنە"), true);
+                    return;
+                }
+                String oldIp = directIpViaBackend();
+                dataCycleMsg(tr("IPـی ئێستا: ") + oldIp, false);
+                for (int attempt = 1; attempt <= 5; attempt++) {
+                    if (ipDataCancel) break;
+                    dataCycleMsg(tr("هەوڵ") + " " + attempt + "/5…", false);
+                    if (attempt <= 2) {
+                        hostShellOut("svc data disable");
+                        Thread.sleep(3000);
+                        hostShellOut("svc data enable");
+                    } else {
+                        airplaneUsed = true;
+                        hostShellOut("settings put global "
+                                + "airplane_mode_on 1; am broadcast -a "
+                                + "android.intent.action.AIRPLANE_MODE "
+                                + "--ez state true");
+                        Thread.sleep(4000);
+                        hostShellOut("settings put global "
+                                + "airplane_mode_on 0; am broadcast -a "
+                                + "android.intent.action.AIRPLANE_MODE "
+                                + "--ez state false");
+                    }
+                    String ip = "";
+                    long deadline = System.currentTimeMillis() + 45000;
+                    while (System.currentTimeMillis() < deadline
+                            && !ipDataCancel) {
+                        Thread.sleep(3000);
+                        ip = directIpViaBackend();
+                        if (!ip.isEmpty()) break;
+                    }
+                    if (!ip.isEmpty() && !ip.equals(oldIp)) {
+                        dataCycleMsg(tr("گۆڕا ✓ ") + oldIp + " → " + ip
+                                + " (" + tr("هەوڵ") + " " + attempt + ")",
+                                true);
+                        log("IP data-cycle: " + oldIp + " -> " + ip);
+                        return;
+                    }
+                    if (!ip.isEmpty()) oldIp = ip;
+                }
+                dataCycleMsg(ipDataCancel
+                        ? tr("وەستێنرا — پەیوەندی گەڕایەوە")
+                        : tr("IP نەگۆڕا دوای ٥ هەوڵ — ڕەنگە کۆمپانیاکەت هەمان IP بداتەوە"),
+                        true);
+            } catch (Exception e) {
+                dataCycleMsg(tr("هەڵە: ") + e, true);
+            } finally {
+                try {
+                    hostShellOut("svc data enable");
+                    if (airplaneUsed) hostShellOut(
+                            "settings put global airplane_mode_on 0; "
+                            + "am broadcast -a "
+                            + "android.intent.action.AIRPLANE_MODE "
+                            + "--ez state false");
+                } catch (Exception ignored) { }
+                ipDataRunning = false;
+            }
+        }, "ip-data-cycle").start();
     }
 
     @Override

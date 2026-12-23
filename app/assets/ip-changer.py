@@ -1,0 +1,980 @@
+#!/usr/bin/env python3
+# Cyber Yousf 3.43: IP Changer — Tor network inside the app Alpine.
+# ONE master switch, everything automatic: first ON downloads tor +
+# privoxy (+obfs4 transport if available) with apk, configures and
+# bootstraps Tor, falls back to obfs4 bridges when direct bootstrap
+# is blocked/stuck, supervises Tor (auto-restart with backoff,
+# bootstrap watchdog, periodic health check), auto-rotates the exit
+# IP every 5 minutes by default (NEWNYM + verify, retry x5), and
+# serves a polished panel + JSON API on 127.0.0.1:4110.
+# privoxy (127.0.0.1:8119) forwards via SOCKS5t (remote DNS, no
+# local DNS leak for proxied traffic). Tor SOCKS 127.0.0.1:9052,
+# control 127.0.0.1:9053 with cookie auth generated on device.
+# Localhost-only listeners, no traffic logging, no credentials here.
+# Shizuku system proxy + data-cycle live in MainActivity (Java
+# bridge); this backend never touches Android settings itself.
+import json, os, re, shutil, socket, subprocess, threading, time
+import urllib.request, urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("CYBER_IP_PORT", "4110"))
+PRIVOXY_PORT = int(os.environ.get("CYBER_PRIVOXY_PORT", "8119"))
+SOCKS_PORT = int(os.environ.get("CYBER_TOR_SOCKS", "9052"))
+CONTROL_PORT = int(os.environ.get("CYBER_TOR_CONTROL", "9053"))
+BASE = os.environ.get("CYBER_IP_HOME", "/root/.ip-changer")
+STATE_FILE = os.environ.get("CYBER_IP_STATE", "/root/.ip-changer-state.json")
+BRIDGE_FILE = os.environ.get("CYBER_IP_BRIDGES", "/root/.ip-changer-bridges.txt")
+APPINTERNAL_FILE = "/root/.ip-changer-appinternal"
+TOR_BIN = os.environ.get("CYBER_TOR_BIN", "tor")
+PRIVOXY_BIN = os.environ.get("CYBER_PRIVOXY_BIN", "privoxy")
+# Public Tor Browser default obfs4 bridges (config text only),
+# fetched from bridges.torproject.org/moat circumvention/builtin
+# 2026-12-24. At runtime the builtin list is refreshed first when
+# reachable; these are only the offline fallback. A user file
+# BRIDGE_FILE (one bridge line per line) overrides both.
+FALLBACK_BRIDGES = [
+    "obfs4 45.145.95.6:27015 C5B7CD6946FF10C5B3E89691A7D3F2C122D2117C cert=TD7PbUO0/0k6xYHMPW3vJxICfkMZNdkRrb63Zhl5j9dW3iRGiCx0A7mPhe5T2EDzQ35+Zw iat-mode=0",
+    "obfs4 209.148.46.65:443 74FAD13168806246602538555B5521A0383A1875 cert=ssH+9rP8dG2NLDN2XuFw63hIO/9MNNinLmxQDpVa+7kTOa9/m+tGWT1SmSYpQ9uTBGa6Hw iat-mode=0",
+    "obfs4 146.57.248.225:22 10A6CD36A537FCE513A322361547444B393989F0 cert=K1gDtDAIcUfeLqbstggjIw2rtgIKqdIhUlHp82XRqNSq/mtAjp1BIC9vHKJ2FAEpGssTPw iat-mode=0",
+    "obfs4 51.222.13.177:80 5EDAC3B810E12B01F6FD8050D2FD3E277B289A08 cert=2uplIpLQ0q9+0qMFrK5pkaYRDOe460LL9WHBvatgkuRr/SL31wBOEupaMMJ6koRE6Ld0ew iat-mode=0",
+]
+IP_URLS = ("https://api.ipify.org", "https://check.torproject.org/api/ip",
+           "http://api.ipify.org")
+NEWNYM_MIN_GAP = 10.0          # Tor control rate limit (seconds)
+BOOTSTRAP_TIMEOUT = 120        # direct, then bridges, then honest error
+HEALTH_EVERY = 300             # privoxy IP check while on (SIM data)
+
+_lock = threading.Lock()
+S = {  # live status (persisted subset marked in save_state)
+    "state": "off",            # off|installing|starting|bootstrapping|
+                               # connected|rotating|stopping|error
+    "enabled": False,          # master switch (persisted)
+    "bootstrap": 0,
+    "installPct": None, "installNote": "",
+    "exitIp": "", "prevIp": "", "directIp": "", "country": "",
+    "latencyMs": None, "bridgeMode": "direct",  # direct|obfs4
+    "error": "",               # error code, panel translates
+    "attempt": 0, "restarts": 0,
+    "autoRotateMin": 5,        # default ON, 5 min (persisted)
+    "appInternal": True,       # route agents via Tor (persisted)
+    "systemProxy": True,       # want Shizuku proxy (persisted)
+    "lastRotation": None,      # {ts,ok,old,new,attempts,auto}
+    "connectedAt": 0, "nextRotateAt": 0,
+    "log": [],                 # last changes, newest first (persisted)
+}
+_tor = {"proc": None}
+_privoxy = {"proc": None}
+_last_newnym = [0.0]
+_country_cache = {}
+_busy = threading.Lock()       # one start/stop/rotate at a time
+
+
+def now():
+    return int(time.time())
+
+
+def save_state():
+    try:
+        d = {k: S[k] for k in ("enabled", "autoRotateMin", "appInternal",
+                               "systemProxy", "exitIp", "prevIp",
+                               "lastRotation", "log", "bridgeMode")}
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+    try:  # agent routing flag read by claude-chat.py / MainActivity
+        with open(APPINTERNAL_FILE, "w") as f:
+            f.write("1" if (S["enabled"] and S["appInternal"]) else "0")
+    except Exception:
+        pass
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        for k in ("enabled", "autoRotateMin", "appInternal",
+                  "systemProxy", "exitIp", "prevIp", "lastRotation",
+                  "log", "bridgeMode"):
+            if k in d:
+                S[k] = d[k]
+    except Exception:
+        pass
+
+
+def log_event(event, old="", new="", ok=True, note=""):
+    with _lock:
+        S["log"] = ([{"ts": now(), "event": event, "old": old,
+                      "new": new, "ok": bool(ok), "note": note}]
+                    + S["log"])[:30]
+    save_state()
+
+
+def set_state(state, error=""):
+    with _lock:
+        S["state"] = state
+        S["error"] = error
+
+
+# ---------- config generation (pure, unit-tested) ----------
+def torrc_text(data_dir, bridge_lines=(), transport_bin="",
+               max_dirtiness=600):
+    lines = [
+        "SocksPort 127.0.0.1:%d" % SOCKS_PORT,
+        "ControlPort 127.0.0.1:%d" % CONTROL_PORT,
+        "CookieAuthentication 1",
+        "CookieAuthFile %s/control_auth_cookie" % data_dir,
+        "DataDirectory %s" % data_dir,
+        "Log notice file %s/tor.log" % data_dir,
+        "ClientOnly 1",
+        "AvoidDiskWrites 1",
+        "SafeLogging 1",
+        "CircuitBuildTimeout 30",
+        "LearnCircuitBuildTimeout 0",
+        "NewCircuitPeriod 30",
+        "MaxCircuitDirtiness %d" % max(60, int(max_dirtiness)),
+        "NumEntryGuards 3",
+    ]
+    if bridge_lines:
+        lines.append("UseBridges 1")
+        if transport_bin:
+            lines.append("ClientTransportPlugin obfs4 exec %s"
+                         % transport_bin)
+        for b in bridge_lines:
+            lines.append("Bridge " + b.strip())
+    return "\n".join(lines) + "\n"
+
+
+def privoxy_text():
+    # forward-socks5t = SOCKS5 with remote DNS (no local DNS leak).
+    return "\n".join([
+        "listen-address 127.0.0.1:%d" % PRIVOXY_PORT,
+        "forward-socks5t / 127.0.0.1:%d ." % SOCKS_PORT,
+        "toggle 1",
+        "enable-remote-toggle 0",
+        "enable-edit-actions 0",
+        "enable-remote-http-toggle 0",
+        "accept-intercepted-requests 0",
+        "logfile %s/privoxy.log" % BASE,
+        "debug 0",
+        "max-client-connections 64",
+        "keep-alive-timeout 15",
+        "socket-timeout 60",
+    ]) + "\n"
+
+
+def parse_bootstrap(log_text):
+    """Last 'Bootstrapped NN%' in tor log text, else None."""
+    pct = None
+    for m in re.finditer(r"Bootstrapped (\d+)%", log_text or ""):
+        pct = int(m.group(1))
+    return pct
+
+
+def valid_bridge(line):
+    return bool(re.match(
+        r"^(obfs4|webtunnel|snowflake)\s+\S+:\d+\s+[0-9A-Fa-f]{40}\b",
+        (line or "").strip()))
+
+
+# ---------- network helpers ----------
+def _opener(via_proxy):
+    if via_proxy:
+        h = urllib.request.ProxyHandler(
+            {"http": "http://127.0.0.1:%d" % PRIVOXY_PORT,
+             "https": "http://127.0.0.1:%d" % PRIVOXY_PORT})
+    else:
+        h = urllib.request.ProxyHandler({})  # direct, ignore env
+    return urllib.request.build_opener(h)
+
+
+def fetch_ip(via_proxy, timeout=25):
+    """(ip, latency_ms) or (None, None). Tries IP_URLS in order."""
+    opener = _opener(via_proxy)
+    for url in IP_URLS:
+        t0 = time.time()
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "CyberYousf-IP/3.43"})
+            with opener.open(req, timeout=timeout) as r:
+                body = r.read(4096).decode("utf-8", "ignore")
+            m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", body)
+            if m:
+                return m.group(1), int((time.time() - t0) * 1000)
+        except Exception:
+            continue
+    return None, None
+
+
+def fetch_country(ip):
+    """Country of the EXIT ip only; fail silently. Cached."""
+    if not ip:
+        return ""
+    if ip in _country_cache:
+        return _country_cache[ip]
+    country = ""
+    try:
+        req = urllib.request.Request(
+            "https://ipwho.is/%s?fields=country" % ip,
+            headers={"User-Agent": "CyberYousf-IP/3.43"})
+        with _opener(True).open(req, timeout=15) as r:
+            country = (json.load(r).get("country") or "").strip()
+    except Exception:
+        country = ""
+    _country_cache[ip] = country
+    return country
+
+
+def refresh_exit_ip():
+    ip, lat = fetch_ip(True)
+    if ip:
+        with _lock:
+            if S["exitIp"] and S["exitIp"] != ip:
+                S["prevIp"] = S["exitIp"]
+            S["exitIp"] = ip
+            S["latencyMs"] = lat
+        country = fetch_country(ip)
+        with _lock:
+            S["country"] = country
+        save_state()
+    return ip
+
+
+def refresh_direct_ip():
+    ip, _ = fetch_ip(False, timeout=15)
+    if ip:
+        with _lock:
+            S["directIp"] = ip
+    return ip
+
+
+# ---------- Tor control ----------
+def control_cmd(cmd, timeout=10):
+    cookie_path = os.path.join(BASE, "tor", "control_auth_cookie")
+    with open(cookie_path, "rb") as f:
+        cookie = f.read().hex()
+    with socket.create_connection(("127.0.0.1", CONTROL_PORT),
+                                  timeout=timeout) as s:
+        f = s.makefile("rwb", buffering=0)
+        f.write(("AUTHENTICATE %s\r\n" % cookie).encode())
+        resp = f.readline().decode("utf-8", "ignore")
+        if not resp.startswith("250"):
+            raise IOError("control auth failed")
+        f.write((cmd + "\r\n").encode())
+        resp = f.readline().decode("utf-8", "ignore")
+        f.write(b"QUIT\r\n")
+        return resp
+
+
+def signal_newnym(wait_rate_limit=True):
+    gap = NEWNYM_MIN_GAP - (time.time() - _last_newnym[0])
+    if wait_rate_limit and gap > 0:
+        time.sleep(gap)
+    resp = control_cmd("SIGNAL NEWNYM")
+    _last_newnym[0] = time.time()
+    if not resp.startswith("250"):
+        raise IOError("NEWNYM refused: " + resp.strip()[:80])
+
+
+def rotate_ip(auto=False, max_attempts=5, _newnym=None, _fetch=None,
+              _sleep=None):
+    """NEWNYM + verify exit IP changed; retry up to max_attempts.
+    Returns result dict. _newnym/_fetch/_sleep are test seams."""
+    newnym = _newnym or signal_newnym
+    fetch = _fetch or (lambda: fetch_ip(True))
+    sleep = _sleep or time.sleep
+    old = S["exitIp"]
+    if not old:
+        old, _ = fetch()
+    result = {"ts": now(), "ok": False, "old": old or "", "new": "",
+              "attempts": 0, "auto": bool(auto)}
+    set_state("rotating")
+    try:
+        for attempt in range(1, max_attempts + 1):
+            result["attempts"] = attempt
+            with _lock:
+                S["attempt"] = attempt
+            newnym()
+            sleep(3)  # let the new circuit build before checking
+            ip, lat = fetch()
+            if ip and ip != old:
+                with _lock:
+                    S["prevIp"] = old or S["prevIp"]
+                    S["exitIp"] = ip
+                    S["latencyMs"] = lat
+                result.update(ok=True, new=ip)
+                break
+            if ip:
+                result["new"] = ip  # same exit; keep trying
+        if result["ok"]:
+            with _lock:
+                S["country"] = ""
+            country = fetch_country(result["new"])
+            with _lock:
+                S["country"] = country
+    except Exception as e:
+        result["error"] = str(e)[:120]
+    with _lock:
+        S["lastRotation"] = result
+        S["attempt"] = 0
+        if S["autoRotateMin"]:
+            S["nextRotateAt"] = now() + int(S["autoRotateMin"]) * 60
+    set_state("connected" if S["enabled"] else "off")
+    log_event("rotate", result["old"], result["new"], result["ok"],
+              "auto" if auto else "manual")
+    save_state()
+    return result
+
+
+# ---------- install (first use, cached in Alpine) ----------
+def installed():
+    return bool(shutil.which(TOR_BIN) and shutil.which(PRIVOXY_BIN))
+
+
+def transport_bin():
+    for name in ("obfs4proxy", "lyrebird"):
+        p = shutil.which(name)
+        if p:
+            return p
+    return ""
+
+
+def run_apk(args, note):
+    """apk with progress % parsed from '(n/m) Installing' lines."""
+    set_state("installing")
+    with _lock:
+        S["installNote"] = note
+        S["installPct"] = 0
+    env = dict(os.environ)
+    for k in list(env):
+        if "proxy" in k.lower():
+            env.pop(k, None)  # install direct, never via dead Tor
+    p = subprocess.Popen(args, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, env=env)
+    for line in p.stdout:
+        m = re.search(r"\((\d+)/(\d+)\)", line)
+        if m and int(m.group(2)):
+            with _lock:
+                S["installPct"] = int(100 * int(m.group(1))
+                                      / int(m.group(2)))
+    return p.wait()
+
+
+def ensure_obfs4():
+    """Install obfs4 transport if missing (optional for direct,
+    required for bridges). Retried at bridge-fallback time so a
+    failed first-use download does not disable bridges forever."""
+    if transport_bin() or not shutil.which("apk"):
+        return bool(transport_bin())
+    run_apk(["apk", "add", "--no-cache", "obfs4proxy"], "obfs4")
+    if not transport_bin():
+        run_apk(["apk", "add", "--no-cache", "lyrebird"], "obfs4")
+    return bool(transport_bin())
+
+
+def ensure_installed():
+    if installed():
+        return True
+    if not shutil.which("apk"):
+        set_state("error", "no_apk")
+        return False
+    rc = run_apk(["apk", "add", "--no-cache", "tor", "privoxy"],
+                 "tor+privoxy")
+    if rc != 0 or not installed():
+        set_state("error", "install_failed")
+        log_event("install", ok=False, note="apk rc=%s" % rc)
+        return False
+    ensure_obfs4()
+    with _lock:
+        S["installPct"] = 100
+    log_event("install", ok=True,
+              note="obfs4" if transport_bin() else "no-obfs4")
+    return True
+
+
+# ---------- bridges ----------
+def bridge_lines():
+    """User file > fresh Tor Project builtin list > embedded."""
+    try:
+        with open(BRIDGE_FILE, encoding="utf-8") as f:
+            lines = [l.strip() for l in f
+                     if valid_bridge(l) and l.strip().startswith("obfs4")]
+        if lines:
+            return lines[:8], "file"
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(
+            "https://bridges.torproject.org/moat/circumvention/builtin",
+            data=b"{}", method="POST",
+            headers={"Content-Type": "application/vnd.api+json",
+                     "User-Agent": "CyberYousf-IP/3.43"})
+        with _opener(False).open(req, timeout=20) as r:
+            data = json.load(r)
+        lines = [l for l in data.get("obfs4", []) if valid_bridge(l)]
+        # builtin list repeats lines; dedupe, keep order
+        seen, uniq = set(), []
+        for l in lines:
+            if l not in seen:
+                seen.add(l)
+                uniq.append(l)
+        if uniq:
+            return uniq[:8], "builtin"
+    except Exception:
+        pass
+    return list(FALLBACK_BRIDGES), "embedded"
+
+
+# ---------- process management ----------
+def kill_proc(holder):
+    p = holder.get("proc")
+    holder["proc"] = None
+    if p and p.poll() is None:
+        try:
+            p.terminate()
+            p.wait(timeout=5)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
+def tor_alive():
+    p = _tor.get("proc")
+    return bool(p and p.poll() is None)
+
+
+def write_configs(use_bridges):
+    os.makedirs(os.path.join(BASE, "tor"), exist_ok=True)
+    lines, src = ([], "")
+    if use_bridges:
+        lines, src = bridge_lines()
+    dirtiness = 600
+    if S["autoRotateMin"]:
+        dirtiness = max(60, int(S["autoRotateMin"]) * 60)
+    with open(os.path.join(BASE, "torrc"), "w") as f:
+        f.write(torrc_text(os.path.join(BASE, "tor"), lines,
+                           transport_bin(), dirtiness))
+    with open(os.path.join(BASE, "privoxy.conf"), "w") as f:
+        f.write(privoxy_text())
+    return src
+
+
+def spawn_tor_privoxy():
+    env = dict(os.environ)
+    for k in list(env):
+        if "proxy" in k.lower():
+            env.pop(k, None)
+    logf = open(os.path.join(BASE, "tor-stdout.log"), "ab")
+    _tor["proc"] = subprocess.Popen(
+        [TOR_BIN, "-f", os.path.join(BASE, "torrc")],
+        stdout=logf, stderr=subprocess.STDOUT, env=env,
+        start_new_session=True)
+    plog = open(os.path.join(BASE, "privoxy-stdout.log"), "ab")
+    _privoxy["proc"] = subprocess.Popen(
+        [PRIVOXY_BIN, "--no-daemon", os.path.join(BASE, "privoxy.conf")],
+        stdout=plog, stderr=subprocess.STDOUT, env=env,
+        start_new_session=True)
+
+
+def wait_bootstrap(timeout):
+    """Poll tor log; True at 100%. Watchdog: stuck progress counts
+    against the same deadline, caller restarts/falls back."""
+    deadline = time.time() + timeout
+    log_path = os.path.join(BASE, "tor", "tor.log")
+    while time.time() < deadline:
+        if not S["enabled"]:
+            return False
+        if not tor_alive():
+            return False
+        try:
+            with open(log_path, encoding="utf-8", errors="ignore") as f:
+                pct = parse_bootstrap(f.read()[-65536:])
+        except Exception:
+            pct = None
+        if pct is not None:
+            with _lock:
+                S["bootstrap"] = pct
+            if pct >= 100:
+                return True
+        time.sleep(1)
+    return False
+
+
+def start_tor(use_bridges, timeout=BOOTSTRAP_TIMEOUT):
+    kill_proc(_privoxy)
+    kill_proc(_tor)
+    src = write_configs(use_bridges)
+    with _lock:
+        S["bridgeMode"] = "obfs4" if use_bridges else "direct"
+        S["bootstrap"] = 0
+    set_state("bootstrapping")
+    # fresh log so bootstrap % is this run only
+    try:
+        os.remove(os.path.join(BASE, "tor", "tor.log"))
+    except Exception:
+        pass
+    spawn_tor_privoxy()
+    ok = wait_bootstrap(timeout)
+    if ok:
+        ip = refresh_exit_ip()
+        if ip:
+            with _lock:
+                S["connectedAt"] = now()
+                if S["autoRotateMin"]:
+                    S["nextRotateAt"] = now() + int(S["autoRotateMin"]) * 60
+            set_state("connected")
+            log_event("connected", S["directIp"], ip, True,
+                      S["bridgeMode"] + ("/" + src if src else ""))
+            save_state()
+            return True
+        ok = False  # bootstrapped but no exit IP check passed
+    return False
+
+
+def master_on():
+    """Full automatic flow. Runs in its own thread."""
+    if not _busy.acquire(blocking=False):
+        return
+    try:
+        with _lock:
+            S["enabled"] = True
+            S["error"] = ""
+        save_state()
+        refresh_direct_ip()
+        if not ensure_installed():
+            with _lock:
+                S["enabled"] = False
+            save_state()
+            return
+        set_state("starting")
+        if start_tor(False):
+            return
+        if not S["enabled"]:
+            return
+        # Direct blocked/stuck: automatic obfs4 bridge fallback.
+        if ensure_obfs4():
+            log_event("bridge_fallback", ok=True, note="direct failed")
+            if start_tor(True):
+                return
+            if not S["enabled"]:
+                return
+            set_state("error", "bootstrap_failed_bridges")
+        else:
+            set_state("error", "bootstrap_failed_no_obfs4")
+        kill_proc(_privoxy)
+        kill_proc(_tor)
+        with _lock:
+            S["enabled"] = False
+        log_event("connected", ok=False, note=S["error"])
+        save_state()
+    finally:
+        _busy.release()
+
+
+def master_off():
+    if not _busy.acquire(blocking=False):
+        # a start/rotate is running: flag off, it will stop itself;
+        # still kill processes so no dead proxy is left behind
+        with _lock:
+            S["enabled"] = False
+        kill_proc(_privoxy)
+        kill_proc(_tor)
+        set_state("off")
+        save_state()
+        return
+    try:
+        set_state("stopping")
+        with _lock:
+            S["enabled"] = False
+            S["bootstrap"] = 0
+            S["nextRotateAt"] = 0
+        kill_proc(_privoxy)
+        kill_proc(_tor)
+        set_state("off")
+        log_event("off", S["exitIp"], S["directIp"], True)
+        save_state()
+    finally:
+        _busy.release()
+
+
+# ---------- supervisor: death / stuck / health / auto-rotate ----------
+def supervisor():
+    backoff = 2
+    last_health = 0
+    health_fails = 0
+    while True:
+        time.sleep(5)
+        try:
+            if not S["enabled"] or S["state"] in (
+                    "installing", "starting", "bootstrapping",
+                    "rotating", "stopping"):
+                continue
+            if S["state"] == "connected" and not tor_alive():
+                # Tor died while ON: restart fast; Java watchdog
+                # clears the system proxy if we stay down.
+                with _lock:
+                    S["restarts"] += 1
+                log_event("tor_died_restart", ok=False,
+                          note="backoff %ss" % backoff)
+                set_state("starting")
+                time.sleep(backoff)
+                backoff = min(30, backoff * 2)
+                if not S["enabled"]:
+                    continue
+                if _busy.acquire(blocking=False):
+                    try:
+                        ok = start_tor(S["bridgeMode"] == "obfs4",
+                                       timeout=90)
+                        if not ok and S["bridgeMode"] != "obfs4" \
+                                and transport_bin() and S["enabled"]:
+                            ok = start_tor(True, timeout=90)
+                        if ok:
+                            backoff = 2
+                        elif S["enabled"]:
+                            set_state("error", "restart_failed")
+                            kill_proc(_privoxy)
+                            kill_proc(_tor)
+                            with _lock:
+                                S["enabled"] = False
+                            save_state()
+                    finally:
+                        _busy.release()
+                continue
+            if S["state"] == "connected":
+                backoff = 2
+                if S["autoRotateMin"] and S["nextRotateAt"] \
+                        and now() >= S["nextRotateAt"]:
+                    if _busy.acquire(blocking=False):
+                        try:
+                            rotate_ip(auto=True)
+                        finally:
+                            _busy.release()
+                    continue
+                if now() - last_health >= HEALTH_EVERY:
+                    last_health = now()
+                    ip, lat = fetch_ip(True, timeout=30)
+                    if ip:
+                        health_fails = 0
+                        with _lock:
+                            S["exitIp"] = ip
+                            S["latencyMs"] = lat
+                    else:
+                        health_fails += 1
+                        log_event("health_fail", ok=False,
+                                  note=str(health_fails))
+                        if health_fails >= 2:
+                            health_fails = 0
+                            kill_proc(_tor)  # supervisor restarts it
+        except Exception:
+            pass
+
+
+def status_json():
+    with _lock:
+        d = dict(S)
+    d["installed"] = installed()
+    d["obfs4"] = bool(transport_bin())
+    d["torAlive"] = tor_alive()
+    d["privoxyPort"] = PRIVOXY_PORT
+    d["socksPort"] = SOCKS_PORT
+    d["now"] = now()
+    return d
+
+
+# ---------- HTTP ----------
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass  # no traffic logging
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            body = PANEL_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/status":
+            self._json(status_json())
+        elif path == "/api/directip":
+            ip = refresh_direct_ip()
+            self._json({"ip": ip or "", "ok": bool(ip)})
+        elif path == "/health":
+            self._json({"ok": True})
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(n) or b"{}") if n else {}
+        except Exception:
+            data = {}
+        if path == "/api/on":
+            threading.Thread(target=master_on, daemon=True).start()
+            self._json({"ok": True})
+        elif path == "/api/off":
+            threading.Thread(target=master_off, daemon=True).start()
+            self._json({"ok": True})
+        elif path == "/api/newip":
+            def go():
+                if _busy.acquire(blocking=False):
+                    try:
+                        if S["enabled"] and S["state"] == "connected":
+                            rotate_ip(auto=False)
+                    finally:
+                        _busy.release()
+            threading.Thread(target=go, daemon=True).start()
+            self._json({"ok": True})
+        elif path == "/api/config":
+            with _lock:
+                if "autoRotateMin" in data:
+                    v = int(data["autoRotateMin"])
+                    S["autoRotateMin"] = v if v in (0, 1, 5, 10, 30) else 5
+                    S["nextRotateAt"] = (now() + S["autoRotateMin"] * 60
+                                         if S["autoRotateMin"] else 0)
+                if "appInternal" in data:
+                    S["appInternal"] = bool(data["appInternal"])
+                if "systemProxy" in data:
+                    S["systemProxy"] = bool(data["systemProxy"])
+            save_state()
+            self._json(status_json())
+        else:
+            self._json({"error": "not found"}, 404)
+
+
+PANEL_HTML = r"""<!DOCTYPE html>
+<html lang="ku" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>IP Changer</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#171412;color:#f0eee6;font-family:system-ui,"Noto Naskh Arabic",sans-serif;padding:14px 14px 28px}
+.card{background:linear-gradient(160deg,#2e2823,#221e1a);border:1px solid #453b32;border-radius:20px;padding:16px;margin-bottom:12px;box-shadow:0 10px 24px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.06)}
+h1{font-size:19px;margin:0;display:flex;align-items:center;gap:9px}
+.sub{color:#b8ab9c;font-size:12.5px;line-height:1.7;margin-top:6px}
+.orbwrap{display:flex;align-items:center;gap:14px}
+.orb{width:58px;height:58px;border-radius:50%;flex:0 0 58px;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 32% 28%,#4a4038,#26211d 70%);box-shadow:0 8px 18px rgba(0,0,0,.5),inset 0 2px 3px rgba(255,255,255,.15);transition:.4s}
+.orb.on{background:radial-gradient(circle at 32% 28%,#ffb59d,#d97757 55%,#9c4a2f);box-shadow:0 0 26px rgba(217,119,87,.65),0 8px 18px rgba(0,0,0,.5)}
+.orb.busy{animation:pulse 1.2s infinite}
+@keyframes pulse{50%{transform:scale(1.07);box-shadow:0 0 30px rgba(217,119,87,.8)}}
+.state{font-size:17px;font-weight:700}
+.ip{font-family:ui-monospace,monospace;font-size:21px;font-weight:700;direction:ltr;text-align:right;color:#ffb59d;word-break:break-all}
+html[dir=ltr] .ip{text-align:left}
+.meta{color:#b8ab9c;font-size:12.5px;line-height:1.9}
+.meta b{color:#f0eee6;font-family:ui-monospace,monospace;font-weight:600}
+.bar{height:9px;background:#171412;border-radius:99px;overflow:hidden;margin-top:10px;border:1px solid #453b32}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#d97757,#ffb59d);border-radius:99px;transition:width .5s}
+.switchrow{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.switch{width:76px;height:42px;border-radius:99px;background:#3a332c;border:1px solid #55483c;position:relative;flex:0 0 76px;cursor:pointer;transition:.3s;box-shadow:inset 0 3px 8px rgba(0,0,0,.5)}
+.switch i{position:absolute;top:3px;inset-inline-start:3px;width:34px;height:34px;border-radius:50%;background:linear-gradient(160deg,#e8e2d8,#b8ab9c);transition:.3s;box-shadow:0 3px 8px rgba(0,0,0,.5)}
+.switch.on{background:linear-gradient(160deg,#e08a68,#c05f3c)}
+.switch.on i{transform:translateX(-34px);background:#fff}
+html[dir=ltr] .switch.on i{transform:translateX(34px)}
+.btn{display:block;width:100%;padding:14px;border-radius:15px;border:1px solid #55483c;background:linear-gradient(160deg,#38302a,#2a2521);color:#f0eee6;font-size:15.5px;font-weight:700;cursor:pointer;margin-top:10px;box-shadow:0 6px 14px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.07)}
+.btn:active{transform:translateY(1px)}
+.btn.primary{background:linear-gradient(160deg,#e08a68,#c05f3c);border-color:#e08a68;color:#fff}
+.btn:disabled{opacity:.45}
+.row{display:flex;gap:8px}
+.row .btn{flex:1}
+.pills{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}
+.pill{padding:8px 13px;border-radius:99px;border:1px solid #55483c;background:#2a2521;color:#d8cfc2;font-size:13.5px;cursor:pointer}
+.pill.sel{background:#d97757;color:#fff;border-color:#d97757;font-weight:700}
+.tgl{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 0;border-top:1px solid #38302a;font-size:14px;line-height:1.6}
+.tgl small{display:block;color:#b8ab9c;font-size:12px}
+.mini{width:54px;height:31px;flex-basis:54px}
+.mini i{width:24px;height:24px}
+.switch.mini.on i{transform:translateX(-23px)}
+html[dir=ltr] .switch.mini.on i{transform:translateX(23px)}
+.err{background:rgba(200,60,40,.14);border:1px solid rgba(220,90,70,.55);color:#ffb4a2;border-radius:14px;padding:12px;font-size:13.5px;line-height:1.7;display:none;margin-top:10px}
+.log{font-size:12.5px;line-height:2;color:#cbbfab}
+.log .t{color:#8d7f6e;font-family:ui-monospace,monospace}
+.log b{font-family:ui-monospace,monospace;color:#f0eee6;font-weight:600}
+.warn{font-size:12.5px;color:#d8c9a8;line-height:1.8}
+.lbl{font-size:13px;color:#b8ab9c;font-weight:700;margin-top:4px}
+</style></head><body>
+<div class="card">
+ <div class="orbwrap"><div class="orb" id="orb">
+  <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.7 2.6 4 5.7 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.7-4-9s1.3-6.4 4-9z"/></svg>
+ </div><div style="flex:1;min-width:0">
+  <h1 id="title"></h1><div class="state" id="state"></div>
+  <div class="meta" id="statemeta"></div>
+ </div></div>
+ <div class="bar" id="barwrap" style="display:none"><i id="bar"></i></div>
+ <div class="err" id="err"></div>
+ <button class="btn primary" id="retry" style="display:none"></button>
+</div>
+<div class="card">
+ <div class="switchrow"><div><div style="font-size:16px;font-weight:700" id="masterlbl"></div>
+ <div class="sub" id="mastersub"></div></div>
+ <div class="switch" id="master"><i></i></div></div>
+ <button class="btn" id="newip"></button>
+ <div class="lbl" id="rotlbl" style="margin-top:14px"></div>
+ <div class="pills" id="rotpills"></div>
+</div>
+<div class="card">
+ <div class="lbl" id="iplbl"></div>
+ <div class="ip" id="exitip">—</div>
+ <div class="meta" id="ipmeta"></div>
+</div>
+<div class="card">
+ <div class="tgl" style="border-top:0;padding-top:2px"><div><span id="syslbl"></span><small id="syssub"></small></div>
+  <div class="switch mini" id="systgl"><i></i></div></div>
+ <div class="tgl"><div><span id="applbl"></span><small id="appsub"></small></div>
+  <div class="switch mini" id="apptgl"><i></i></div></div>
+ <div class="meta" id="shizukumeta"></div>
+</div>
+<div class="card">
+ <div class="lbl" id="datalbl"></div>
+ <div class="sub" id="datasub"></div>
+ <div class="row"><button class="btn" id="databtn"></button>
+ <button class="btn" id="datacancel" style="display:none"></button></div>
+ <div class="meta" id="datameta"></div>
+</div>
+<div class="card"><div class="warn" id="warn"></div></div>
+<div class="card"><div class="lbl" id="loglbl"></div><div class="log" id="log"></div></div>
+<script>
+const Q=new URLSearchParams(location.search);
+let lang=Q.get('lang')||(window.IpBridge&&IpBridge.getLang&&IpBridge.getLang())||'ku';
+if(!['ku','ar','en'].includes(lang))lang='ku';
+const T={
+ku:{title:'گۆڕەری IP — تۆڕی Tor',off:'کوژاوەتەوە',installing:'دادەبەزێت و دادەمەزرێت…',starting:'دەست پێ دەکات…',bootstrapping:'پەیوەست دەبێت بە تۆڕی Tor…',connected:'پەیوەستە ✓ IP گۆڕاوە',rotating:'IPـی نوێ دەهێنێت…',stopping:'دەکوژێتەوە…',error:'هەڵە ڕوویدا',master:'Tor داگیرسێنە',mastersub:'هەمووی خۆکارە: دابەزاندن، ڕێکخستن، پەیوەستبوون، گۆڕینی IP.',newip:'IPـی نوێ',retry:'دووبارە هەوڵ بدە',rot:'گۆڕینی خۆکارانەی IP',offm:'کوژاوە',min:'خولەک',iplbl:'IPـی دەرچوونی ئێستا',prev:'پێشوو',direct:'IPـی ڕاستەقینەی خۆت',country:'وڵات',latency:'خێرایی پشکنین',lastrot:'دوایین گۆڕین',attempt:'هەوڵ',bridge:'ڕێگا',directm:'ڕاستەوخۆ',sys:'پرۆکسی سیستەم (Shizuku)',syssub:'بۆ ئەپەکانی تر — خۆکار دادەنرێت کاتێک Tor داگیرسا.',app:'Claude و OpenCode بە Torـدا',appsub:'لە دەستپێکی داهاتووی ئەجێنتەکە؛ دانیشتنەکان ناسڕدرێنەوە.',noshizuku:'Shizuku ناچالاکە — Tor تەنها لەناو ئەپەکە کاردەکات. بۆ هەموو مۆبایلەکە Shizuku داگیرسێنە.',shizukuok:'Shizuku چالاکە ✓ پرۆکسی سیستەم خۆکار دادەنرێت.',data:'ڕێگای دووەم: گۆڕینی IP بە داتا',datasub:'داتا دەکوژێنێتەوە و داگیرسێنێتەوە تا IP بگۆڕێت (زۆرترین ٥ هەوڵ). پەیوەندی هەمیشە دەگەڕێتەوە.',databtn:'بە داتا IP بگۆڕە',cancel:'وەستاندن',warn:'⚠ Tor هێواشترە و داتا/پاتری زیاتر دەخوات. هەندێک ئەپ پرۆکسی سیستەم پشتگوێ دەخەن (ئەمە تونێلی تەواوی مۆبایل نییە) و هەندێک ماڵپەڕ IPـی Tor بلۆک دەکەن. IPـی نوێ هەمیشە دەپشکنرێت.',log:'دوایین گۆڕینەکان',nextrot:'گۆڕینی داهاتوو لە',sec:'چرکە',err_install_failed:'دابەزاندنی tor/privoxy سەرکەوتوو نەبوو — ئینتەرنێت بپشکنە و دووبارە هەوڵ بدە.',err_no_apk:'apk نەدۆزرایەوە لەناو Alpine.',err_bootstrap_failed_bridges:'پەیوەستبوون بە Tor سەرکەوتوو نەبوو، تەنانەت بە bridgeـەکانیش. ڕەنگە ئینتەرنێتەکەت Tor بلۆک بکات — دواتر دووبارە هەوڵ بدە.',err_bootstrap_failed_no_obfs4:'پەیوەستبوون ڕاستەوخۆ بە Tor سەرکەوتوو نەبوو و obfs4 بەردەست نییە بۆ bridge.',err_restart_failed:'Tor وەستا و دەستپێکردنەوەی خۆکار سەرکەوتوو نەبوو. پرۆکسی سیستەم پاک کرایەوە.',connectedEv:'پەیوەست بوو',rotateEv:'IP گۆڕا',offEv:'کوژایەوە',installEv:'دابەزێنرا',bridgeEv:'bridge بەکارهات',diedEv:'Tor وەستا — خۆکار دەست پێ دەکاتەوە',healthEv:'پشکنینی تەندروستی سەرکەوتوو نەبوو',dataEv:'گۆڕین بە داتا',sameip:'IP هەر وەک خۆی مایەوە دوای هەموو هەوڵەکان',changed:'گۆڕا ✓'},
+ar:{title:'مغيّر IP — شبكة Tor',off:'مطفأ',installing:'جارٍ التنزيل والتثبيت…',starting:'جارٍ البدء…',bootstrapping:'جارٍ الاتصال بشبكة Tor…',connected:'متصل ✓ تغيّر IP',rotating:'جارٍ جلب IP جديد…',stopping:'جارٍ الإطفاء…',error:'حدث خطأ',master:'تشغيل Tor',mastersub:'كل شيء تلقائي: التنزيل والإعداد والاتصال وتغيير IP.',newip:'IP جديد',retry:'حاول مجدداً',rot:'تغيير IP تلقائياً',offm:'مطفأ',min:'دقيقة',iplbl:'IP الخروج الحالي',prev:'السابق',direct:'IP الحقيقي',country:'الدولة',latency:'زمن الفحص',lastrot:'آخر تغيير',attempt:'محاولة',bridge:'المسار',directm:'مباشر',sys:'بروكسي النظام (Shizuku)',syssub:'للتطبيقات الأخرى — يُضبط تلقائياً عند تشغيل Tor.',app:'Claude وOpenCode عبر Tor',appsub:'عند بدء الوكيل التالي؛ الجلسات لا تُمسح.',noshizuku:'Shizuku غير نشط — Tor يعمل داخل التطبيق فقط. شغّل Shizuku لكل الهاتف.',shizukuok:'Shizuku نشط ✓ سيُضبط بروكسي النظام تلقائياً.',data:'الطريقة الثانية: تغيير IP بالبيانات',datasub:'يطفئ البيانات ويشغّلها حتى يتغيّر IP (٥ محاولات كحد أقصى). الاتصال يعود دائماً.',databtn:'غيّر IP بالبيانات',cancel:'إيقاف',warn:'⚠ Tor أبطأ ويستهلك بيانات وبطارية أكثر. بعض التطبيقات تتجاهل بروكسي النظام (ليس نفقاً كاملاً للهاتف) وبعض المواقع تحظر IP الخاص بـ Tor. يُتحقق دائماً من IP الجديد.',log:'آخر التغييرات',nextrot:'التغيير التالي بعد',sec:'ثانية',err_install_failed:'فشل تنزيل tor/privoxy — تحقق من الإنترنت وحاول مجدداً.',err_no_apk:'لم يُعثر على apk داخل Alpine.',err_bootstrap_failed_bridges:'فشل الاتصال بـ Tor حتى عبر الجسور. ربما يحظر مزوّدك Tor — حاول لاحقاً.',err_bootstrap_failed_no_obfs4:'فشل الاتصال المباشر بـ Tor وobfs4 غير متاح للجسور.',err_restart_failed:'توقف Tor وفشلت إعادة التشغيل التلقائية. نُظّف بروكسي النظام.',connectedEv:'اتصل',rotateEv:'تغيّر IP',offEv:'أُطفئ',installEv:'تم التثبيت',bridgeEv:'استُخدم جسر',diedEv:'توقف Tor — إعادة تشغيل تلقائية',healthEv:'فشل فحص الصحة',dataEv:'تغيير بالبيانات',sameip:'بقي IP كما هو بعد كل المحاولات',changed:'تغيّر ✓'},
+en:{title:'IP Changer — Tor network',off:'Off',installing:'Downloading & installing…',starting:'Starting…',bootstrapping:'Connecting to Tor network…',connected:'Connected ✓ IP changed',rotating:'Getting a new IP…',stopping:'Turning off…',error:'Something failed',master:'Turn Tor on',mastersub:'Everything automatic: download, setup, connect, IP rotation.',newip:'New IP',retry:'Try again',rot:'Automatic IP rotation',offm:'Off',min:'min',iplbl:'Current exit IP',prev:'Previous',direct:'Your real IP',country:'Country',latency:'Check latency',lastrot:'Last rotation',attempt:'attempt',bridge:'Route',directm:'Direct',sys:'System proxy (Shizuku)',syssub:'For other apps — set automatically when Tor is on.',app:'Claude & OpenCode via Tor',appsub:'From next agent start; sessions are never wiped.',noshizuku:'Shizuku is off — Tor works inside the app only. Start Shizuku for the whole phone.',shizukuok:'Shizuku active ✓ system proxy will be set automatically.',data:'Second method: change IP via mobile data',datasub:'Cycles data off/on until the IP changes (max 5 tries). Connectivity always restored.',databtn:'Change IP via data',cancel:'Stop',warn:'⚠ Tor is slower and uses more data/battery. Some apps ignore the system proxy (this is not a full-device tunnel) and some sites block Tor exit IPs. The new IP is always verified.',log:'Recent changes',nextrot:'Next rotation in',sec:'s',err_install_failed:'Downloading tor/privoxy failed — check internet and retry.',err_no_apk:'apk not found inside Alpine.',err_bootstrap_failed_bridges:'Could not connect to Tor, even via bridges. Your ISP may block Tor — try again later.',err_bootstrap_failed_no_obfs4:'Direct Tor connection failed and obfs4 is unavailable for bridges.',err_restart_failed:'Tor died and auto-restart failed. System proxy was cleared.',connectedEv:'Connected',rotateEv:'IP changed',offEv:'Turned off',installEv:'Installed',bridgeEv:'Bridge used',diedEv:'Tor died — auto-restarting',healthEv:'Health check failed',dataEv:'Data cycle',sameip:'IP stayed the same after all attempts',changed:'Changed ✓'}};
+const t=T[lang];
+document.documentElement.lang=lang;
+document.documentElement.dir=(lang==='en')?'ltr':'rtl';
+const $=id=>document.getElementById(id);
+$('title').textContent=t.title;$('masterlbl').textContent=t.master;
+$('mastersub').textContent=t.mastersub;$('newip').textContent=t.newip;
+$('retry').textContent=t.retry;$('rotlbl').textContent=t.rot;
+$('iplbl').textContent=t.iplbl;$('syslbl').textContent=t.sys;
+$('syssub').textContent=t.syssub;$('applbl').textContent=t.app;
+$('appsub').textContent=t.appsub;$('datalbl').textContent=t.data;
+$('datasub').textContent=t.datasub;$('databtn').textContent=t.databtn;
+$('datacancel').textContent=t.cancel;$('warn').textContent=t.warn;
+$('loglbl').textContent=t.log;
+let S=null,proxyApplied=false;
+const rotVals=[0,1,5,10,30];
+rotVals.forEach(v=>{const b=document.createElement('button');b.className='pill';
+ b.textContent=v===0?t.offm:v+' '+t.min;b.dataset.v=v;
+ b.onclick=()=>post('/api/config',{autoRotateMin:v});$('rotpills').appendChild(b)});
+async function post(p,d){try{await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})});poll()}catch(e){}}
+function bridgePrefs(){try{return JSON.parse(IpBridge.getPrefs())}catch(e){return{}}}
+function fmtTime(ts){if(!ts)return'';const d=new Date(ts*1000);
+ return d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}
+const evName={connected:'connectedEv',rotate:'rotateEv',off:'offEv',install:'installEv',bridge_fallback:'bridgeEv',tor_died_restart:'diedEv',health_fail:'healthEv',data:'dataEv'};
+function render(s){S=s;
+ $('master').classList.toggle('on',!!s.enabled);
+ $('systgl').classList.toggle('on',!!s.systemProxy);
+ $('apptgl').classList.toggle('on',!!s.appInternal);
+ [...$('rotpills').children].forEach(b=>b.classList.toggle('sel',+b.dataset.v===s.autoRotateMin));
+ const busy=['installing','starting','bootstrapping','rotating','stopping'].includes(s.state);
+ $('orb').className='orb'+(s.state==='connected'?' on':busy?' on busy':'');
+ let st=t[s.state]||s.state;
+ if(s.state==='bootstrapping')st+=' '+s.bootstrap+'%';
+ if(s.state==='installing'&&s.installPct!=null)st+=' '+s.installPct+'%';
+ if(s.state==='rotating'&&s.attempt)st+=' ('+t.attempt+' '+s.attempt+'/5)';
+ $('state').textContent=st;
+ $('statemeta').textContent=s.state==='connected'
+   ?t.bridge+': '+(s.bridgeMode==='obfs4'?'obfs4 bridge':t.directm)
+   +(s.nextRotateAt&&s.autoRotateMin?' • '+t.nextrot+' '+Math.max(0,s.nextRotateAt-s.now)+' '+t.sec:''):'';
+ const showBar=s.state==='bootstrapping'||s.state==='installing';
+ $('barwrap').style.display=showBar?'block':'none';
+ $('bar').style.width=(s.state==='installing'?s.installPct||0:s.bootstrap||0)+'%';
+ const err=s.state==='error'?(t['err_'+s.error]||s.error):'';
+ $('err').style.display=err?'block':'none';$('err').textContent=err;
+ $('retry').style.display=err?'block':'none';
+ $('newip').disabled=s.state!=='connected';
+ $('exitip').textContent=s.exitIp||'—';
+ let m='';
+ if(s.country)m+=t.country+': <b>'+s.country+'</b><br>';
+ if(s.prevIp)m+=t.prev+': <b>'+s.prevIp+'</b><br>';
+ if(s.directIp)m+=t.direct+': <b>'+s.directIp+'</b><br>';
+ if(s.latencyMs!=null&&s.exitIp)m+=t.latency+': <b>'+s.latencyMs+' ms</b><br>';
+ if(s.lastRotation){const r=s.lastRotation;
+   m+=t.lastrot+' '+fmtTime(r.ts)+': <b>'+(r.old||'?')+' → '+(r.new||'?')+'</b> '
+   +(r.ok?t.changed:t.sameip)+' ('+r.attempts+' '+t.attempt+')'}
+ $('ipmeta').innerHTML=m;
+ const prefs=window.IpBridge?bridgePrefs():{};
+ $('shizukumeta').textContent=window.IpBridge?(prefs.shizuku?t.shizukuok:t.noshizuku):'';
+ // automatic system proxy: apply once when connected, clear on off/error
+ if(window.IpBridge&&IpBridge.setSystemProxy){
+   if(s.state==='connected'&&s.systemProxy&&!proxyApplied){
+     proxyApplied=true;IpBridge.setSystemProxy(true)}
+   if((s.state==='off'||s.state==='error')&&proxyApplied){
+     proxyApplied=false;IpBridge.setSystemProxy(false)}
+ }
+ $('log').innerHTML=(s.log||[]).map(e=>'<div><span class="t">'+fmtTime(e.ts)
+   +'</span> '+(t[evName[e.event]]||e.event)
+   +(e.old||e.new?' <b>'+(e.old||'')+(e.new?' → '+e.new:'')+'</b>':'')
+   +(e.ok?'':' ✗')+'</div>').join('');
+}
+async function poll(){
+ const mock=Q.get('mock');
+ if(mock){render(mockState(mock));return}
+ try{const r=await fetch('/api/status');render(await r.json())}catch(e){}
+}
+function mockState(kind){
+ const base={enabled:false,state:'off',bootstrap:0,installPct:null,exitIp:'',prevIp:'',directIp:'185.10.20.30',country:'',latencyMs:null,bridgeMode:'direct',error:'',attempt:0,autoRotateMin:5,appInternal:true,systemProxy:true,lastRotation:null,nextRotateAt:0,now:Math.floor(Date.now()/1000),log:[]};
+ if(kind==='connecting')return{...base,enabled:true,state:'bootstrapping',bootstrap:65};
+ if(kind==='installing')return{...base,enabled:true,state:'installing',installPct:42};
+ if(kind==='connected')return{...base,enabled:true,state:'connected',bootstrap:100,exitIp:'193.32.127.14',prevIp:'185.10.20.30',country:'Netherlands',latencyMs:842,nextRotateAt:base.now+213,lastRotation:{ts:base.now-87,ok:true,old:'185.10.20.30',new:'193.32.127.14',attempts:2,auto:true},log:[{ts:base.now-87,event:'rotate',old:'185.10.20.30',new:'193.32.127.14',ok:true},{ts:base.now-300,event:'connected',old:'185.10.20.30',new:'185.10.20.31',ok:true}]};
+ if(kind==='error')return{...base,state:'error',error:'bootstrap_failed_bridges'};
+ return base;
+}
+$('master').onclick=()=>{
+ if(S&&S.enabled){if(window.IpBridge&&IpBridge.setSystemProxy){proxyApplied=false;IpBridge.setSystemProxy(false)}post('/api/off')}
+ else post('/api/on')};
+$('retry').onclick=()=>post('/api/on');
+$('newip').onclick=()=>post('/api/newip');
+$('systgl').onclick=()=>{const v=!(S&&S.systemProxy);
+ post('/api/config',{systemProxy:v});
+ if(window.IpBridge&&IpBridge.setSystemProxy){
+   if(!v&&proxyApplied){proxyApplied=false;IpBridge.setSystemProxy(false)}
+   if(v&&S&&S.state==='connected'&&!proxyApplied){proxyApplied=true;IpBridge.setSystemProxy(true)}}};
+$('apptgl').onclick=()=>{const v=!(S&&S.appInternal);
+ post('/api/config',{appInternal:v});
+ if(window.IpBridge&&IpBridge.setAppInternal)IpBridge.setAppInternal(v)};
+$('databtn').onclick=()=>{if(window.IpBridge&&IpBridge.dataCycle){
+  $('datacancel').style.display='block';$('databtn').disabled=true;IpBridge.dataCycle()}};
+$('datacancel').onclick=()=>{if(window.IpBridge&&IpBridge.cancelData)IpBridge.cancelData()};
+window.__dataCycle=j=>{try{const d=JSON.parse(j);
+ $('datameta').textContent=d.msg||'';
+ if(d.done){$('datacancel').style.display='none';$('databtn').disabled=false;poll()}
+ }catch(e){}};
+poll();setInterval(poll,1500);
+</script></body></html>
+"""
+
+
+def main():
+    os.makedirs(BASE, exist_ok=True)
+    load_state()
+    save_state()
+    threading.Thread(target=supervisor, daemon=True).start()
+    if S["enabled"]:
+        # Tor was ON before app restart: auto-start, fully automatic.
+        log_event("connected", ok=True, note="auto-start on launch")
+        threading.Thread(target=master_on, daemon=True).start()
+    else:
+        threading.Thread(target=refresh_direct_ip, daemon=True).start()
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
