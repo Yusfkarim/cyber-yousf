@@ -18,6 +18,51 @@
 - Auto-accept stays ON. Kurdish (Sorani) joined letters, RTL, big
   clear font; OpenCode itself stays in original English.
 
+## v3.44 (2026-12-24) - Tor bundled in the APK, zero download
+
+- 3.43 added the IP Changer (Tor, one master switch, auto-rotate
+  5 min, Shizuku system proxy, data-cycle second method), but its
+  first-use `apk add tor privoxy` download FAILED on the real phone
+  even with internet on, and the panel only showed a generic error
+  (apk output was discarded). Root-cause evidence: the bundled
+  rootfs apk database registers only the 16 minirootfs base
+  packages (all other packages were extracted manually at rootfs
+  build time), so apk had to fetch the whole tor/privoxy dependency
+  tree (8 packages, 7,874,314 bytes; +lyrebird 13,854,752) over SIM
+  data through proot DNS (rootfs resolv.conf 1.1.1.1/8.8.8.8, no
+  Android DNS bind), with no mirrors, no retry and no error detail.
+- 3.44 bundles the exact Alpine v3.22 aarch64 binaries inside the
+  APK: `app/assets/tor-bundle.tar.gz` (7,542,238 bytes) with tor
+  0.4.9.18-r0, privoxy 3.0.34-r3, lyrebird 0.6.1-r6 (obfs4) and
+  libseccomp 2.6.2-r0 (the only tor/privoxy library missing from
+  the rootfs; geoip/templates omitted). Rebuild reproducibly with
+  `python3 make-tor-bundle.py` (pinned versions/URLs/SHA256; Alpine
+  package signatures verified when the pins were created). The
+  bundle binary itself is not in GitHub/source zip (see
+  TOR-BUNDLE.txt in the source zip); the script + hashes are.
+- First switch: Java copies the bundle into Alpine
+  (usr/local/share/cyber/), ip-changer.py extracts it locally
+  (allow-listed paths, staging + atomic move, marker file,
+  self-healing re-extract), verifies `tor --version` and
+  `privoxy --version` actually run, then bootstraps. No network
+  needed for install. apk remains only as a fallback: 3 mirrors
+  (https CDN, http CDN with apk signature verification, leaseweb),
+  resolv.conf DNS fix, --timeout 30, backoff, progress.
+- Real error detail: last apk/tor/privoxy log lines are stored and
+  shown in the panel as an expandable log (ku/ar/en), never only a
+  generic message. All 3.43 behaviour kept (master switch, obfs4
+  bridge fallback, Shizuku proxy set/restore, stale-proxy cleanup,
+  watchdog, auto-rotate NEWNYM verify max 5, Claude/OpenCode
+  routing toggle, data-cycle, sessions, stop button, one closed
+  thinking card, speed, VPN card genuine-limit only).
+- Tests: test-3.44.py (fresh install with download blocked, ELF
+  aarch64 + library closure vs rootfs, error-detail surfacing,
+  3.43 regression) FAILS: []; live Tor on the build server
+  (x86_64 tor/privoxy equivalents, bundle extraction real):
+  connected in 7.2s, exit IP != direct, NEWNYM rotation changed
+  IP on attempt 1. Server-tested, NOT phone-proven. Tor is slower;
+  some apps ignore the system proxy.
+
 ## v3.39 (2026-12-22) - no empty thinking cards, bash always shows
 
 - Empty/whitespace/signature-only reasoning parts never render a thinking card (backend emits no empty think, UI creates the card only on visible text, restore drops empty thinking); consecutive reasoning parts merge into one card per command/step, text open by default. Bash/tool cards always render with command, running/done state and expandable output: dedupe only while running, command text always re-sent, history keeps input+output per tool id. All 3.30/3.36/3.37/3.38 fixes kept.

@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
-# Cyber Yousf 3.43: IP Changer — Tor network inside the app Alpine.
-# ONE master switch, everything automatic: first ON downloads tor +
-# privoxy (+obfs4 transport if available) with apk, configures and
+# Cyber Yousf 3.44: IP Changer — Tor network inside the app Alpine.
+# ONE master switch, everything automatic: tor + privoxy + lyrebird
+# (obfs4 transport) + libseccomp are BUNDLED inside the APK
+# (assets/tor-bundle.tar.gz, Alpine v3.22 aarch64, see
+# make-tor-bundle.py) and extracted locally on first ON — zero
+# download. 3.43 downloaded them with apk on first use and that
+# failed on the real phone even with internet on (apk output was
+# discarded, so the exact phone error was invisible; the rootfs apk
+# database also only registers the 16 minirootfs base packages, so
+# apk had to fetch the whole dependency tree over SIM data).
+# apk remains only as a fallback (mirrors + DNS fix + real error
+# detail shown in the panel). Then it configures and
 # bootstraps Tor, falls back to obfs4 bridges when direct bootstrap
 # is blocked/stuck, supervises Tor (auto-restart with backoff,
 # bootstrap watchdog, periodic health check), auto-rotates the exit
@@ -13,7 +22,8 @@
 # Localhost-only listeners, no traffic logging, no credentials here.
 # Shizuku system proxy + data-cycle live in MainActivity (Java
 # bridge); this backend never touches Android settings itself.
-import json, os, re, shutil, socket, subprocess, threading, time
+import json, os, re, shutil, socket, subprocess, tarfile
+import threading, time
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -27,6 +37,22 @@ BRIDGE_FILE = os.environ.get("CYBER_IP_BRIDGES", "/root/.ip-changer-bridges.txt"
 APPINTERNAL_FILE = "/root/.ip-changer-appinternal"
 TOR_BIN = os.environ.get("CYBER_TOR_BIN", "tor")
 PRIVOXY_BIN = os.environ.get("CYBER_PRIVOXY_BIN", "privoxy")
+# 3.44 bundled binaries: Java copies assets/tor-bundle.tar.gz into
+# the Alpine rootfs at usr/local/share/cyber/ before starting this
+# backend; extraction target is the rootfs root (PREFIX="" on the
+# phone, a temp dir in tests via CYBER_TOR_PREFIX).
+BUNDLE_ID = ("3.44-tor0.4.9.18-privoxy3.0.34-lyrebird0.6.1-"
+             "libseccomp2.6.2")
+PREFIX = os.environ.get("CYBER_TOR_PREFIX", "")
+BUNDLE_PATHS = [p for p in (
+    os.environ.get("CYBER_TOR_BUNDLE", ""),
+    "/usr/local/share/cyber/tor-bundle.tar.gz",
+    os.path.join(PREFIX, "usr/local/share/cyber/tor-bundle.tar.gz")
+    if PREFIX else "",
+    "/root/tor-bundle.tar.gz") if p]
+APK_MIRRORS = ("https://dl-cdn.alpinelinux.org/alpine",
+               "http://dl-cdn.alpinelinux.org/alpine",
+               "https://mirror.leaseweb.com/alpine")
 # Public Tor Browser default obfs4 bridges (config text only),
 # fetched from bridges.torproject.org/moat circumvention/builtin
 # 2026-12-24. At runtime the builtin list is refreshed first when
@@ -54,6 +80,8 @@ S = {  # live status (persisted subset marked in save_state)
     "exitIp": "", "prevIp": "", "directIp": "", "country": "",
     "latencyMs": None, "bridgeMode": "direct",  # direct|obfs4
     "error": "",               # error code, panel translates
+    "errorDetail": "",         # REAL last log lines (panel <details>)
+    "bundle": "",              # bundled|apk|"" how tor was installed
     "attempt": 0, "restarts": 0,
     "autoRotateMin": 5,        # default ON, 5 min (persisted)
     "appInternal": True,       # route agents via Tor (persisted)
@@ -77,7 +105,8 @@ def save_state():
     try:
         d = {k: S[k] for k in ("enabled", "autoRotateMin", "appInternal",
                                "systemProxy", "exitIp", "prevIp",
-                               "lastRotation", "log", "bridgeMode")}
+                               "lastRotation", "log", "bridgeMode",
+                               "errorDetail", "bundle")}
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f)
@@ -97,7 +126,7 @@ def load_state():
             d = json.load(f)
         for k in ("enabled", "autoRotateMin", "appInternal",
                   "systemProxy", "exitIp", "prevIp", "lastRotation",
-                  "log", "bridgeMode"):
+                  "log", "bridgeMode", "errorDetail", "bundle"):
             if k in d:
                 S[k] = d[k]
     except Exception:
@@ -112,10 +141,34 @@ def log_event(event, old="", new="", ok=True, note=""):
     save_state()
 
 
-def set_state(state, error=""):
+def set_state(state, error="", detail=None):
     with _lock:
         S["state"] = state
         S["error"] = error
+        if detail is not None:
+            S["errorDetail"] = detail[-4000:]
+
+
+def tail_lines(path, n=20):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return f.read()[-16384:].strip().splitlines()[-n:]
+    except Exception:
+        return []
+
+
+def tor_error_detail():
+    """Real tor/privoxy log tails for the panel (never generic)."""
+    lines = []
+    for label, path in (
+            ("tor", os.path.join(BASE, "tor", "tor.log")),
+            ("tor-stdout", os.path.join(BASE, "tor-stdout.log")),
+            ("privoxy-stdout", os.path.join(BASE, "privoxy-stdout.log"))):
+        tail = tail_lines(path, 12)
+        if tail:
+            lines.append("== %s (%s) ==" % (label, path))
+            lines.extend(tail)
+    return "\n".join(lines[-24:])
 
 
 # ---------- config generation (pure, unit-tested) ----------
@@ -197,7 +250,7 @@ def fetch_ip(via_proxy, timeout=25):
         t0 = time.time()
         try:
             req = urllib.request.Request(
-                url, headers={"User-Agent": "CyberYousf-IP/3.43"})
+                url, headers={"User-Agent": "CyberYousf-IP/3.44"})
             with opener.open(req, timeout=timeout) as r:
                 body = r.read(4096).decode("utf-8", "ignore")
             m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", body)
@@ -218,7 +271,7 @@ def fetch_country(ip):
     try:
         req = urllib.request.Request(
             "https://ipwho.is/%s?fields=country" % ip,
-            headers={"User-Agent": "CyberYousf-IP/3.43"})
+            headers={"User-Agent": "CyberYousf-IP/3.44"})
         with _opener(True).open(req, timeout=15) as r:
             country = (json.load(r).get("country") or "").strip()
     except Exception:
@@ -328,70 +381,403 @@ def rotate_ip(auto=False, max_attempts=5, _newnym=None, _fetch=None,
     return result
 
 
-# ---------- install (first use, cached in Alpine) ----------
+# ---------- install: bundled first (zero download), apk fallback ----------
+def _prefix_path(rel):
+    return os.path.join(PREFIX, rel) if PREFIX else "/" + rel
+
+
+def bin_path(env_bin, name, *rels):
+    """Resolve a binary: explicit env override, bundled location
+    under PREFIX, then PATH."""
+    if env_bin and env_bin != name:
+        return env_bin
+    for rel in rels:
+        p = _prefix_path(rel)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    if PREFIX:
+        # isolated prefix (tests): never fall back to host PATH,
+        # a host tor must not mask a missing bundled tor
+        return _prefix_path(rels[0])
+    return shutil.which(name) or _prefix_path(rels[0])
+
+
+def tor_bin():
+    return bin_path(TOR_BIN, "tor", "usr/bin/tor")
+
+
+def privoxy_bin():
+    return bin_path(PRIVOXY_BIN, "privoxy", "usr/sbin/privoxy",
+                    "usr/bin/privoxy")
+
+
 def installed():
-    return bool(shutil.which(TOR_BIN) and shutil.which(PRIVOXY_BIN))
+    return all(os.path.isfile(p) and os.access(p, os.X_OK)
+               for p in (tor_bin(), privoxy_bin()))
 
 
 def transport_bin():
     for name in ("obfs4proxy", "lyrebird"):
-        p = shutil.which(name)
-        if p:
+        p = bin_path(name, name, "usr/bin/" + name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     return ""
 
 
-def run_apk(args, note):
-    """apk with progress % parsed from '(n/m) Installing' lines."""
+def _clean_env():
+    env = dict(os.environ)
+    for k in list(env):
+        if "proxy" in k.lower():
+            env.pop(k, None)  # install/verify direct, never via Tor
+    return env
+
+
+def verify_binaries():
+    """Run tor/privoxy --version. (ok, detail_lines). This is the
+    proof the bundled aarch64 binaries + rootfs libraries actually
+    load on this device; failure detail is shown in the panel."""
+    lines, ok = [], True
+    for label, path, needle in (("tor", tor_bin(), "tor version"),
+                                ("privoxy", privoxy_bin(),
+                                 "privoxy version")):
+        try:
+            r = subprocess.run([path, "--version"], capture_output=True,
+                               text=True, timeout=20, env=_clean_env())
+            out = (r.stdout + r.stderr).strip().splitlines()
+            lines.append("%s --version rc=%s: %s"
+                         % (label, r.returncode,
+                            out[0] if out else "(no output)"))
+            if r.returncode != 0 or needle not in " ".join(out).lower():
+                ok = False
+                lines.extend(out[1:6])
+        except Exception as e:
+            ok = False
+            lines.append("%s --version failed: %s" % (label, e))
+    return ok, lines
+
+
+def _marker_path():
+    return _prefix_path("usr/share/cyber-tor/installed-id")
+
+
+def bundle_marker_ok():
+    try:
+        with open(_marker_path(), encoding="utf-8") as f:
+            return f.read().strip() == BUNDLE_ID
+    except Exception:
+        return False
+
+
+_BUNDLE_ALLOWED = ("usr/bin/", "usr/sbin/", "usr/lib/",
+                   "usr/share/cyber-tor/")
+
+
+def extract_bundle():
+    """Extract tor-bundle.tar.gz into the rootfs. Idempotent and
+    safe: only allow-listed paths, no absolute/.. members, symlinks
+    must point at a plain basename in the same directory. Files go
+    to a staging dir first and are moved into place only after the
+    whole archive validated, so a corrupt bundle never leaves a
+    half-installed tor. Returns (ok, detail_lines)."""
+    lines = []
+    bundle = next((p for p in BUNDLE_PATHS if os.path.isfile(p)), "")
+    if not bundle:
+        return False, ["tor-bundle.tar.gz not found in: "
+                       + ", ".join(BUNDLE_PATHS)]
+    lines.append("bundle: %s (%d bytes)"
+                 % (bundle, os.path.getsize(bundle)))
+    stage = os.path.join(BASE, "bundle-stage")
+    try:
+        shutil.rmtree(stage, ignore_errors=True)
+        os.makedirs(stage, exist_ok=True)
+        with tarfile.open(bundle, "r:gz") as tf:
+            members = tf.getmembers()
+            total = sum(m.size for m in members if m.isfile()) or 1
+            # validate manifest first
+            manifest = None
+            for m in members:
+                if m.name == "usr/share/cyber-tor/bundle.json":
+                    manifest = json.load(tf.extractfile(m))
+            if not manifest or manifest.get("bundleId") != BUNDLE_ID:
+                return False, lines + [
+                    "bundle.json bundleId mismatch: %r (want %r)"
+                    % ((manifest or {}).get("bundleId"), BUNDLE_ID)]
+            done = 0
+            for m in members:
+                name = m.name.strip("/")
+                if (name.startswith("/") or ".." in name.split("/")
+                        or not name.startswith(_BUNDLE_ALLOWED)):
+                    return False, lines + ["refusing bundle member: "
+                                           + m.name]
+                dest = os.path.join(stage, name)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if m.issym():
+                    if "/" in m.linkname or m.linkname in ("", ".", ".."):
+                        return False, lines + [
+                            "refusing bundle symlink: %s -> %s"
+                            % (name, m.linkname)]
+                    if os.path.lexists(dest):
+                        os.remove(dest)
+                    os.symlink(m.linkname, dest)
+                elif m.isfile():
+                    src = tf.extractfile(m)
+                    with open(dest, "wb") as f:
+                        shutil.copyfileobj(src, f, 1 << 20)
+                    os.chmod(dest, 0o644 if name.endswith(".json")
+                             else 0o755)
+                    done += m.size
+                    with _lock:
+                        S["installPct"] = 5 + int(85 * done / total)
+                else:
+                    return False, lines + ["refusing bundle member "
+                                           "type: " + m.name]
+        # move staged files into place (same filesystem as rootfs
+        # on the phone for usr/*; BASE staging may differ, so copy)
+        for dirpath, _dirs, files in os.walk(stage):
+            for fn in files:
+                src = os.path.join(dirpath, fn)
+                rel = os.path.relpath(src, stage)
+                dest = _prefix_path(rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if os.path.islink(src):
+                    if os.path.lexists(dest):
+                        os.remove(dest)
+                    os.symlink(os.readlink(src), dest)
+                else:
+                    tmp = dest + ".tmp-cyber"
+                    shutil.copyfile(src, tmp)
+                    os.chmod(tmp, 0o644 if rel.endswith(".json")
+                             else 0o755)
+                    os.replace(tmp, dest)
+                lines.append("installed " + rel)
+        shutil.rmtree(stage, ignore_errors=True)
+        return True, lines
+    except Exception as e:
+        shutil.rmtree(stage, ignore_errors=True)
+        return False, lines + ["bundle extract failed: %r" % (e,)]
+
+
+def ensure_bundle():
+    """Bundled install path. True only when tor+privoxy+transport
+    are present AND actually run. Re-extracts when the marker is
+    missing/stale or verification fails (self-healing)."""
+    set_state("installing")
+    with _lock:
+        S["installNote"] = "bundle"
+        if S["installPct"] is None:
+            S["installPct"] = 0
+    detail = []
+    if bundle_marker_ok() and installed() and transport_bin():
+        ok, vlines = verify_binaries()
+        detail.extend(vlines)
+        if ok:
+            with _lock:
+                S["bundle"] = "bundled"
+                S["installPct"] = 100
+            return True
+        detail.append("bundled binaries present but do not run; "
+                      "re-extracting")
+    ok, elines = extract_bundle()
+    detail.extend(elines)
+    if not ok:
+        with _lock:
+            S["_installDetail"] = detail
+        return False
+    if not (installed() and transport_bin()):
+        detail.append("after extract: tor=%s privoxy=%s transport=%s"
+                      % (tor_bin(), privoxy_bin(),
+                         transport_bin() or "(missing)"))
+        with _lock:
+            S["_installDetail"] = detail
+        return False
+    ok, vlines = verify_binaries()
+    detail.extend(vlines)
+    if not ok:
+        with _lock:
+            S["_installDetail"] = detail
+        return False
+    try:
+        os.makedirs(os.path.dirname(_marker_path()), exist_ok=True)
+        with open(_marker_path(), "w", encoding="utf-8") as f:
+            f.write(BUNDLE_ID + "\n")
+    except Exception as e:
+        detail.append("marker write failed: %r" % (e,))
+    with _lock:
+        S["bundle"] = "bundled"
+        S["installPct"] = 100
+        S["_installDetail"] = detail
+    return True
+
+
+def fix_resolv_conf():
+    """apk fallback only: if Alpine has no nameserver (or the file
+    is empty), write public resolvers so dl-cdn can resolve even
+    when the carrier DNS is not visible inside proot."""
+    path = _prefix_path("etc/resolv.conf")
+    try:
+        cur = ""
+        if os.path.exists(path):
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                cur = f.read()
+        if re.search(r"(?m)^\s*nameserver\s+\S+", cur):
+            return "resolv.conf ok: " + "; ".join(
+                l.strip() for l in cur.splitlines()
+                if "nameserver" in l)[:120]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+        return "resolv.conf had no nameserver; wrote 1.1.1.1/8.8.8.8"
+    except Exception as e:
+        return "resolv.conf fix failed: %r" % (e,)
+
+
+def run_apk(args, note, timeout=420):
+    """Run apk, capture the REAL output (last lines kept for the
+    panel), parse progress %, hard deadline for slow SIM data,
+    abort if the user switched Tor off meanwhile.
+    Returns (rc, detail_lines)."""
     set_state("installing")
     with _lock:
         S["installNote"] = note
         S["installPct"] = 0
-    env = dict(os.environ)
-    for k in list(env):
-        if "proxy" in k.lower():
-            env.pop(k, None)  # install direct, never via dead Tor
-    p = subprocess.Popen(args, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, env=env)
-    for line in p.stdout:
-        m = re.search(r"\((\d+)/(\d+)\)", line)
-        if m and int(m.group(2)):
-            with _lock:
-                S["installPct"] = int(100 * int(m.group(1))
-                                      / int(m.group(2)))
-    return p.wait()
+    lines = ["$ " + " ".join(args)]
+    try:
+        p = subprocess.Popen(args, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True,
+                             env=_clean_env())
+    except Exception as e:
+        return 127, lines + ["apk spawn failed: %r" % (e,)]
+    deadline = time.time() + timeout
+    try:
+        for line in p.stdout:
+            line = line.rstrip()
+            if line:
+                lines.append(line)
+                lines = lines[-60:]
+            m = re.search(r"\((\d+)/(\d+)\)", line)
+            if m and int(m.group(2)):
+                with _lock:
+                    S["installPct"] = int(100 * int(m.group(1))
+                                          / int(m.group(2)))
+            if S["state"] == "off":
+                p.kill()
+                return 130, lines + ["aborted: switched off"]
+            if time.time() > deadline:
+                p.kill()
+                return 124, lines + ["apk timeout after %ds" % timeout]
+        rc = p.wait(timeout=max(1, int(deadline - time.time())))
+    except Exception as e:
+        try:
+            p.kill()
+        except Exception:
+            pass
+        return 1, lines + ["apk run failed: %r" % (e,)]
+    lines.append("apk rc=%s" % rc)
+    return rc, lines
+
+
+def apk_add(packages, note, timeout=420):
+    """Fallback download: try each Alpine mirror (https CDN, http
+    CDN — apk still verifies package signatures — then a mirror),
+    with backoff. Returns (ok, detail_lines)."""
+    detail = [fix_resolv_conf()]
+    if not shutil.which("apk"):
+        return False, detail + ["apk not found in Alpine PATH"]
+    os.makedirs(BASE, exist_ok=True)
+    repos = os.path.join(BASE, "apk-repositories")
+    for i, mirror in enumerate(APK_MIRRORS):
+        if S["state"] == "off":
+            return False, detail + ["aborted: switched off"]
+        try:
+            with open(repos, "w", encoding="utf-8") as f:
+                f.write("%s/v3.22/main\n%s/v3.22/community\n"
+                        % (mirror, mirror))
+        except Exception:
+            repos = None
+        args = ["apk", "add", "--no-cache", "--timeout", "30"]
+        if repos:
+            args += ["--repositories-file", repos]
+        args += list(packages)
+        detail.append("== apk attempt %d/%d via %s =="
+                      % (i + 1, len(APK_MIRRORS), mirror))
+        rc, lines = run_apk(args, note, timeout=timeout)
+        detail.extend(lines[-25:])
+        if rc == 0:
+            return True, detail
+        if i + 1 < len(APK_MIRRORS):
+            time.sleep(3 * (i + 1))
+    return False, detail
 
 
 def ensure_obfs4():
-    """Install obfs4 transport if missing (optional for direct,
-    required for bridges). Retried at bridge-fallback time so a
-    failed first-use download does not disable bridges forever."""
-    if transport_bin() or not shutil.which("apk"):
-        return bool(transport_bin())
-    run_apk(["apk", "add", "--no-cache", "obfs4proxy"], "obfs4")
+    """obfs4 transport: bundled lyrebird first, apk only as a
+    fallback. Retried at bridge-fallback time."""
+    if transport_bin():
+        return True
+    if S.get("bundle") != "apk" and ensure_bundle() \
+            and transport_bin():
+        return True
+    ok, detail = apk_add(["lyrebird"], "obfs4", timeout=300)
     if not transport_bin():
-        run_apk(["apk", "add", "--no-cache", "lyrebird"], "obfs4")
-    return bool(transport_bin())
+        ok2, detail2 = apk_add(["obfs4proxy"], "obfs4", timeout=300)
+        detail.extend(detail2)
+    if transport_bin():
+        return True
+    with _lock:
+        S["_installDetail"] = (S.get("_installDetail") or []) + detail
+    return False
 
 
 def ensure_installed():
-    if installed():
+    """First ON: bundled extraction (no network). Only if that
+    fails AND no working tor/privoxy exists do we fall back to
+    downloading with apk. Real failure detail is kept in
+    S['errorDetail'] for the panel."""
+    detail = []
+    if ensure_bundle():
+        log_event("install", ok=True, note="bundled " + BUNDLE_ID)
+        save_state()
         return True
-    if not shutil.which("apk"):
-        set_state("error", "no_apk")
-        return False
-    rc = run_apk(["apk", "add", "--no-cache", "tor", "privoxy"],
-                 "tor+privoxy")
-    if rc != 0 or not installed():
-        set_state("error", "install_failed")
-        log_event("install", ok=False, note="apk rc=%s" % rc)
-        return False
-    ensure_obfs4()
     with _lock:
-        S["installPct"] = 100
-    log_event("install", ok=True,
-              note="obfs4" if transport_bin() else "no-obfs4")
-    return True
+        detail.extend(S.get("_installDetail") or [])
+    if installed():
+        ok, vlines = verify_binaries()
+        detail.extend(vlines)
+        if ok:
+            # e.g. tor/privoxy already apk-installed by 3.43 and
+            # the bundle file is missing: keep working, no download.
+            with _lock:
+                S["bundle"] = S["bundle"] or "apk"
+                S["installPct"] = 100
+            if not transport_bin():
+                ensure_obfs4()
+            log_event("install", ok=True, note="already installed")
+            return True
+    if not shutil.which("apk"):
+        set_state("error", "no_apk",
+                  detail="\n".join(detail[-24:]))
+        log_event("install", ok=False, note="no apk, bundle failed")
+        return False
+    detail.append("bundle path failed; falling back to apk download")
+    ok, alines = apk_add(["tor", "privoxy"], "tor+privoxy")
+    detail.extend(alines)
+    if ok and installed():
+        vok, vlines = verify_binaries()
+        detail.extend(vlines)
+        if vok:
+            with _lock:
+                S["bundle"] = "apk"
+                S["installPct"] = 100
+            ensure_obfs4()
+            log_event("install", ok=True,
+                      note="apk fallback, obfs4=%s"
+                           % bool(transport_bin()))
+            save_state()
+            return True
+    set_state("error", "install_failed",
+              detail="\n".join(detail[-24:]))
+    log_event("install", ok=False, note="bundle+apk failed")
+    return False
 
 
 # ---------- bridges ----------
@@ -410,7 +796,7 @@ def bridge_lines():
             "https://bridges.torproject.org/moat/circumvention/builtin",
             data=b"{}", method="POST",
             headers={"Content-Type": "application/vnd.api+json",
-                     "User-Agent": "CyberYousf-IP/3.43"})
+                     "User-Agent": "CyberYousf-IP/3.44"})
         with _opener(False).open(req, timeout=20) as r:
             data = json.load(r)
         lines = [l for l in data.get("obfs4", []) if valid_bridge(l)]
@@ -470,12 +856,13 @@ def spawn_tor_privoxy():
             env.pop(k, None)
     logf = open(os.path.join(BASE, "tor-stdout.log"), "ab")
     _tor["proc"] = subprocess.Popen(
-        [TOR_BIN, "-f", os.path.join(BASE, "torrc")],
+        [tor_bin(), "-f", os.path.join(BASE, "torrc")],
         stdout=logf, stderr=subprocess.STDOUT, env=env,
         start_new_session=True)
     plog = open(os.path.join(BASE, "privoxy-stdout.log"), "ab")
     _privoxy["proc"] = subprocess.Popen(
-        [PRIVOXY_BIN, "--no-daemon", os.path.join(BASE, "privoxy.conf")],
+        [privoxy_bin(), "--no-daemon",
+         os.path.join(BASE, "privoxy.conf")],
         stdout=plog, stderr=subprocess.STDOUT, env=env,
         start_new_session=True)
 
@@ -517,7 +904,14 @@ def start_tor(use_bridges, timeout=BOOTSTRAP_TIMEOUT):
         os.remove(os.path.join(BASE, "tor", "tor.log"))
     except Exception:
         pass
-    spawn_tor_privoxy()
+    try:
+        spawn_tor_privoxy()
+    except Exception as e:
+        with _lock:
+            S["errorDetail"] = ("spawn tor/privoxy failed: %r\n"
+                                "tor=%s privoxy=%s"
+                                % (e, tor_bin(), privoxy_bin()))
+        return False
     ok = wait_bootstrap(timeout)
     if ok:
         ip = refresh_exit_ip()
@@ -543,6 +937,8 @@ def master_on():
         with _lock:
             S["enabled"] = True
             S["error"] = ""
+            S["errorDetail"] = ""
+            S["installPct"] = None
         save_state()
         refresh_direct_ip()
         if not ensure_installed():
@@ -562,9 +958,11 @@ def master_on():
                 return
             if not S["enabled"]:
                 return
-            set_state("error", "bootstrap_failed_bridges")
+            set_state("error", "bootstrap_failed_bridges",
+                      detail=tor_error_detail())
         else:
-            set_state("error", "bootstrap_failed_no_obfs4")
+            set_state("error", "bootstrap_failed_no_obfs4",
+                      detail=tor_error_detail())
         kill_proc(_privoxy)
         kill_proc(_tor)
         with _lock:
@@ -635,7 +1033,8 @@ def supervisor():
                         if ok:
                             backoff = 2
                         elif S["enabled"]:
-                            set_state("error", "restart_failed")
+                            set_state("error", "restart_failed",
+                                      detail=tor_error_detail())
                             kill_proc(_privoxy)
                             kill_proc(_tor)
                             with _lock:
@@ -678,6 +1077,8 @@ def status_json():
         d = dict(S)
     d["installed"] = installed()
     d["obfs4"] = bool(transport_bin())
+    d["bundled"] = bundle_marker_ok()
+    d.pop("_installDetail", None)
     d["torAlive"] = tor_alive()
     d["privoxyPort"] = PRIVOXY_PORT
     d["socksPort"] = SOCKS_PORT
@@ -800,6 +1201,9 @@ html[dir=ltr] .switch.on i{transform:translateX(34px)}
 .mini i{width:24px;height:24px}
 .switch.mini.on i{transform:translateX(-23px)}
 html[dir=ltr] .switch.mini.on i{transform:translateX(23px)}
+.errdetail{margin-top:10px;border:1px solid rgba(220,90,70,.4);border-radius:14px;padding:10px 12px;background:rgba(0,0,0,.25)}
+.errdetail summary{cursor:pointer;font-size:13px;font-weight:700;color:#ffb4a2}
+.errdetail pre{direction:ltr;text-align:left;font-family:ui-monospace,monospace;font-size:11px;line-height:1.55;color:#e8dcc8;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;margin:8px 0 2px}
 .err{background:rgba(200,60,40,.14);border:1px solid rgba(220,90,70,.55);color:#ffb4a2;border-radius:14px;padding:12px;font-size:13.5px;line-height:1.7;display:none;margin-top:10px}
 .log{font-size:12.5px;line-height:2;color:#cbbfab}
 .log .t{color:#8d7f6e;font-family:ui-monospace,monospace}
@@ -816,6 +1220,7 @@ html[dir=ltr] .switch.mini.on i{transform:translateX(23px)}
  </div></div>
  <div class="bar" id="barwrap" style="display:none"><i id="bar"></i></div>
  <div class="err" id="err"></div>
+ <details class="errdetail" id="errdetail" style="display:none"><summary id="errdetaillbl"></summary><pre id="errdetailpre"></pre></details>
  <button class="btn primary" id="retry" style="display:none"></button>
 </div>
 <div class="card">
@@ -852,9 +1257,9 @@ const Q=new URLSearchParams(location.search);
 let lang=Q.get('lang')||(window.IpBridge&&IpBridge.getLang&&IpBridge.getLang())||'ku';
 if(!['ku','ar','en'].includes(lang))lang='ku';
 const T={
-ku:{title:'گۆڕەری IP — تۆڕی Tor',off:'کوژاوەتەوە',installing:'دادەبەزێت و دادەمەزرێت…',starting:'دەست پێ دەکات…',bootstrapping:'پەیوەست دەبێت بە تۆڕی Tor…',connected:'پەیوەستە ✓ IP گۆڕاوە',rotating:'IPـی نوێ دەهێنێت…',stopping:'دەکوژێتەوە…',error:'هەڵە ڕوویدا',master:'Tor داگیرسێنە',mastersub:'هەمووی خۆکارە: دابەزاندن، ڕێکخستن، پەیوەستبوون، گۆڕینی IP.',newip:'IPـی نوێ',retry:'دووبارە هەوڵ بدە',rot:'گۆڕینی خۆکارانەی IP',offm:'کوژاوە',min:'خولەک',iplbl:'IPـی دەرچوونی ئێستا',prev:'پێشوو',direct:'IPـی ڕاستەقینەی خۆت',country:'وڵات',latency:'خێرایی پشکنین',lastrot:'دوایین گۆڕین',attempt:'هەوڵ',bridge:'ڕێگا',directm:'ڕاستەوخۆ',sys:'پرۆکسی سیستەم (Shizuku)',syssub:'بۆ ئەپەکانی تر — خۆکار دادەنرێت کاتێک Tor داگیرسا.',app:'Claude و OpenCode بە Torـدا',appsub:'لە دەستپێکی داهاتووی ئەجێنتەکە؛ دانیشتنەکان ناسڕدرێنەوە.',noshizuku:'Shizuku ناچالاکە — Tor تەنها لەناو ئەپەکە کاردەکات. بۆ هەموو مۆبایلەکە Shizuku داگیرسێنە.',shizukuok:'Shizuku چالاکە ✓ پرۆکسی سیستەم خۆکار دادەنرێت.',data:'ڕێگای دووەم: گۆڕینی IP بە داتا',datasub:'داتا دەکوژێنێتەوە و داگیرسێنێتەوە تا IP بگۆڕێت (زۆرترین ٥ هەوڵ). پەیوەندی هەمیشە دەگەڕێتەوە.',databtn:'بە داتا IP بگۆڕە',cancel:'وەستاندن',warn:'⚠ Tor هێواشترە و داتا/پاتری زیاتر دەخوات. هەندێک ئەپ پرۆکسی سیستەم پشتگوێ دەخەن (ئەمە تونێلی تەواوی مۆبایل نییە) و هەندێک ماڵپەڕ IPـی Tor بلۆک دەکەن. IPـی نوێ هەمیشە دەپشکنرێت.',log:'دوایین گۆڕینەکان',nextrot:'گۆڕینی داهاتوو لە',sec:'چرکە',err_install_failed:'دابەزاندنی tor/privoxy سەرکەوتوو نەبوو — ئینتەرنێت بپشکنە و دووبارە هەوڵ بدە.',err_no_apk:'apk نەدۆزرایەوە لەناو Alpine.',err_bootstrap_failed_bridges:'پەیوەستبوون بە Tor سەرکەوتوو نەبوو، تەنانەت بە bridgeـەکانیش. ڕەنگە ئینتەرنێتەکەت Tor بلۆک بکات — دواتر دووبارە هەوڵ بدە.',err_bootstrap_failed_no_obfs4:'پەیوەستبوون ڕاستەوخۆ بە Tor سەرکەوتوو نەبوو و obfs4 بەردەست نییە بۆ bridge.',err_restart_failed:'Tor وەستا و دەستپێکردنەوەی خۆکار سەرکەوتوو نەبوو. پرۆکسی سیستەم پاک کرایەوە.',connectedEv:'پەیوەست بوو',rotateEv:'IP گۆڕا',offEv:'کوژایەوە',installEv:'دابەزێنرا',bridgeEv:'bridge بەکارهات',diedEv:'Tor وەستا — خۆکار دەست پێ دەکاتەوە',healthEv:'پشکنینی تەندروستی سەرکەوتوو نەبوو',dataEv:'گۆڕین بە داتا',sameip:'IP هەر وەک خۆی مایەوە دوای هەموو هەوڵەکان',changed:'گۆڕا ✓'},
-ar:{title:'مغيّر IP — شبكة Tor',off:'مطفأ',installing:'جارٍ التنزيل والتثبيت…',starting:'جارٍ البدء…',bootstrapping:'جارٍ الاتصال بشبكة Tor…',connected:'متصل ✓ تغيّر IP',rotating:'جارٍ جلب IP جديد…',stopping:'جارٍ الإطفاء…',error:'حدث خطأ',master:'تشغيل Tor',mastersub:'كل شيء تلقائي: التنزيل والإعداد والاتصال وتغيير IP.',newip:'IP جديد',retry:'حاول مجدداً',rot:'تغيير IP تلقائياً',offm:'مطفأ',min:'دقيقة',iplbl:'IP الخروج الحالي',prev:'السابق',direct:'IP الحقيقي',country:'الدولة',latency:'زمن الفحص',lastrot:'آخر تغيير',attempt:'محاولة',bridge:'المسار',directm:'مباشر',sys:'بروكسي النظام (Shizuku)',syssub:'للتطبيقات الأخرى — يُضبط تلقائياً عند تشغيل Tor.',app:'Claude وOpenCode عبر Tor',appsub:'عند بدء الوكيل التالي؛ الجلسات لا تُمسح.',noshizuku:'Shizuku غير نشط — Tor يعمل داخل التطبيق فقط. شغّل Shizuku لكل الهاتف.',shizukuok:'Shizuku نشط ✓ سيُضبط بروكسي النظام تلقائياً.',data:'الطريقة الثانية: تغيير IP بالبيانات',datasub:'يطفئ البيانات ويشغّلها حتى يتغيّر IP (٥ محاولات كحد أقصى). الاتصال يعود دائماً.',databtn:'غيّر IP بالبيانات',cancel:'إيقاف',warn:'⚠ Tor أبطأ ويستهلك بيانات وبطارية أكثر. بعض التطبيقات تتجاهل بروكسي النظام (ليس نفقاً كاملاً للهاتف) وبعض المواقع تحظر IP الخاص بـ Tor. يُتحقق دائماً من IP الجديد.',log:'آخر التغييرات',nextrot:'التغيير التالي بعد',sec:'ثانية',err_install_failed:'فشل تنزيل tor/privoxy — تحقق من الإنترنت وحاول مجدداً.',err_no_apk:'لم يُعثر على apk داخل Alpine.',err_bootstrap_failed_bridges:'فشل الاتصال بـ Tor حتى عبر الجسور. ربما يحظر مزوّدك Tor — حاول لاحقاً.',err_bootstrap_failed_no_obfs4:'فشل الاتصال المباشر بـ Tor وobfs4 غير متاح للجسور.',err_restart_failed:'توقف Tor وفشلت إعادة التشغيل التلقائية. نُظّف بروكسي النظام.',connectedEv:'اتصل',rotateEv:'تغيّر IP',offEv:'أُطفئ',installEv:'تم التثبيت',bridgeEv:'استُخدم جسر',diedEv:'توقف Tor — إعادة تشغيل تلقائية',healthEv:'فشل فحص الصحة',dataEv:'تغيير بالبيانات',sameip:'بقي IP كما هو بعد كل المحاولات',changed:'تغيّر ✓'},
-en:{title:'IP Changer — Tor network',off:'Off',installing:'Downloading & installing…',starting:'Starting…',bootstrapping:'Connecting to Tor network…',connected:'Connected ✓ IP changed',rotating:'Getting a new IP…',stopping:'Turning off…',error:'Something failed',master:'Turn Tor on',mastersub:'Everything automatic: download, setup, connect, IP rotation.',newip:'New IP',retry:'Try again',rot:'Automatic IP rotation',offm:'Off',min:'min',iplbl:'Current exit IP',prev:'Previous',direct:'Your real IP',country:'Country',latency:'Check latency',lastrot:'Last rotation',attempt:'attempt',bridge:'Route',directm:'Direct',sys:'System proxy (Shizuku)',syssub:'For other apps — set automatically when Tor is on.',app:'Claude & OpenCode via Tor',appsub:'From next agent start; sessions are never wiped.',noshizuku:'Shizuku is off — Tor works inside the app only. Start Shizuku for the whole phone.',shizukuok:'Shizuku active ✓ system proxy will be set automatically.',data:'Second method: change IP via mobile data',datasub:'Cycles data off/on until the IP changes (max 5 tries). Connectivity always restored.',databtn:'Change IP via data',cancel:'Stop',warn:'⚠ Tor is slower and uses more data/battery. Some apps ignore the system proxy (this is not a full-device tunnel) and some sites block Tor exit IPs. The new IP is always verified.',log:'Recent changes',nextrot:'Next rotation in',sec:'s',err_install_failed:'Downloading tor/privoxy failed — check internet and retry.',err_no_apk:'apk not found inside Alpine.',err_bootstrap_failed_bridges:'Could not connect to Tor, even via bridges. Your ISP may block Tor — try again later.',err_bootstrap_failed_no_obfs4:'Direct Tor connection failed and obfs4 is unavailable for bridges.',err_restart_failed:'Tor died and auto-restart failed. System proxy was cleared.',connectedEv:'Connected',rotateEv:'IP changed',offEv:'Turned off',installEv:'Installed',bridgeEv:'Bridge used',diedEv:'Tor died — auto-restarting',healthEv:'Health check failed',dataEv:'Data cycle',sameip:'IP stayed the same after all attempts',changed:'Changed ✓'}};
+ku:{title:'گۆڕەری IP — تۆڕی Tor',off:'کوژاوەتەوە',installing:'دادەمەزرێت لەناو ئەپەکە… بێ دابەزاندن',starting:'دەست پێ دەکات…',bootstrapping:'پەیوەست دەبێت بە تۆڕی Tor…',connected:'پەیوەستە ✓ IP گۆڕاوە',rotating:'IPـی نوێ دەهێنێت…',stopping:'دەکوژێتەوە…',error:'هەڵە ڕوویدا',master:'Tor داگیرسێنە',mastersub:'هەمووی خۆکارە و لەناو ئەپەکەدایە: ڕێکخستن، پەیوەستبوون، گۆڕینی IP — هیچ دابەزاندنێک نییە.',newip:'IPـی نوێ',retry:'دووبارە هەوڵ بدە',rot:'گۆڕینی خۆکارانەی IP',offm:'کوژاوە',min:'خولەک',iplbl:'IPـی دەرچوونی ئێستا',prev:'پێشوو',direct:'IPـی ڕاستەقینەی خۆت',country:'وڵات',latency:'خێرایی پشکنین',lastrot:'دوایین گۆڕین',attempt:'هەوڵ',bridge:'ڕێگا',directm:'ڕاستەوخۆ',sys:'پرۆکسی سیستەم (Shizuku)',syssub:'بۆ ئەپەکانی تر — خۆکار دادەنرێت کاتێک Tor داگیرسا.',app:'Claude و OpenCode بە Torـدا',appsub:'لە دەستپێکی داهاتووی ئەجێنتەکە؛ دانیشتنەکان ناسڕدرێنەوە.',noshizuku:'Shizuku ناچالاکە — Tor تەنها لەناو ئەپەکە کاردەکات. بۆ هەموو مۆبایلەکە Shizuku داگیرسێنە.',shizukuok:'Shizuku چالاکە ✓ پرۆکسی سیستەم خۆکار دادەنرێت.',data:'ڕێگای دووەم: گۆڕینی IP بە داتا',datasub:'داتا دەکوژێنێتەوە و داگیرسێنێتەوە تا IP بگۆڕێت (زۆرترین ٥ هەوڵ). پەیوەندی هەمیشە دەگەڕێتەوە.',databtn:'بە داتا IP بگۆڕە',cancel:'وەستاندن',warn:'⚠ Tor هێواشترە و داتا/پاتری زیاتر دەخوات. هەندێک ئەپ پرۆکسی سیستەم پشتگوێ دەخەن (ئەمە تونێلی تەواوی مۆبایل نییە) و هەندێک ماڵپەڕ IPـی Tor بلۆک دەکەن. IPـی نوێ هەمیشە دەپشکنرێت.',log:'دوایین گۆڕینەکان',nextrot:'گۆڕینی داهاتوو لە',sec:'چرکە',err_install_failed:'دامەزراندنی tor/privoxy سەرکەوتوو نەبوو. وردەکارییەکە لە خوارەوە بکەرەوە و دووبارە هەوڵ بدە.',detail:'وردەکاری هەڵە (لۆگی ڕاستەقینە)',err_no_apk:'apk نەدۆزرایەوە لەناو Alpine.',err_bootstrap_failed_bridges:'پەیوەستبوون بە Tor سەرکەوتوو نەبوو، تەنانەت بە bridgeـەکانیش. ڕەنگە ئینتەرنێتەکەت Tor بلۆک بکات — دواتر دووبارە هەوڵ بدە.',err_bootstrap_failed_no_obfs4:'پەیوەستبوون ڕاستەوخۆ بە Tor سەرکەوتوو نەبوو و obfs4 بەردەست نییە بۆ bridge.',err_restart_failed:'Tor وەستا و دەستپێکردنەوەی خۆکار سەرکەوتوو نەبوو. پرۆکسی سیستەم پاک کرایەوە.',connectedEv:'پەیوەست بوو',rotateEv:'IP گۆڕا',offEv:'کوژایەوە',installEv:'دامەزرا',bridgeEv:'bridge بەکارهات',diedEv:'Tor وەستا — خۆکار دەست پێ دەکاتەوە',healthEv:'پشکنینی تەندروستی سەرکەوتوو نەبوو',dataEv:'گۆڕین بە داتا',sameip:'IP هەر وەک خۆی مایەوە دوای هەموو هەوڵەکان',changed:'گۆڕا ✓'},
+ar:{title:'مغيّر IP — شبكة Tor',off:'مطفأ',installing:'جارٍ التثبيت من داخل التطبيق… بدون تنزيل',starting:'جارٍ البدء…',bootstrapping:'جارٍ الاتصال بشبكة Tor…',connected:'متصل ✓ تغيّر IP',rotating:'جارٍ جلب IP جديد…',stopping:'جارٍ الإطفاء…',error:'حدث خطأ',master:'تشغيل Tor',mastersub:'كل شيء تلقائي وداخل التطبيق: الإعداد والاتصال وتغيير IP — بدون أي تنزيل.',newip:'IP جديد',retry:'حاول مجدداً',rot:'تغيير IP تلقائياً',offm:'مطفأ',min:'دقيقة',iplbl:'IP الخروج الحالي',prev:'السابق',direct:'IP الحقيقي',country:'الدولة',latency:'زمن الفحص',lastrot:'آخر تغيير',attempt:'محاولة',bridge:'المسار',directm:'مباشر',sys:'بروكسي النظام (Shizuku)',syssub:'للتطبيقات الأخرى — يُضبط تلقائياً عند تشغيل Tor.',app:'Claude وOpenCode عبر Tor',appsub:'عند بدء الوكيل التالي؛ الجلسات لا تُمسح.',noshizuku:'Shizuku غير نشط — Tor يعمل داخل التطبيق فقط. شغّل Shizuku لكل الهاتف.',shizukuok:'Shizuku نشط ✓ سيُضبط بروكسي النظام تلقائياً.',data:'الطريقة الثانية: تغيير IP بالبيانات',datasub:'يطفئ البيانات ويشغّلها حتى يتغيّر IP (٥ محاولات كحد أقصى). الاتصال يعود دائماً.',databtn:'غيّر IP بالبيانات',cancel:'إيقاف',warn:'⚠ Tor أبطأ ويستهلك بيانات وبطارية أكثر. بعض التطبيقات تتجاهل بروكسي النظام (ليس نفقاً كاملاً للهاتف) وبعض المواقع تحظر IP الخاص بـ Tor. يُتحقق دائماً من IP الجديد.',log:'آخر التغييرات',nextrot:'التغيير التالي بعد',sec:'ثانية',err_install_failed:'فشل تثبيت tor/privoxy. افتح التفاصيل بالأسفل وحاول مجدداً.',detail:'تفاصيل الخطأ (السجل الحقيقي)',err_no_apk:'لم يُعثر على apk داخل Alpine.',err_bootstrap_failed_bridges:'فشل الاتصال بـ Tor حتى عبر الجسور. ربما يحظر مزوّدك Tor — حاول لاحقاً.',err_bootstrap_failed_no_obfs4:'فشل الاتصال المباشر بـ Tor وobfs4 غير متاح للجسور.',err_restart_failed:'توقف Tor وفشلت إعادة التشغيل التلقائية. نُظّف بروكسي النظام.',connectedEv:'اتصل',rotateEv:'تغيّر IP',offEv:'أُطفئ',installEv:'تم التثبيت',bridgeEv:'استُخدم جسر',diedEv:'توقف Tor — إعادة تشغيل تلقائية',healthEv:'فشل فحص الصحة',dataEv:'تغيير بالبيانات',sameip:'بقي IP كما هو بعد كل المحاولات',changed:'تغيّر ✓'},
+en:{title:'IP Changer — Tor network',off:'Off',installing:'Installing from inside the app… no download',starting:'Starting…',bootstrapping:'Connecting to Tor network…',connected:'Connected ✓ IP changed',rotating:'Getting a new IP…',stopping:'Turning off…',error:'Something failed',master:'Turn Tor on',mastersub:'Everything automatic, built into the app: setup, connect, IP rotation — no download needed.',newip:'New IP',retry:'Try again',rot:'Automatic IP rotation',offm:'Off',min:'min',iplbl:'Current exit IP',prev:'Previous',direct:'Your real IP',country:'Country',latency:'Check latency',lastrot:'Last rotation',attempt:'attempt',bridge:'Route',directm:'Direct',sys:'System proxy (Shizuku)',syssub:'For other apps — set automatically when Tor is on.',app:'Claude & OpenCode via Tor',appsub:'From next agent start; sessions are never wiped.',noshizuku:'Shizuku is off — Tor works inside the app only. Start Shizuku for the whole phone.',shizukuok:'Shizuku active ✓ system proxy will be set automatically.',data:'Second method: change IP via mobile data',datasub:'Cycles data off/on until the IP changes (max 5 tries). Connectivity always restored.',databtn:'Change IP via data',cancel:'Stop',warn:'⚠ Tor is slower and uses more data/battery. Some apps ignore the system proxy (this is not a full-device tunnel) and some sites block Tor exit IPs. The new IP is always verified.',log:'Recent changes',nextrot:'Next rotation in',sec:'s',err_install_failed:'Installing tor/privoxy failed. Open the detail below and retry.',detail:'Error detail (real log)',err_no_apk:'apk not found inside Alpine.',err_bootstrap_failed_bridges:'Could not connect to Tor, even via bridges. Your ISP may block Tor — try again later.',err_bootstrap_failed_no_obfs4:'Direct Tor connection failed and obfs4 is unavailable for bridges.',err_restart_failed:'Tor died and auto-restart failed. System proxy was cleared.',connectedEv:'Connected',rotateEv:'IP changed',offEv:'Turned off',installEv:'Installed',bridgeEv:'Bridge used',diedEv:'Tor died — auto-restarting',healthEv:'Health check failed',dataEv:'Data cycle',sameip:'IP stayed the same after all attempts',changed:'Changed ✓'}};
 const t=T[lang];
 document.documentElement.lang=lang;
 document.documentElement.dir=(lang==='en')?'ltr':'rtl';
@@ -867,7 +1272,7 @@ $('syssub').textContent=t.syssub;$('applbl').textContent=t.app;
 $('appsub').textContent=t.appsub;$('datalbl').textContent=t.data;
 $('datasub').textContent=t.datasub;$('databtn').textContent=t.databtn;
 $('datacancel').textContent=t.cancel;$('warn').textContent=t.warn;
-$('loglbl').textContent=t.log;
+$('loglbl').textContent=t.log;$('errdetaillbl').textContent=t.detail;
 let S=null,proxyApplied=false;
 const rotVals=[0,1,5,10,30];
 rotVals.forEach(v=>{const b=document.createElement('button');b.className='pill';
@@ -898,6 +1303,9 @@ function render(s){S=s;
  $('bar').style.width=(s.state==='installing'?s.installPct||0:s.bootstrap||0)+'%';
  const err=s.state==='error'?(t['err_'+s.error]||s.error):'';
  $('err').style.display=err?'block':'none';$('err').textContent=err;
+ const det=(s.state==='error'&&s.errorDetail)?s.errorDetail:'';
+ $('errdetail').style.display=det?'block':'none';
+ if(det)$('errdetailpre').textContent=det;
  $('retry').style.display=err?'block':'none';
  $('newip').disabled=s.state!=='connected';
  $('exitip').textContent=s.exitIp||'—';
@@ -934,7 +1342,7 @@ function mockState(kind){
  if(kind==='connecting')return{...base,enabled:true,state:'bootstrapping',bootstrap:65};
  if(kind==='installing')return{...base,enabled:true,state:'installing',installPct:42};
  if(kind==='connected')return{...base,enabled:true,state:'connected',bootstrap:100,exitIp:'193.32.127.14',prevIp:'185.10.20.30',country:'Netherlands',latencyMs:842,nextRotateAt:base.now+213,lastRotation:{ts:base.now-87,ok:true,old:'185.10.20.30',new:'193.32.127.14',attempts:2,auto:true},log:[{ts:base.now-87,event:'rotate',old:'185.10.20.30',new:'193.32.127.14',ok:true},{ts:base.now-300,event:'connected',old:'185.10.20.30',new:'185.10.20.31',ok:true}]};
- if(kind==='error')return{...base,state:'error',error:'bootstrap_failed_bridges'};
+ if(kind==='error')return{...base,state:'error',error:'install_failed',errorDetail:'bundle: /usr/local/share/cyber/tor-bundle.tar.gz (7542238 bytes)\ntor --version rc=0: Tor version 0.4.9.18.\n== apk attempt 1/3 via https://dl-cdn.alpinelinux.org/alpine ==\nERROR: unable to select packages:\n  tor (no such package):\n    required by: world[tor]\napk rc=1'};
  return base;
 }
 $('master').onclick=()=>{

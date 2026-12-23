@@ -1503,7 +1503,7 @@ public class MainActivity extends Activity {
         // ---- IP Changer card (3.43: Tor, one master switch) ----
         LinearLayout ipCard = accessCard(accessCol, "ic_globe",
                 "گۆڕەری IP — Tor");
-        cardSubtitle(ipCard, "یەک سویچ: Tor لەناو ئەپەکەدا دادەبەزێت، پەیوەست دەبێت و IPـەکەت دەگۆڕێت — هەمووی خۆکارە. IPـی نوێ هەر ٥ خولەک جارێک خۆکار دەگۆڕێت.");
+        cardSubtitle(ipCard, "یەک سویچ: Tor لەناو ئەپەکەدایە (بێ دابەزاندن)، پەیوەست دەبێت و IPـەکەت دەگۆڕێت — هەمووی خۆکارە. IPـی نوێ هەر ٥ خولەک جارێک خۆکار دەگۆڕێت.");
         ipStatusView = monoText();
         ipStatusView.setTextColor(C_MUTED);
         ipStatusView.setTextSize(13);
@@ -1811,12 +1811,12 @@ public class MainActivity extends Activity {
         m.put("\u0626\u06d5\u0646\u062c\u0627\u0645\u06cc \u0645\u06c6\u06b5\u06d5\u062a\u06cc Shizuku: ", new String[]{"\u0646\u062a\u064a\u062c\u0629 \u0625\u0630\u0646 Shizuku: ","Shizuku permission result: "});
         m.put("\u062f\u0627\u0646\u0631\u0627 \u2713 \u0628\u06c6 \u0628\u06cc\u0646\u06cc\u0646 \u0644\u06d5 OpenCode \u0695\u06cc\u0633\u062a\u0627\u0631\u062a \u0628\u06a9\u06d5", new String[]{"\u062a\u0645 \u0627\u0644\u062a\u0639\u064a\u064a\u0646 \u2713 \u0623\u0639\u062f \u062a\u0634\u063a\u064a\u0644 OpenCode \u0644\u0644\u0631\u0624\u064a\u0629","Set \u2713 restart OpenCode to see it"});
         m.put("گۆڕەری IP — Tor", new String[]{"مغيّر IP — Tor","IP Changer — Tor"});
-        m.put("یەک سویچ: Tor لەناو ئەپەکەدا دادەبەزێت، پەیوەست دەبێت و IPـەکەت دەگۆڕێت — هەمووی خۆکارە. IPـی نوێ هەر ٥ خولەک جارێک خۆکار دەگۆڕێت.", new String[]{"مفتاح واحد: ينزّل Tor داخل التطبيق ويتصل ويغيّر IP — كل شيء تلقائي. IP جديد كل ٥ دقائق تلقائياً.","One switch: Tor downloads inside the app, connects and changes your IP — everything automatic. New IP every 5 minutes automatically."});
+        m.put("یەک سویچ: Tor لەناو ئەپەکەدایە (بێ دابەزاندن)، پەیوەست دەبێت و IPـەکەت دەگۆڕێت — هەمووی خۆکارە. IPـی نوێ هەر ٥ خولەک جارێک خۆکار دەگۆڕێت.", new String[]{"مفتاح واحد: Tor داخل التطبيق (بدون تنزيل)، يتصل ويغيّر IP — كل شيء تلقائي. IP جديد كل ٥ دقائق تلقائياً.","One switch: Tor is built into the app (no download), connects and changes your IP — everything automatic. New IP every 5 minutes automatically."});
         m.put("پانێڵی گۆڕەری IP بکەرەوە", new String[]{"افتح لوحة مغيّر IP","Open IP Changer panel"});
         m.put("کوژاوەتەوە — یەک سویچ، هەمووی خۆکارە", new String[]{"مطفأ — مفتاح واحد، كل شيء تلقائي","Off — one switch, everything automatic"});
         m.put("پەیوەستە ✓ IP: ", new String[]{"متصل ✓ IP: ","Connected ✓ IP: "});
         m.put("پەیوەست دەبێت بە Tor… ", new String[]{"جارٍ الاتصال بـ Tor… ","Connecting to Tor… "});
-        m.put("Tor دادەبەزێت… ", new String[]{"جارٍ تنزيل Tor… ","Downloading Tor… "});
+        m.put("Tor دادەمەزرێت… ", new String[]{"جارٍ تثبيت Tor… ","Installing Tor… "});
         m.put("هەڵە — پانێڵەکە بکەرەوە", new String[]{"خطأ — افتح اللوحة","Error — open the panel"});
         m.put("کاردەکات…", new String[]{"جارٍ العمل…","Working…"});
         m.put("Shizuku ناچالاکە — سەرەتا Shizuku داگیرسێنە", new String[]{"Shizuku غير نشط — شغّله أولاً","Shizuku is off — start it first"});
@@ -5970,7 +5970,7 @@ public class MainActivity extends Activity {
     }
 
 
-    // ---------- 3.43 IP Changer (Tor) ----------
+    // ---------- 3.44 IP Changer (Tor, bundled) ----------
     // Panel + engine live in Alpine (ip-changer.py, 127.0.0.1:4110);
     // Java owns only what needs Android: Shizuku system proxy,
     // data-cycle, stale-proxy cleanup, agent routing env.
@@ -6017,8 +6017,47 @@ public class MainActivity extends Activity {
             return new org.json.JSONObject(sb.toString());
         } catch (Exception e) { return null; }
     }
+    // 3.44: tor/privoxy/lyrebird are bundled in the APK
+    // (assets/tor-bundle.tar.gz). Copy the bundle into the Alpine
+    // rootfs so ip-changer.py can extract it locally on first ON —
+    // zero download (3.43 apk download failed on the real phone).
+    // Size-checked, so this is a no-op after the first copy; runs
+    // even if the backend is already up, so an upgraded APK always
+    // delivers its bundle.
+    private void syncTorBundle() {
+        try {
+            File dst = new File(rootfsDir,
+                    "usr/local/share/cyber/tor-bundle.tar.gz");
+            long want = -1;
+            try (android.content.res.AssetFileDescriptor afd =
+                         getAssets().openFd("tor-bundle.tar.gz")) {
+                want = afd.getLength();
+            } catch (Exception ignored) { }
+            if (want > 0 && dst.isFile() && dst.length() == want)
+                return;
+            dst.getParentFile().mkdirs();
+            File tmp = new File(dst.getParentFile(),
+                    "tor-bundle.tar.gz.tmp");
+            try (InputStream in = getAssets().open("tor-bundle.tar.gz");
+                 OutputStream os = new FileOutputStream(tmp)) {
+                copy(in, os);
+            }
+            if (!tmp.renameTo(dst)) {
+                try (InputStream in = new java.io.FileInputStream(tmp);
+                     OutputStream os = new FileOutputStream(dst)) {
+                    copy(in, os);
+                }
+                tmp.delete();
+            }
+            log("IP: tor bundle synced into Alpine ("
+                    + dst.length() + " bytes, no download needed)");
+        } catch (Exception e) {
+            log("IP: tor bundle sync failed: " + e);
+        }
+    }
     private void ensureIpBackend() {
         if (!setupDone) return;
+        syncTorBundle();
         if (httpOkQuick("http://127.0.0.1:" + IP_PORT + "/health")) return;
         synchronized (ipLock) {
             if (httpOkQuick("http://127.0.0.1:" + IP_PORT + "/health"))
@@ -6084,7 +6123,7 @@ public class MainActivity extends Activity {
                             : "bootstrapping".equals(state)
                             ? "پەیوەست دەبێت بە Tor… "
                             : "installing".equals(state)
-                            ? "Tor دادەبەزێت… "
+                            ? "Tor دادەمەزرێت… "
                             : "error".equals(state) ? "هەڵە — پانێڵەکە بکەرەوە"
                             : enabled ? "کاردەکات…"
                             : "کوژاوەتەوە — یەک سویچ، هەمووی خۆکارە";

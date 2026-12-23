@@ -29,6 +29,15 @@ else
   python3 build_rootfs.py
 fi
 
+# v3.44: tor/privoxy/lyrebird bundle MUST be inside the APK
+# (first-use apk download failed on the real phone in 3.43).
+# Rebuild it with: python3 make-tor-bundle.py
+if [ ! -f app/assets/tor-bundle.tar.gz ]; then
+  echo "ERROR: app/assets/tor-bundle.tar.gz missing; run python3 make-tor-bundle.py" >&2
+  exit 1
+fi
+ls -lh app/assets/tor-bundle.tar.gz
+
 # native lib copy of proot (exec-allowed location as belt-and-braces)
 mkdir -p "$OUT/jni/arm64-v8a"
 cp app/assets/host/proot "$OUT/jni/arm64-v8a/libproot.so"
@@ -78,7 +87,7 @@ if [ ! -f "$KS" ]; then
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=OpenCode Linux,C=US"
 fi
-APK="$OUT/cyber-yousf-3.43.apk"
+APK="$OUT/cyber-yousf-3.44.apk"
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --out "$APK" "$OUT/aligned.apk"
 
@@ -91,7 +100,7 @@ ls -lh "$APK"
 sha256sum "$APK"
 python3 - <<'PY'
 import zipfile
-z = zipfile.ZipFile("out/cyber-yousf-3.43.apk")
+z = zipfile.ZipFile("out/cyber-yousf-3.44.apk")
 for i in z.infolist():
     print(i.filename, i.file_size, "stored" if i.compress_type == 0 else "deflated")
 PY
