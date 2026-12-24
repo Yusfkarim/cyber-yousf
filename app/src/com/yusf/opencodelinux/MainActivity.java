@@ -123,46 +123,6 @@ public class MainActivity extends Activity {
     private EditText virtMacInput, jarvisKeyInput;
     private TextView macCurrentView, macStatusView, shizukuStatusView, mtStatusView;
     private TextView authorityStatusView;
-    // 3.43 VPN (all countries)
-    private LinearLayout ipPanel;
-    private WebView ipWebView;
-    private TextView ipStatusView;
-    private Process ipProcess;
-    private final Object ipLock = new Object();
-    private volatile boolean ipProxySetByUs = false;
-    private volatile boolean ipWatchdogRunning = false;
-    private volatile boolean ipStaleChecked = false;
-    private volatile boolean ipRefreshBusy = false;
-    private volatile boolean ipDataCancel = false;
-    // 3.45: backend spawn throttle/backoff + VPN-death transition
-    private volatile long ipLastSpawnMs = 0;
-    private volatile long ipSpawnBackoffMs = 5000;
-    private volatile String lastIpState = "";
-    private volatile int ipBackendDownCount = 0;
-    private volatile long ipDeathHandledMs = 0;
-    // 3.46: routing ACTUALLY applied to each running agent process
-    // (env is fixed at spawn). null = unknown/not running. When
-    // desired (VPN connected + appInternal) != applied,
-    // refreshIpStatus re-routes automatically: restart that agent
-    // with the right env, sessions on disk preserved. 3.45 phone
-    // bug: panel exit rotated while OpenCode shell curl still
-    // returned the real IP, because agents kept pre-VPN direct
-    // env under a "next start" rule. No next-start anymore.
-    private volatile Boolean ocVpnRouted = null;
-    private volatile Boolean fccVpnRouted = null;
-    private volatile Boolean jarvisVpnRouted = null;
-    private volatile Boolean termVpnRouted = null;
-    private volatile Boolean shellTermVpnRouted = null;
-    private volatile boolean ipRerouteBusy = false;
-    private volatile long ipRerouteLastMs = 0;
-    private volatile boolean ipBypassWarned = false;
-    private volatile boolean ipStaleBusy = false;
-    private volatile long ipBypassFixMs = 0;
-    private volatile long vpnProxyAliveCacheMs = 0;
-    private volatile boolean vpnProxyAliveCacheVal = false;
-    private volatile long opencodeStartMs = 0;
-    private volatile boolean opencodeStarting = false;
-    private volatile boolean ipDataRunning = false;
     private EditText mtTokenInput;
     private ScrollView promptScroll;
     private EditText promptInput;
@@ -207,8 +167,6 @@ public class MainActivity extends Activity {
     private static final int FCC_PORT = 8082;
     private static final int CLAUDE_TERM_PORT = 4099;
     private static final int CLAUDE_CHAT_PORT = 4100; // v3.15 RTL chat UI
-    private static final int IP_PORT = 4110; // 3.43 VPN panel/API
-    private static final int VPN_HTTP_PORT = 10809; // 3.43 VPN HTTP proxy
     private final java.util.List<Button> tabButtons = new ArrayList<>();
     private LinearLayout jarvisKeysList;
     private final Object jarvisLock = new Object();
@@ -452,9 +410,6 @@ public class MainActivity extends Activity {
                 try {
                     if (!setupDone) continue;
                     startKeepAlive();
-                    ensureIpBackend();
-                    checkStaleIpProxy();
-                    refreshIpStatus();
                     if (modeIncludesOpenCode()
                             && !httpOkQuick("http://127.0.0.1:" + PORT
                                     + "/global/health")) {
@@ -463,7 +418,6 @@ public class MainActivity extends Activity {
                             ocFails = 0;
                             log("supervisor: OpenCode dead, restarting");
                             opencodeProcess = null;
-                            opencodeStartMs = 0;
                             startOpenCode();
                         }
                     } else ocFails = 0;
@@ -1078,60 +1032,6 @@ public class MainActivity extends Activity {
         claudePanel.setVisibility(View.GONE);
         frame.addView(claudePanel);
 
-        // ---- VPN panel (3.47): WebView over vpn-manager.py ----
-        ipPanel = new LinearLayout(this);
-        ipPanel.setOrientation(LinearLayout.VERTICAL);
-        ipPanel.setBackgroundColor(Color.rgb(23, 20, 18));
-        ipWebView = new WebView(this);
-        WebSettings ipws = ipWebView.getSettings();
-        ipws.setJavaScriptEnabled(true);
-        ipws.setDomStorageEnabled(true);
-        ipWebView.setBackgroundColor(Color.rgb(23, 20, 18));
-        ipWebView.addJavascriptInterface(new Object() {
-            @JavascriptInterface
-            public String getLang() { return appLang; }
-            @JavascriptInterface
-            public String getPrefs() {
-                try {
-                    org.json.JSONObject o = new org.json.JSONObject();
-                    o.put("shizuku", shizukuReady());
-                    android.content.SharedPreferences sp =
-                            getSharedPreferences("cyber", MODE_PRIVATE);
-                    o.put("appInternal",
-                            sp.getBoolean("ipAppInternal", true));
-                    return o.toString();
-                } catch (Exception e) { return "{}"; }
-            }
-            @JavascriptInterface
-            public void startVpn() { requestVpn(); }
-            @JavascriptInterface
-            public void stopVpn() { stopVpnService(); }
-            @JavascriptInterface
-            public boolean vpnRunning() {
-                return PhoneVpnService.running;
-            }
-            @JavascriptInterface
-            public void setAppInternal(boolean on) {
-                getSharedPreferences("cyber", MODE_PRIVATE).edit()
-                        .putBoolean("ipAppInternal", on).apply();
-                log("VPN: agent routing via VPN " + (on ? "on" : "off")
-                        + " (3.46: applied immediately, agents "
-                        + "re-routed automatically)");
-                ipToggleSoon();
-            }
-            @JavascriptInterface
-            public void notifyToggle() { ipToggleSoon(); }
-            @JavascriptInterface
-            public void closePanel() {
-                ui.post(() -> show(accessScroll));
-            }
-        }, "IpBridge");
-        ipWebView.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        ipPanel.addView(ipWebView);
-        ipPanel.setVisibility(View.GONE);
-        frame.addView(ipPanel);
-
         logView = monoText();
         logView.setTextIsSelectable(true);
         String crashLog = readCrashLog();
@@ -1533,21 +1433,6 @@ public class MainActivity extends Activity {
         btnIcon(claudeTermBtn2, "ic_terminal", 18, C_ACCENT);
         cardSubtitle(modeCard, "یەکەم جار Claude: پاکێجەکە (245 MB) بەخۆکار دادەبەزێت — ئەگەر پچڕا لەو شوێنەوە بەردەوام دەبێت و بە SHA-256 دەپشکنرێت، پاشان دەردەهێنرێت. Jarvis بەخۆکار لە کلیله‌کانی خۆت ڕێکدەخرێت (gpt-6.1-sol)؛ تەنها چاوەڕێ بکە تا FCC ئامادە دەبێت، پاشان لە Claude بپرسە.");
 
-        // ---- VPN card (3.47: all countries, hundreds of servers) ----
-        LinearLayout ipCard = accessCard(accessCol, "ic_globe",
-                "VPN — هەموو وڵاتەکان، سەدان سێرڤەر");
-        cardSubtitle(ipCard, "یەک سویچ: VPNـی ڕاستەقینە، سەدان سێرڤەری بەلاش لە هەموو وڵاتەکان، دانەدانە تاقی دەکرێنەوە و خێراترینە کارکەرەکە خۆکار هەڵدەبژێردرێت. هەر ٥ خولەک سێرڤەرەکە خۆکار دەگۆڕێت و هەموو ئەپەکانت بە VPNدا دەڕۆن و کاردەکەن.");
-        ipStatusView = monoText();
-        ipStatusView.setTextColor(C_MUTED);
-        ipStatusView.setTextSize(13);
-        ipStatusView.setPadding(0, dp(8), 0, 0);
-        ipStatusView.setTextIsSelectable(true);
-        ipStatusView.setText("کوژاوەتەوە — یەک سویچ، هەمووی خۆکارە");
-        ipCard.addView(ipStatusView);
-        Button ipOpenBtn = styledButton(ipCard,
-                "پانێڵی VPN بکەرەوە — وڵاتەکان و سێرڤەرەکان", true, v -> openIpPanel());
-        btnIcon(ipOpenBtn, "ic_globe", 18, C_ON_GREEN);
-
         // ---- MAC card ----
         LinearLayout macCard = accessCard(accessCol, "ic_network", "\u0646\u0627\u0648\u0646\u06cc\u0634\u0627\u0646\u06cc MAC");
         TextView macNowLabel = new TextView(this);
@@ -1843,22 +1728,6 @@ public class MainActivity extends Activity {
         m.put("MAC \u0647\u06d5\u06b5\u06d5\u06cc\u06d5 \u2014 \u0646\u0645\u0648\u0648\u0646\u06d5 02:11:22:33:44:55", new String[]{"MAC \u063a\u064a\u0631 \u0635\u0627\u0644\u062d \u2014 \u0645\u062b\u0627\u0644 02:11:22:33:44:55","Invalid MAC \u2014 e.g. 02:11:22:33:44:55"});
         m.put("\u0626\u06d5\u0646\u062c\u0627\u0645\u06cc \u0645\u06c6\u06b5\u06d5\u062a\u06cc Shizuku: ", new String[]{"\u0646\u062a\u064a\u062c\u0629 \u0625\u0630\u0646 Shizuku: ","Shizuku permission result: "});
         m.put("\u062f\u0627\u0646\u0631\u0627 \u2713 \u0628\u06c6 \u0628\u06cc\u0646\u06cc\u0646 \u0644\u06d5 OpenCode \u0695\u06cc\u0633\u062a\u0627\u0631\u062a \u0628\u06a9\u06d5", new String[]{"\u062a\u0645 \u0627\u0644\u062a\u0639\u064a\u064a\u0646 \u2713 \u0623\u0639\u062f \u062a\u0634\u063a\u064a\u0644 OpenCode \u0644\u0644\u0631\u0624\u064a\u0629","Set \u2713 restart OpenCode to see it"});
-        m.put("VPN — هەموو وڵاتەکان، سەدان سێرڤەر", new String[]{"VPN — كل الدول، مئات الخوادم","VPN — all countries, hundreds of servers"});
-        m.put("یەک سویچ: VPNـی ڕاستەقینە، سەدان سێرڤەری بەلاش لە هەموو وڵاتەکان، دانەدانە تاقی دەکرێنەوە و خێراترینە کارکەرەکە خۆکار هەڵدەبژێردرێت. هەر ٥ خولەک سێرڤەرەکە خۆکار دەگۆڕێت و هەموو ئەپەکانت بە VPNدا دەڕۆن و کاردەکەن.", new String[]{"مفتاح واحد: VPN حقيقي، مئات الخوادم المجانية من كل الدول تُختبر واحداً واحداً ويُختار الأسرع العامل تلقائياً. يتغير الخادم كل ٥ دقائق وكل تطبيقاتك تمر عبر VPN وتعمل.","One switch: real VPN, hundreds of free servers from all countries, each tested one by one, fastest working picked automatically. Server changes every 5 minutes; all your apps go through the VPN and keep working."});
-        m.put("پانێڵی VPN بکەرەوە — وڵاتەکان و سێرڤەرەکان", new String[]{"افتح لوحة VPN — الدول والخوادم","Open VPN panel — countries and servers"});
-        m.put("کوژاوەتەوە — یەک سویچ، هەمووی خۆکارە", new String[]{"مطفأ — مفتاح واحد، كل شيء تلقائي","Off — one switch, everything automatic"});
-        m.put("پەیوەستە ✓ IP: ", new String[]{"متصل ✓ IP: ","Connected ✓ IP: "});
-        m.put("پەیوەست دەبێت بە VPN… ", new String[]{"جارٍ الاتصال بـ VPN… ","Connecting to VPN… "});
-        m.put("سێرڤەر دەگۆڕێت… ", new String[]{"جارٍ تغيير الخادم… ","Changing server… "});
-        m.put("هەڵە — پانێڵەکە بکەرەوە", new String[]{"خطأ — افتح اللوحة","Error — open the panel"});
-        m.put("کاردەکات…", new String[]{"جارٍ العمل…","Working…"});
-        m.put("Shizuku ناچالاکە — سەرەتا Shizuku داگیرسێنە", new String[]{"Shizuku غير نشط — شغّله أولاً","Shizuku is off — start it first"});
-        m.put("IPـی ئێستا: ", new String[]{"IP الحالي: ","Current IP: "});
-        m.put("هەوڵ", new String[]{"محاولة","attempt"});
-        m.put("گۆڕا ✓ ", new String[]{"تغيّر ✓ ","Changed ✓ "});
-        m.put("وەستێنرا — پەیوەندی گەڕایەوە", new String[]{"أُوقف — عاد الاتصال","Stopped — connectivity restored"});
-        m.put("IP نەگۆڕا دوای ٥ هەوڵ — ڕەنگە کۆمپانیاکەت هەمان IP بداتەوە", new String[]{"لم يتغيّر IP بعد ٥ محاولات — ربما يعيد المزوّد نفس IP","IP did not change after 5 tries — your carrier may reassign the same IP"});
-        m.put("هەڵە: ", new String[]{"خطأ: ","Error: "});
     }
     private String tr(String s) {
         if (s == null || "ku".equals(appLang)) return s;
@@ -1878,11 +1747,6 @@ public class MainActivity extends Activity {
         applyAppLanguage(rootView);
         updateLangUi();
         refreshAccess();
-        refreshIpStatus();
-        if (ipWebView != null && ipWebView.getUrl() != null
-                && ipWebView.getUrl().contains(":" + IP_PORT))
-            ipWebView.loadUrl("http://127.0.0.1:" + IP_PORT
-                    + "/?lang=" + code);
         // v3.18: Claude chat dialogs (revert/stop) follow app language
         if (claudeWebView != null && claudeWebView.getUrl() != null
                 && claudeWebView.getUrl().contains(":" + CLAUDE_CHAT_PORT))
@@ -1911,7 +1775,7 @@ public class MainActivity extends Activity {
             Object tag = e.getTag();
             if (!(tag instanceof String)) { tag = String.valueOf(e.getHint()); e.setTag(tag); }
             e.setHint(tr((String) tag));
-        } else if (v instanceof TextView && v != headerLangBtn && v != macCurrentView && v != ipStatusView) {
+        } else if (v instanceof TextView && v != headerLangBtn && v != macCurrentView) {
             TextView t = (TextView) v;
             boolean dynamic = t == statusView || t == accessView || t == shizukuStatusView || t == macStatusView || t == promptStatusView
                     || t == claudePromptStatusView || t == agentModeStatusView || t == claudeStatusView
@@ -1953,8 +1817,6 @@ public class MainActivity extends Activity {
                     ? View.VISIBLE : View.GONE);
         if (claudePanel != null)
             claudePanel.setVisibility(v == claudePanel ? View.VISIBLE : View.GONE);
-        if (ipPanel != null)
-            ipPanel.setVisibility(v == ipPanel ? View.VISIBLE : View.GONE);
         logPanel.setVisibility(v == logPanel ? View.VISIBLE : View.GONE);
         termPanel.setVisibility(v == termPanel ? View.VISIBLE : View.GONE);
         if (accessScroll != null) {
@@ -1967,7 +1829,7 @@ public class MainActivity extends Activity {
         highlightTab(v == webView ? tabButtons.get(0)
                 : v == claudePanel ? tabButtons.get(1)
                 : v == logPanel ? tabButtons.get(2)
-                : (v == accessScroll || v == ipPanel) ? tabButtons.get(3)
+                : v == accessScroll ? tabButtons.get(3)
                 : v == promptScroll ? tabButtons.get(4) : null);
     }
 
@@ -2066,8 +1928,9 @@ public class MainActivity extends Activity {
             while (!destroyed && System.currentTimeMillis() < deadline) {
                 if (gen != (claude ? claudeLoadGen : opencodeLoadGen)) return;
                 try {
-                    HttpURLConnection c = localConn(
-                            "http://127.0.0.1:" + port + healthPath);
+                    HttpURLConnection c = (HttpURLConnection) new URL(
+                            "http://127.0.0.1:" + port + healthPath)
+                            .openConnection();
                     c.setConnectTimeout(1500);
                     c.setReadTimeout(1500);
                     int code = c.getResponseCode();
@@ -2701,7 +2564,8 @@ public class MainActivity extends Activity {
         for (int idx : order) {
             java.net.HttpURLConnection c = null;
             try {
-                c = extConn("https://jarvisai.to/v1/models");
+                c = (java.net.HttpURLConnection) new java.net.URL(
+                        "https://jarvisai.to/v1/models").openConnection();
                 c.setConnectTimeout(8000);
                 c.setReadTimeout(12000);
                 c.setRequestProperty("User-Agent",
@@ -2898,14 +2762,12 @@ public class MainActivity extends Activity {
             // v1.8: Jarvis adapter runs DIRECT, never via proxychains/free
             // proxy: proxychains tcp_read_time_out + unstable free proxies
             // reset the long Responses stream (ECONNRESET in OpenCode).
-            jarvisVpnRouted = ipRoutingLive();
             jarvisProcess = prootBuilder("/bin/sh", "-c",
-                    "exec " + ipStripPrefix()
+                    "exec env -u all_proxy -u ALL_PROXY -u http_proxy -u https_proxy "
+                    + "-u HTTP_PROXY -u HTTPS_PROXY -u CYBER_PROXY "
                     + "python3 /usr/local/bin/jarvis-adapter").start();
             pumpOutput(jarvisProcess, false);
-            log("Jarvis adapter starting on 127.0.0.1:4098 (Responses conversion, "
-                    + (Boolean.TRUE.equals(jarvisVpnRouted)
-                       ? "via VPN" : "direct") + ").");
+            log("Jarvis adapter starting on 127.0.0.1:4098 (Responses conversion, direct/no proxy).");
         } catch (Exception e) {
             log("Jarvis adapter failed: " + e);
         }
@@ -3218,34 +3080,6 @@ public class MainActivity extends Activity {
                     try (OutputStream os = new FileOutputStream(agents, true)) {
                         os.write(extra.getBytes(StandardCharsets.UTF_8));
                     }
-                }
-                if (agents.exists() && !readText(agents).contains("cyber-v347-vpn")) {
-                    String extra = "\n<!-- cyber-v347-vpn -->\n"
-                            + "VPN/IP (v3.47, SUPERSEDES all VPN notes - VPN was removed): real VPN is in Access, hundreds of free servers, all countries. "
-                            + "When VPN is ON, ALL traffic (all apps via TUN; your model API, bash and phone-shell via local proxy env) "
-                            + "goes via the chosen VPN server automatically; "
-                            + "proxy env is injected for you. Do NOT unset http_proxy/https_proxy/all_proxy, "
-                            + "do NOT use --noproxy or env -u, and never claim the connection is direct while "
-                            + "VPN is on. To check the current public IP just run: curl -s https://api.ipify.org "
-                            + "(normal shell or phone shell) - it returns the VPN exit IP when VPN is on, the "
-                            + "real IP when off. Only if the user explicitly asks for the real/direct IP may you "
-                            + "bypass, and then label that result clearly as DIRECT/real. Localhost 127.0.0.1 is "
-                            + "always direct. It IS a full-device VPN tunnel for other apps. Free servers "
-                            + "have unknown owners: HTTPS ok, no banking/passwords through them.\n";
-                    try (OutputStream os = new FileOutputStream(agents, true)) {
-                        os.write(extra.getBytes(StandardCharsets.UTF_8));
-                    }
-                    try {
-                        File gdir = new File(rootfsDir, "root/.config/opencode");
-                        gdir.mkdirs();
-                        File gag = new File(gdir, "AGENTS.md");
-                        String cur = gag.exists() ? readText(gag) : "";
-                        if (!cur.contains("cyber-v347-vpn")) {
-                            try (OutputStream os = new FileOutputStream(gag, true)) {
-                                os.write(extra.getBytes(StandardCharsets.UTF_8));
-                            }
-                        }
-                    } catch (Exception ignored2) { }
                 }
                 if (agents.exists() && !readText(agents).contains("cyber-v29")) {
                     String extra = "\n<!-- cyber-v29 -->\n"
@@ -3733,30 +3567,8 @@ public class MainActivity extends Activity {
         String[] netidCfg = readNetidConfig();
         env.put("CYBER_VIRTUAL_IP", netidCfg[0]);
         env.put("CYBER_VIRTUAL_MAC", netidCfg[1]);
-        // v2.2: direct by default. 3.46: when the VPN
-        // master switch + routing toggle are ON, agents get the
-        // VPN local VPN proxy env IMMEDIATELY (running agents are
-        // re-routed by refreshIpStatus; sessions never wiped).
-        // Localhost always bypasses via no_proxy.
-        // 3.45: localhost bypass in EVERY agent env, VPN or not, so
-        // OpenCode/FCC/chat local endpoints never enter VPN.
-        env.put("no_proxy", "127.0.0.1,localhost");
-        env.put("NO_PROXY", "127.0.0.1,localhost");
-        if (ipRoutingLive()) {
-            String px = "http://127.0.0.1:" + VPN_HTTP_PORT;
-            env.put("http_proxy", px); env.put("https_proxy", px);
-            env.put("HTTP_PROXY", px); env.put("HTTPS_PROXY", px);
-            // 3.46: SOCKS for all_proxy tools (curl/wget), remote
-            // DNS via VPN (socks5h), no local DNS leak.
-            env.put("all_proxy", "socks5h://127.0.0.1:10808");
-            env.put("ALL_PROXY", "socks5h://127.0.0.1:10808");
-        } else if (ipRoutingOn()) {
-            // VPN wanted but local VPN proxy dead: direct env, never hang
-            // Claude/OpenCode on a dead proxy. Backend supervisor
-            // restarts VPN; next agent start picks VPN up again.
-            log("IP: local VPN proxy dead, agent starts direct "
-                    + "(VPN نەگەڕایەوە، ڕاستەوخۆ بەردەوامە)");
-        }
+        // v2.2: proxy removed. OpenCode/shells always connect DIRECT;
+        // a saved proxy from older versions is never put in the env.
         env.put("TMPDIR", "/tmp");
         env.put("LD_LIBRARY_PATH", hostDir.getAbsolutePath());
         env.put("PROOT_TMP_DIR", tmpDir.getAbsolutePath());
@@ -3839,41 +3651,10 @@ public class MainActivity extends Activity {
         }, toTerminal ? "term-out" : "opencode-out").start();
     }
 
-    private HttpURLConnection localConn(String url)
-            throws Exception {
-        // 3.45: localhost always direct, never via VPN/system proxy.
-        if (url.contains("127.0.0.1") || url.contains("localhost"))
-            return (HttpURLConnection) new URL(url)
-                    .openConnection(java.net.Proxy.NO_PROXY);
-        return extConn(url);
-    }
-    // 3.46: Java-side external HTTP (Jarvis model fetch, Claude
-    // bundle download) must also go via VPN when routing is live;
-    // Android default does not use our local proxy, so
-    // with Shizuku off these leaked the real IP. VPN off/dead:
-    // explicit direct, never hang on a dead proxy.
-    private HttpURLConnection extConn(String url) throws IOException {
-        if (ipRoutingLive()) {
-            java.net.Proxy px = new java.net.Proxy(
-                    java.net.Proxy.Type.HTTP,
-                    new java.net.InetSocketAddress(
-                            "127.0.0.1", VPN_HTTP_PORT));
-            return (HttpURLConnection) new URL(url)
-                    .openConnection(px);
-        }
-        return (HttpURLConnection) new URL(url)
-                .openConnection(java.net.Proxy.NO_PROXY);
-    }
-    private boolean portOpen(int port, int timeoutMs) {
-        try (java.net.Socket sk = new java.net.Socket()) {
-            sk.connect(new java.net.InetSocketAddress(
-                    "127.0.0.1", port), timeoutMs);
-            return true;
-        } catch (Exception e) { return false; }
-    }
     private boolean httpOkQuick(String url) {
         try {
-            HttpURLConnection c = localConn(url);
+            HttpURLConnection c = (HttpURLConnection)
+                    new URL(url).openConnection();
             c.setConnectTimeout(700);
             c.setReadTimeout(700);
             int code = c.getResponseCode();
@@ -3894,92 +3675,29 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             log("foreground service failed: " + e);
         }
-        if (opencodeStarting) {
-            loadOpenCodeWhenReady();
-            return;
-        }
-        opencodeStarting = true;
-        new Thread(() -> {
-            try {
-                status("سێرڤەری OpenCode دەست پێ دەکات لەسەر 127.0.0.1:"
-                        + PORT + "…");
-                clearStaleProxyBeforeAgents();
-                // Healthy server (ours or Claude-bridge headless):
-                // reuse it, sessions untouched. Localhost health is
-                // direct (NO_PROXY), never through VPN/local VPN proxy.
-                if (httpOkQuick("http://127.0.0.1:" + PORT
-                        + "/global/health")) {
-                    log("OpenCode already running on 127.0.0.1:"
-                            + PORT + "; reusing it.");
-                    loadOpenCodeWhenReady();
-                    return;
-                }
-                boolean oursAlive = opencodeProcess != null
-                        && processExit(opencodeProcess) == null;
-                long ageMs = System.currentTimeMillis()
-                        - opencodeStartMs;
-                if (oursAlive && ageMs < 180000) {
-                    // Still booting on a slow phone: spawning a
-                    // second server was the 3.44 ServeError /
-                    // Address-in-use loop. Just wait for this one.
-                    log("OpenCode still starting (" + ageMs / 1000
-                            + "s), not spawning a duplicate.");
-                    loadOpenCodeWhenReady();
-                    waitForServer();
-                    return;
-                }
-                if (oursAlive || portOpen(PORT, 400)) {
-                    // Hung/stale server holding 4096 (previous
-                    // version orphan): kill only opencode serve,
-                    // wait for the port, then start clean. Session
-                    // data on disk is never wiped.
-                    log("OpenCode stale/hung on " + PORT
-                            + ", restarting it cleanly "
-                            + "(sessions preserved).");
-                    if (opencodeProcess != null) {
-                        destroyProcess(opencodeProcess);
-                        opencodeProcess = null;
-                    }
-                    try {
-                        Process kp = prootBuilder("/bin/sh", "-c",
-                                "pkill -9 -f [o]pencode.serve; true")
-                                .start();
-                        pumpOutput(kp, false, "opencode-cleanup: ");
-                    } catch (Exception ignored) { }
-                    long deadline = System.currentTimeMillis() + 8000;
-                    while (portOpen(PORT, 300)
-                            && System.currentTimeMillis() < deadline) {
-                        try { Thread.sleep(300); }
-                        catch (InterruptedException e) { return; }
-                    }
-                    if (httpOkQuick("http://127.0.0.1:" + PORT
-                            + "/global/health")) {
-                        loadOpenCodeWhenReady();
-                        return;
-                    }
-                }
-                log("Starting: proot -0 opencode serve --port " + PORT
-                        + " --hostname 127.0.0.1");
-                // Localhost bind only. OPENCODE_SERVER_PASSWORD is
-                // intentionally not set: a password would break
-                // the WebView/bridge clients; the server is not
-                // exposed beyond 127.0.0.1.
-                opencodeStartMs = System.currentTimeMillis();
-                ocVpnRouted = ipRoutingLive();
-                opencodeProcess = prootBuilder("/bin/sh", "-c",
-                        "exec " + ipStripPrefix()
-                        + "opencode serve --port " + PORT
-                        + " --hostname 127.0.0.1").start();
-                pumpOutput(opencodeProcess, false);
+        try {
+            status("\u0633\u06ce\u0631\u06a4\u06d5\u0631\u06cc OpenCode \u062f\u06d5\u0633\u062a \u067e\u06ce \u062f\u06d5\u06a9\u0627\u062a \u0644\u06d5\u0633\u06d5\u0631 127.0.0.1:" + PORT + "…");
+            // v3.16: the Claude chat bridge may already have started
+            // OpenCode headless (Claude-only mode, free models). Reuse it
+            // instead of spawning a second server on the same port.
+            if (httpOkQuick("http://127.0.0.1:" + PORT + "/global/health")) {
+                log("OpenCode already running on 127.0.0.1:" + PORT
+                        + " (bridge headless); reusing it.");
                 loadOpenCodeWhenReady();
-                waitForServer();
-            } catch (Exception e) {
-                status("OpenCode دەستی پێ نەکرد — لۆگ ببینە.");
-                log("ERROR starting opencode: " + e);
-            } finally {
-                opencodeStarting = false;
+                return;
             }
-        }, "opencode-start").start();
+            log("Starting: proot -0 opencode serve --port " + PORT + " --hostname 127.0.0.1");
+            opencodeProcess = prootBuilder("/bin/sh", "-c",
+                    "exec env -u CYBER_PROXY -u all_proxy -u ALL_PROXY -u http_proxy"
+                    + " -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY"
+                    + " opencode serve --port " + PORT + " --hostname 127.0.0.1").start();
+            pumpOutput(opencodeProcess, false);
+            loadOpenCodeWhenReady();
+            waitForServer();
+        } catch (Exception e) {
+            status("OpenCode \u062f\u06d5\u0633\u062a\u06cc \u067e\u06ce \u0646\u06d5\u06a9\u0631\u062f \u2014 \u0644\u06c6\u06af \u0628\u0628\u06cc\u0646\u06d5.");
+            log("ERROR starting opencode: " + e);
+        }
     }
 
     private void waitForServer() {
@@ -3987,8 +3705,8 @@ public class MainActivity extends Activity {
             long deadline = System.currentTimeMillis() + 180000;
             while (!destroyed && System.currentTimeMillis() < deadline) {
                 try {
-                    HttpURLConnection c = localConn(
-                            "http://127.0.0.1:" + PORT + "/");
+                    HttpURLConnection c = (HttpURLConnection)
+                            new URL("http://127.0.0.1:" + PORT + "/").openConnection();
                     c.setConnectTimeout(2000);
                     c.setReadTimeout(2000);
                     int code = c.getResponseCode();
@@ -4040,7 +3758,6 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            shellTermVpnRouted = ipRoutingLive();
             termProcess = prootBuilder("/bin/sh", "-l").start();
             termStdin = termProcess.getOutputStream();
             pumpOutput(termProcess, true);
@@ -4617,9 +4334,12 @@ public class MainActivity extends Activity {
                     startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"));
                     break;
                 case "vpn": {
-                    requestVpn();
-                    accessLog("VPN: consent + TUN service "
-                            + "(panel in Access controls servers).");
+                    Intent prep = android.net.VpnService.prepare(this);
+                    if (prep != null) startActivity(prep);
+                    else {
+                        startService(new Intent(this, PhoneVpnService.class));
+                        accessLog("VPN stub started (local TUN, no routes).");
+                    }
                     break;
                 }
                 case "authority-check":
@@ -4889,27 +4609,8 @@ public class MainActivity extends Activity {
         return appShellTimeout(su + " -c " + quoted, 60);
     }
 
-    // 3.46: phone-shell commands run on the Android HOST, outside
-    // the Alpine env, and the Android system proxy setting does
-    // not affect shell curl/wget. That is exactly how the 3.45
-    // phone check leaked the real IP. Inject the VPN proxy env
-    // into every host shell command while VPN routing is live;
-    // localhost bypasses via no_proxy. VPN off/dead: no prefix,
-    // direct, never hang on a dead proxy.
-    private String hostShellProxyPrefix() {
-        if (!ipRoutingLive()) return "";
-        String px = "http://127.0.0.1:" + VPN_HTTP_PORT;
-        return "export http_proxy=" + px + " https_proxy=" + px
-                + " HTTP_PROXY=" + px + " HTTPS_PROXY=" + px
-                + " all_proxy=socks5h://127.0.0.1:10808"
-                + " ALL_PROXY=socks5h://127.0.0.1:10808"
-                + " no_proxy=127.0.0.1,localhost"
-                + " NO_PROXY=127.0.0.1,localhost; ";
-    }
-
     /** Host shell order: root (if granted) > Shizuku > app uid. */
     public String hostShell(String cmd, boolean preferShizuku) {
-        cmd = hostShellProxyPrefix() + cmd;
         if (preferShizuku) {
             try {
                 String r = rootShell(cmd);
@@ -5215,7 +4916,8 @@ public class MainActivity extends Activity {
     }
     private void downloadClaudeBundleOnce(String url, File part, long have)
             throws IOException {
-        HttpURLConnection c = extConn(url);
+        HttpURLConnection c =
+                (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(20000);
         c.setReadTimeout(60000);
         c.setRequestProperty("Accept-Encoding", "identity");
@@ -5351,7 +5053,7 @@ public class MainActivity extends Activity {
         long deadline = System.currentTimeMillis() + seconds * 1000L;
         while (!destroyed && System.currentTimeMillis() < deadline) {
             try {
-                HttpURLConnection c = localConn(url);
+                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
                 c.setConnectTimeout(2000);
                 c.setReadTimeout(2000);
                 int code = c.getResponseCode();
@@ -5378,7 +5080,7 @@ public class MainActivity extends Activity {
     }
     private boolean httpOkOnce(String url, int timeoutMs) {
         try {
-            HttpURLConnection c = localConn(url);
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(timeoutMs);
             c.setReadTimeout(timeoutMs);
             int code = c.getResponseCode();
@@ -5650,7 +5352,6 @@ public class MainActivity extends Activity {
                             + ") چاوەڕێ بکە، لەسەر مۆبایل چەند خولەکێک دەخایەنێت.");
                     Process p = null;
                     try {
-                        fccVpnRouted = ipRoutingLive();
                         p = prootBuilder("/bin/sh", "-c",
                                 "exec fcc-server").start();
                         fccProcess = p;
@@ -5783,7 +5484,6 @@ public class MainActivity extends Activity {
         claudeStarting = true;
         new Thread(() -> {
             try {
-                clearStaleProxyBeforeAgents();
                 setClaudeStatusRaw("Claude دەست پێ دەکات… چاوەڕێ بکە.");
                 ui.post(() -> {
                     if (claudePendingUrl == null
@@ -5810,7 +5510,6 @@ public class MainActivity extends Activity {
                         || processExit(claudeTermProcess) != null) {
                     log("Starting Claude terminal (ttyd) on 127.0.0.1:"
                             + CLAUDE_TERM_PORT + " …");
-                    termVpnRouted = ipRoutingLive();
                     claudeTermProcess = prootBuilder("/bin/sh", "-c",
                             "exec cyber-claude-term").start();
                     pumpOutput(claudeTermProcess, false);
@@ -6026,25 +5725,6 @@ public class MainActivity extends Activity {
                     }
                 }
             }
-            String extra347 = "\n<!-- cyber-v347-vpn -->\n"
-                    + "VPN/IP (v3.47, VPN removed): real VPN is in Access. When VPN is ON and the "
-                    + "ALL your traffic (model API via FCC, "
-                    + "bash curl/wget, phone-shell curl/wget) goes via the VPN server automatically; proxy env "
-                    + "is injected for you. Do NOT unset http_proxy/https_proxy/all_proxy, do NOT use "
-                    + "--noproxy or env -u, and never claim the connection is direct while VPN is on. "
-                    + "To check the current public IP just run: curl -s https://api.ipify.org - it "
-                    + "returns the VPN exit IP when VPN is on, the real IP when off. Only if the user "
-                    + "explicitly asks for the real/direct IP may you bypass, labelled clearly as "
-                    + "DIRECT/real. Localhost 127.0.0.1 is always direct. Other apps go through the "
-                    + "VPN TUN. Free servers have unknown owners: HTTPS ok, no banking/passwords.\n";
-            for (File f : targets) {
-                String cur = f.exists() ? readText(f) : "";
-                if (!cur.contains("cyber-v347-vpn")) {
-                    try (OutputStream os = new FileOutputStream(f, true)) {
-                        os.write(extra347.getBytes(StandardCharsets.UTF_8));
-                    }
-                }
-            }
             ensureClaudeConfig();
             syncClaudePromptFiles(claudeCustomPrompt());
         } catch (Exception e) {
@@ -6168,630 +5848,13 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (ipPanel != null && ipPanel.getVisibility() == View.VISIBLE)
-            show(accessScroll);
-        else if (webView.getVisibility() == View.VISIBLE && webView.canGoBack()) webView.goBack();
+        if (webView.getVisibility() == View.VISIBLE && webView.canGoBack()) webView.goBack();
         else if (claudePanel != null && claudePanel.getVisibility() == View.VISIBLE
                 && claudeWebView != null && claudeWebView.canGoBack())
             claudeWebView.goBack();
         else super.onBackPressed();
     }
 
-
-    // ---------- 3.47 VPN (VPN removed, hundreds of free servers) ----------
-    // Panel + engine live in Alpine (vpn-manager.py, 127.0.0.1:4110);
-    // Java owns only what needs Android: VpnService TUN (hev),
-    // stale-proxy cleanup, agent routing env.
-
-    // 3.47: real VPN consent (Android-required one tap) + TUN service.
-    private void requestVpn() {
-        ui.post(() -> {
-            try {
-                Intent prep = android.net.VpnService.prepare(this);
-                if (prep != null) {
-                    startActivityForResult(prep, 4711);
-                } else {
-                    startVpnService();
-                }
-            } catch (Exception e) {
-                log("VPN consent: " + e);
-            }
-        });
-    }
-    private void startVpnService() {
-        try {
-            Intent i = new Intent(this, PhoneVpnService.class);
-            if (android.os.Build.VERSION.SDK_INT >= 26)
-                startForegroundService(i);
-            else
-                startService(i);
-            log("VPN TUN service starting (hev tun2socks -> "
-                    + "127.0.0.1:10808 -> chosen server)");
-        } catch (Exception e) {
-            log("VPN start: " + e);
-        }
-    }
-    private void stopVpnService() {
-        try {
-            Intent i = new Intent(this, PhoneVpnService.class);
-            i.setAction("stop");
-            startService(i);
-        } catch (Exception ignored) { }
-    }
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode,
-                                    Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == 4711) {
-            if (resultCode == RESULT_OK) {
-                startVpnService();
-                ipToggleSoon();
-            } else {
-                status("ڕەزامەندی VPN پێویستە — لە پانێڵەکە سویچەکە "
-                        + "داگیرسێنە و ڕەزامەندی بدە");
-                log("VPN consent denied by user");
-            }
-        }
-    }
-    private boolean ipRoutingOn() {
-        android.content.SharedPreferences sp =
-                getSharedPreferences("cyber", MODE_PRIVATE);
-        return sp.getBoolean("ipAppInternal", true)
-                && sp.getBoolean("ipVpnEnabled", false);
-    }
-    private boolean vpnProxyAlive() {
-        long nowMs = System.currentTimeMillis();
-        if (nowMs - vpnProxyAliveCacheMs < 4000)
-            return vpnProxyAliveCacheVal;
-        vpnProxyAliveCacheVal = portOpen(VPN_HTTP_PORT, 350);
-        vpnProxyAliveCacheMs = nowMs;
-        return vpnProxyAliveCacheVal;
-    }
-    private boolean ipRoutingLive() {
-        // 3.46: VPN error/off = direct immediately, even while
-        // prefs still say enabled (death fallback must not respawn
-        // agents onto a dead local VPN proxy).
-        if ("error".equals(lastIpState) || "off".equals(lastIpState))
-            return false;
-        return ipRoutingOn() && vpnProxyAlive();
-    }
-    private String ipStripPrefix() {
-        // "" when routing via live VPN (prootBuilder env carries
-        // proxy + no_proxy), else strip every proxy var so agents
-        // connect direct; no_proxy is re-added by prootBuilder env
-        // and explicitly here for shell children.
-        return ipRoutingLive()
-                ? "env http_proxy=http://127.0.0.1:" + VPN_HTTP_PORT
-                + " https_proxy=http://127.0.0.1:" + VPN_HTTP_PORT
-                + " HTTP_PROXY=http://127.0.0.1:" + VPN_HTTP_PORT
-                + " HTTPS_PROXY=http://127.0.0.1:" + VPN_HTTP_PORT
-                + " all_proxy=socks5h://127.0.0.1:10808"
-                + " ALL_PROXY=socks5h://127.0.0.1:10808"
-                + " no_proxy=127.0.0.1,localhost "
-                + "NO_PROXY=127.0.0.1,localhost "
-                : "env -u CYBER_PROXY -u all_proxy -u ALL_PROXY "
-                + "-u http_proxy -u https_proxy -u HTTP_PROXY "
-                + "-u HTTPS_PROXY "
-                + "no_proxy=127.0.0.1,localhost "
-                + "NO_PROXY=127.0.0.1,localhost ";
-    }
-    private boolean shizukuReady() {
-        try {
-            return Shizuku.pingBinder()
-                    && Shizuku.checkSelfPermission()
-                            == PackageManager.PERMISSION_GRANTED;
-        } catch (Exception e) { return false; }
-    }
-    private String hostShellOut(String cmd) {
-        String r = hostShell(cmd, true);
-        int nl = r.indexOf('\n');
-        return (nl >= 0 ? r.substring(nl + 1) : r).trim();
-    }
-    private org.json.JSONObject ipStatusJson() {
-        try {
-            HttpURLConnection c = localConn(
-                    "http://127.0.0.1:" + IP_PORT + "/api/status");
-            c.setConnectTimeout(1500); c.setReadTimeout(3000);
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(c.getInputStream(),
-                            StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line);
-            }
-            c.disconnect();
-            return new org.json.JSONObject(sb.toString());
-        } catch (Exception e) { return null; }
-    }
-    private org.json.JSONObject ipHealthJson() {
-        try {
-            HttpURLConnection c = localConn(
-                    "http://127.0.0.1:" + IP_PORT + "/health");
-            c.setConnectTimeout(1200); c.setReadTimeout(1200);
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(c.getInputStream(),
-                            StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line);
-            }
-            c.disconnect();
-            return new org.json.JSONObject(sb.toString());
-        } catch (Exception e) { return null; }
-    }
-    private void ensureIpBackend() {
-        if (!setupDone) return;
-        org.json.JSONObject h = ipHealthJson();
-        if (h != null && "3.47".equals(h.optString("version"))) {
-            ipSpawnBackoffMs = 5000;
-            return; // same version serving: reuse, never duplicate
-        }
-        synchronized (ipLock) {
-            h = ipHealthJson();
-            if (h != null && "3.47".equals(h.optString("version")))
-                return;
-            long nowMs = System.currentTimeMillis();
-            boolean oursAlive = ipProcess != null
-                    && processExit(ipProcess) == null;
-            // 3.44 crash-loop: respawn every 500ms while the first
-            // backend was still starting. Throttle with backoff;
-            // a stale older backend is replaced by the new python
-            // itself (health version check + clean shutdown/kill).
-            if (oursAlive && nowMs - ipLastSpawnMs < 25000) return;
-            if (!oursAlive && ipLastSpawnMs > 0
-                    && nowMs - ipLastSpawnMs < ipSpawnBackoffMs)
-                return;
-            try {
-                File bin = new File(rootfsDir, "usr/local/bin/vpn-manager");
-                bin.getParentFile().mkdirs();
-                try (InputStream in = getAssets().open("vpn-manager.py");
-                     OutputStream os = new FileOutputStream(bin)) {
-                    copy(in, os);
-                }
-                chmod(bin, 0755);
-                ipLastSpawnMs = nowMs;
-                ipSpawnBackoffMs = Math.min(60000,
-                        ipSpawnBackoffMs * 2);
-                ipProcess = prootBuilder("/bin/sh", "-c",
-                        "exec env -u http_proxy -u https_proxy "
-                        + "-u HTTP_PROXY -u HTTPS_PROXY -u all_proxy "
-                        + "-u ALL_PROXY "
-                        + "no_proxy=127.0.0.1,localhost "
-                        + "NO_PROXY=127.0.0.1,localhost "
-                        + "python3 /usr/local/bin/vpn-manager")
-                        .start();
-                pumpOutput(ipProcess, false, "vpn: ");
-                log("VPN backend starting on 127.0.0.1:"
-                        + IP_PORT + (h != null
-                        ? " (replacing stale "
-                          + h.optString("version", "old") + ")"
-                        : ""));
-            } catch (Exception e) {
-                log("VPN backend failed: " + e);
-            }
-        }
-    }
-    // Before agents start: clear any stale system proxy setting
-    // left by old versions (Shizuku) so other apps are not stuck.
-    private void clearStaleProxyBeforeAgents() {
-        try {
-            if (!shizukuReady()) return;
-            String cur = hostShellOut(
-                    "settings get global http_proxy");
-            if ("127.0.0.1:8119".equals(cur)
-                    || ("127.0.0.1:" + VPN_HTTP_PORT).equals(cur)) {
-                log("VPN: stale system proxy setting, "
-                        + "clearing before agent start");
-                restoreSystemProxy();
-            }
-        } catch (Exception e) {
-            log("VPN stale-proxy clear: " + e);
-        }
-    }
-    private void openIpPanel() {
-        show(ipPanel);
-        new Thread(() -> {
-            ensureIpBackend();
-            long deadline = System.currentTimeMillis() + 25000;
-            while (System.currentTimeMillis() < deadline
-                    && !httpOkQuick("http://127.0.0.1:" + IP_PORT
-                            + "/health")) {
-                try { Thread.sleep(500); }
-                catch (InterruptedException e) { return; }
-                ensureIpBackend();
-            }
-            ui.post(() -> {
-                if (ipWebView != null) ipWebView.loadUrl(
-                        "http://127.0.0.1:" + IP_PORT + "/?lang=" + appLang);
-            });
-        }, "ip-panel").start();
-    }
-    private void refreshIpStatus() {
-        if (ipRefreshBusy) return;
-        ipRefreshBusy = true;
-        new Thread(() -> {
-            try {
-                org.json.JSONObject s = ipStatusJson();
-                if (s == null) {
-                    // Backend gone while VPN was connected: after
-                    // ~30s treat as VPN death (watchdog also clears
-                    // the system proxy), agents continue direct.
-                    if (("connected".equals(lastIpState)
-                            || "rotating".equals(lastIpState))
-                            && ++ipBackendDownCount >= 3)
-                        onVpnDied();
-                    return;
-                }
-                ipBackendDownCount = 0;
-                boolean enabled = s.optBoolean("enabled");
-                String state = s.optString("state", "off");
-                if (("connected".equals(lastIpState)
-                        || "rotating".equals(lastIpState))
-                        && "error".equals(state))
-                    onVpnDied();
-                lastIpState = state;
-                getSharedPreferences("cyber", MODE_PRIVATE).edit()
-                        .putBoolean("ipVpnEnabled", enabled).apply();
-                // 3.46: desired agent routing from backend truth;
-                // re-route running agents IMMEDIATELY on toggle
-                // on/off/appInternal (no "next start").
-                boolean appInternal = s.optBoolean("appInternal", true);
-                getSharedPreferences("cyber", MODE_PRIVATE).edit()
-                        .putBoolean("ipAppInternal", appInternal)
-                        .apply();
-                Boolean desired = null;
-                if (enabled && ("connected".equals(state)
-                        || "rotating".equals(state)))
-                    desired = appInternal;
-                else if (!enabled || "off".equals(state)
-                        || "error".equals(state))
-                    desired = Boolean.FALSE;
-                if (desired != null && setupDone)
-                    maybeReroute(desired, "VPN " + state, false);
-                // 3.46: backend verified the REAL agent-route IP.
-                // Bypass (traffic IP != VPN exit) -> warn in
-                // Kurdish + force one auto re-route (90s throttle).
-                boolean trafficKnown = s.has("trafficOk")
-                        && !s.isNull("trafficOk");
-                if (enabled && "connected".equals(state)
-                        && appInternal && trafficKnown
-                        && !s.optBoolean("trafficOk")) {
-                    if (!ipBypassWarned) {
-                        ipBypassWarned = true;
-                        status("ئاگاداری: ترافیک بە VPNدا ناڕوات — خۆکار چاک دەکرێتەوە");
-                        log("IP 3.46 BYPASS: trafficIp="
-                                + s.optString("trafficIp")
-                                + " exitIp=" + s.optString("exitIp")
-                                + " directIp="
-                                + s.optString("directIp"));
-                    }
-                    long nowMs2 = System.currentTimeMillis();
-                    if (nowMs2 - ipBypassFixMs > 90000) {
-                        ipBypassFixMs = nowMs2;
-                        ocVpnRouted = null; fccVpnRouted = null;
-                        jarvisVpnRouted = null; termVpnRouted = null;
-                        shellTermVpnRouted = null;
-                        maybeReroute(Boolean.TRUE,
-                                "traffic bypass auto-fix", true);
-                    }
-                } else if (trafficKnown
-                        && s.optBoolean("trafficOk")) {
-                    ipBypassWarned = false;
-                }
-                // 3.47 TUN lifecycle from backend truth:
-                // connected/connecting/rotating + consent granted
-                // -> TUN up; off/error -> TUN down so other apps
-                // go direct and never sit on a dead tunnel.
-                if (enabled && ("connected".equals(state)
-                        || "connecting".equals(state)
-                        || "rotating".equals(state))) {
-                    if (!PhoneVpnService.running
-                            && android.net.VpnService.prepare(
-                                    MainActivity.this) == null)
-                        startVpnService();
-                } else if (PhoneVpnService.running
-                        && (!enabled || "off".equals(state)
-                            || "error".equals(state))) {
-                    stopVpnService();
-                }
-                if (ipStatusView != null) {
-                    String key = "connected".equals(state)
-                            ? "پەیوەستە ✓ IP: "
-                            : "connecting".equals(state)
-                            ? "پەیوەست دەبێت بە VPN… "
-                            : "rotating".equals(state)
-                            ? "سێرڤەر دەگۆڕێت… "
-                            : "error".equals(state) ? "هەڵە — پانێڵەکە بکەرەوە"
-                            : enabled ? "کاردەکات…"
-                            : "کوژاوەتەوە — یەک سویچ، هەمووی خۆکارە";
-                    String extra = "connected".equals(state)
-                            ? s.optString("exitIp", "")
-                            : "connected".equals(state)
-                            ? "" : "";
-                    final String text = tr(key) + extra;
-                    ui.post(() -> ipStatusView.setText(text));
-                }
-            } finally { ipRefreshBusy = false; }
-        }, "ip-status").start();
-    }
-    // 3.46: after a panel toggle, poll status fast until VPN
-    // settles so re-routing happens in seconds, not on the 10s
-    // supervisor tick.
-    private void ipToggleSoon() {
-        new Thread(() -> {
-            for (int i = 0; i < 24 && !destroyed; i++) {
-                try { Thread.sleep(1500); }
-                catch (InterruptedException e) { return; }
-                refreshIpStatus();
-                if ("connected".equals(lastIpState)
-                        || "off".equals(lastIpState)
-                        || "error".equals(lastIpState)) {
-                    try { Thread.sleep(2500); }
-                    catch (InterruptedException e) { return; }
-                    refreshIpStatus();
-                    return;
-                }
-            }
-        }, "ip-toggle").start();
-    }
-    private void ipVerifyTrafficSoon() {
-        new Thread(() -> {
-            try {
-                Thread.sleep(6000);
-                HttpURLConnection c = localConn("http://127.0.0.1:"
-                        + IP_PORT + "/api/verifytraffic");
-                c.setRequestMethod("POST");
-                c.setConnectTimeout(2000); c.setReadTimeout(2000);
-                c.getResponseCode(); c.disconnect();
-                Thread.sleep(4000);
-                refreshIpStatus();
-            } catch (Exception ignored) { }
-        }, "ip-verify").start();
-    }
-    private boolean procAlive(Process p) {
-        return p != null && processExit(p) == null;
-    }
-    private void maybeReroute(Boolean desired, String why,
-                              boolean force) {
-        if (desired == null || ipRerouteBusy) return;
-        boolean mismatch = false;
-        if (modeIncludesClaude() && fccSupervisorRunning
-                && !desired.equals(fccVpnRouted)) mismatch = true;
-        if (procAlive(claudeTermProcess)
-                && !desired.equals(termVpnRouted)) mismatch = true;
-        if (procAlive(jarvisProcess)
-                && !desired.equals(jarvisVpnRouted)) mismatch = true;
-        if (procAlive(termProcess)
-                && !desired.equals(shellTermVpnRouted))
-            mismatch = true;
-        boolean ocRunning = procAlive(opencodeProcess)
-                || httpOkQuick("http://127.0.0.1:" + PORT
-                        + "/global/health");
-        if (ocRunning && !desired.equals(ocVpnRouted))
-            mismatch = true;
-        if (mismatch) rerouteAgents(desired, why, force);
-    }
-    // Restart ONLY the agents whose applied env is wrong, with the
-    // correct VPN/direct env. Sessions/work live on disk and are
-    // reattached by the existing recovery paths; nothing is wiped.
-    // Rotation never calls this (local VPN proxy port/env unchanged).
-    private void rerouteAgents(final boolean routed, String why,
-                               boolean force) {
-        long nowMs = System.currentTimeMillis();
-        if (ipRerouteBusy) return;
-        if (nowMs - ipRerouteLastMs < (force ? 60000 : 15000))
-            return;
-        ipRerouteBusy = true;
-        ipRerouteLastMs = nowMs;
-        log("IP 3.46: re-routing agents -> "
-                + (routed ? "VPN" : "direct") + " (" + why
-                + "); sessions preserved");
-        status(routed
-                ? "VPN داگیرسا — OpenCode و Claude ئێستا بە VPNدا دەڕۆن"
-                : "VPN کوژایەوە — OpenCode و Claude گەڕانەوە بۆ ڕاستەوخۆ");
-        new Thread(() -> {
-            try {
-                if (modeIncludesClaude() && fccSupervisorRunning
-                        && !Boolean.valueOf(routed)
-                                .equals(fccVpnRouted)) {
-                    fccGen++;
-                    fccReady = false;
-                    fccSupervisorRunning = false;
-                    if (fccProcess != null) {
-                        destroyProcess(fccProcess);
-                        fccProcess = null;
-                    }
-                    Thread.sleep(600);
-                    startFccSupervisor();
-                }
-                if (procAlive(claudeTermProcess)
-                        && !Boolean.valueOf(routed)
-                                .equals(termVpnRouted)) {
-                    destroyProcess(claudeTermProcess);
-                    claudeTermProcess = null;
-                    Thread.sleep(400);
-                    termVpnRouted = ipRoutingLive();
-                    claudeTermProcess = prootBuilder("/bin/sh", "-c",
-                            "exec cyber-claude-term").start();
-                    pumpOutput(claudeTermProcess, false);
-                }
-                if (procAlive(jarvisProcess)
-                        && !Boolean.valueOf(routed)
-                                .equals(jarvisVpnRouted))
-                    startJarvisAdapter();
-                // Alpine terminal shell: update env in place via
-                // stdin export/unset, no session kill.
-                if (procAlive(termProcess) && termStdin != null
-                        && !Boolean.valueOf(routed)
-                                .equals(shellTermVpnRouted)) {
-                    String px = "http://127.0.0.1:" + VPN_HTTP_PORT;
-                    String line = routed
-                            ? "export http_proxy=" + px
-                              + " https_proxy=" + px
-                              + " HTTP_PROXY=" + px
-                              + " HTTPS_PROXY=" + px
-                              + " all_proxy=socks5h://127.0.0.1:10808"
-                              + " ALL_PROXY=socks5h://127.0.0.1:10808"
-                              + " no_proxy=127.0.0.1,localhost"
-                              + " NO_PROXY=127.0.0.1,localhost\n"
-                            : "unset http_proxy https_proxy"
-                              + " HTTP_PROXY HTTPS_PROXY all_proxy"
-                              + " ALL_PROXY\n";
-                    try {
-                        termStdin.write(line.getBytes(
-                                StandardCharsets.UTF_8));
-                        termStdin.flush();
-                        shellTermVpnRouted = routed;
-                    } catch (Exception ignored) { }
-                }
-                boolean ocRunning = procAlive(opencodeProcess)
-                        || httpOkQuick("http://127.0.0.1:" + PORT
-                                + "/global/health");
-                if (ocRunning && !Boolean.valueOf(routed)
-                        .equals(ocVpnRouted)) {
-                    if (opencodeProcess != null) {
-                        destroyProcess(opencodeProcess);
-                        opencodeProcess = null;
-                    }
-                    try {
-                        Process kp = prootBuilder("/bin/sh", "-c",
-                                "pkill -9 -f [o]pencode.serve; true")
-                                .start();
-                        pumpOutput(kp, false, "opencode-reroute: ");
-                    } catch (Exception ignored) { }
-                    long deadline = System.currentTimeMillis() + 8000;
-                    while (portOpen(PORT, 300)
-                            && System.currentTimeMillis() < deadline)
-                        Thread.sleep(300);
-                    ocVpnRouted = null;
-                    if (modeIncludesOpenCode()) {
-                        opencodeStartMs = 0;
-                        startOpenCode();
-                    }
-                    // Claude-only: claude-chat ensure_opencode
-                    // respawns headless OpenCode with the live
-                    // VPN env on the next free-model turn.
-                }
-                if (routed) ipVerifyTrafficSoon();
-            } catch (Exception e) {
-                log("IP 3.46 re-route: " + e);
-            } finally {
-                ipRerouteBusy = false;
-            }
-        }, "ip-reroute").start();
-    }
-
-    // 3.45: VPN died and did not recover (backend error / gone).
-    // Never leave Claude/OpenCode spinning on a dead local VPN proxy:
-    // clear the system proxy, restart FCC (and OpenCode) with a
-    // direct env, show the Kurdish notice. Sessions are preserved
-    // (Claude session id + OpenCode data on disk); in-flight work
-    // auto-resumes via the existing Claude death-recovery path.
-    // Rotation itself never lands here (state stays connected/
-    // rotating), so it cannot trigger the VPN/limit card.
-    private void onVpnDied() {
-        long nowMs = System.currentTimeMillis();
-        if (nowMs - ipDeathHandledMs < 60000) return;
-        ipDeathHandledMs = nowMs;
-        lastIpState = "error";
-        log("IP: VPN did not recover, agents continue direct");
-        status("VPN نەگەڕایەوە، ڕاستەوخۆ بەردەوامە");
-        setClaudeStatusRaw("VPN نەگەڕایەوە، ڕاستەوخۆ بەردەوامە");
-        stopVpnService();
-        new Thread(() -> {
-            try {
-                if (ipProxySetByUs && shizukuReady())
-                    restoreSystemProxy();
-                if (modeIncludesClaude() && fccSupervisorRunning) {
-                    fccGen++;
-                    fccReady = false;
-                    fccSupervisorRunning = false;
-                    if (fccProcess != null) {
-                        destroyProcess(fccProcess);
-                        fccProcess = null;
-                    }
-                    Thread.sleep(600);
-                    startFccSupervisor();
-                }
-                if (modeIncludesOpenCode()
-                        && opencodeProcess != null) {
-                    destroyProcess(opencodeProcess);
-                    opencodeProcess = null;
-                    opencodeStartMs = 0;
-                    startOpenCode();
-                }
-            } catch (Exception e) {
-                log("IP VPN-death fallback: " + e);
-            }
-        }, "ip-tor-died").start();
-    }
-    private void restoreSystemProxy() {
-        String prev = getSharedPreferences("cyber", MODE_PRIVATE)
-                .getString("ipPrevProxy", "");
-        String restore = (prev == null || prev.isEmpty()
-                || "null".equals(prev)) ? ":0" : prev;
-        hostShellOut("settings put global http_proxy " + restore);
-        android.content.SharedPreferences sp2 =
-                getSharedPreferences("cyber", MODE_PRIVATE);
-        if (sp2.getBoolean("ipExclSetByUs", false)) {
-            String prevExcl = sp2.getString("ipPrevProxyExcl", "");
-            if (prevExcl == null || prevExcl.isEmpty()
-                    || "null".equals(prevExcl))
-                hostShellOut("settings delete global "
-                        + "global_http_proxy_exclusion_list");
-            else
-                hostShellOut("settings put global "
-                        + "global_http_proxy_exclusion_list "
-                        + prevExcl);
-            sp2.edit().putBoolean("ipExclSetByUs", false).apply();
-        }
-        ipProxySetByUs = false;
-        log("IP: system proxy restored to " + restore
-                + " (other apps direct)");
-    }
-    // 3.46 kill-switch: while the MANUAL all-phone proxy is set,
-    // check every 5s. Local VPN proxy dead / backend down / VPN off/error
-    // / toggle off / external fetch failing -> clear the global
-    // proxy immediately so other apps work direct again. Never
-    // leave a dead or slow proxy set.
-    // 3.47 upgrade: old section deleted completely. If the
-    // old system proxy setting
-    // (127.0.0.1:8119 from 3.45/3.46) is still set, clear it via
-    // Shizuku so other apps work again. VPN needs no proxy.
-    private void checkStaleIpProxy() {
-        if (ipStaleChecked || ipStaleBusy || !setupDone) return;
-        ipStaleBusy = true;
-        new Thread(() -> {
-            try {
-                Thread.sleep(4000);
-                String cur = hostShellOut(
-                        "settings get global http_proxy");
-                if (!"127.0.0.1:8119".equals(cur)
-                        && !("127.0.0.1:" + VPN_HTTP_PORT).equals(cur)) {
-                    ipStaleChecked = true;
-                    return;
-                }
-                if (!shizukuReady()) {
-                    status("پرۆکسی گشتی کۆن ماوە و ئەپەکانی تر دەشکێنێت — Shizuku داگیرسێنە بۆ پاککردنەوەی");
-                    log("VPN: stale system proxy present but "
-                            + "Shizuku off, cannot clear yet");
-                    return;
-                }
-                log("VPN: clearing stale old system proxy "
-                        + cur + " (other apps direct/VPN)");
-                restoreSystemProxy();
-                status("پرۆکسی گشتی کۆن پاک کرایەوە — ئەپەکانی تر ئێستا کاردەکەن");
-                ipStaleChecked = true;
-            } catch (Exception e) {
-                log("VPN stale check: " + e);
-            } finally { ipStaleBusy = false; }
-        }, "vpn-stale").start();
-    }
-    private void ipPanelJs(String js) {
-        ui.post(() -> {
-            if (ipWebView != null) ipWebView.evaluateJavascript(js, null);
-        });
-    }
     @Override
     protected void onDestroy() {
         // 3.35: activity destroyed (swipe/rotation/OEM) must NOT

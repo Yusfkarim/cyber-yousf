@@ -63,7 +63,7 @@ def fetch_models(key=None, force=False):
             if cand["key"]:
                 headers["Authorization"] = "Bearer " + cand["key"]
             req = urllib.request.Request(UPSTREAM + "/models", headers=headers)
-            with _opener().open(req, timeout=15) as r:
+            with OPENER.open(req, timeout=15) as r:
                 resp_headers = r.headers
                 obj = json.loads(r.read().decode("utf-8", "replace"))
             data = obj.get("data") if isinstance(obj, dict) else obj
@@ -103,28 +103,8 @@ def fetch_models(key=None, force=False):
 
 
 PLACEHOLDERS = {"", "YOUR_API_KEY", "JARVIS_KEY_IN_ACCESS", "jarvis-adapter"}
-# 3.46: VPN-aware opener, decided PER REQUEST. v1.8 forced direct
-# (free proxies reset long streams) but that leaked the real IP for
-# every Jarvis model call while VPN was ON. Now: VPN routing on +
-# local-proxy alive -> via VPN local-proxy (same fastest circuit); VPN
-# off/dead -> direct, never hang on a dead proxy.
-def _opener():
-    try:
-        with open("/root/.cyber-vpn-routing") as _f:
-            routing = _f.read().strip() == "1"
-    except Exception:
-        routing = False
-    if routing:
-        try:
-            import socket as _s
-            with _s.create_connection(("127.0.0.1", 10809), timeout=0.5):
-                pass
-            px = "http://127.0.0.1:10809"
-            return urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": px, "https": px}))
-        except Exception:
-            pass
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# v1.8: always direct (ignore proxy env); free proxies reset long streams.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 _pool_lock = threading.Lock()
@@ -552,7 +532,7 @@ class Handler(BaseHTTPRequestHandler):
                         "Connection": "close",
                     }, method="POST")
                 try:
-                    resp = _opener().open(req, timeout=600)
+                    resp = OPENER.open(req, timeout=600)
                     try:
                         resp.fp.raw._sock.setsockopt(
                             socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)

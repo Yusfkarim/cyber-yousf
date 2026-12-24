@@ -37,93 +37,6 @@ CLAUDE_BIN = os.environ.get("CYBER_CHAT_CLAUDE", "/opt/claude-code/claude")
 WRAPPER = "/usr/local/bin/claude-fcc"
 OC_BASE = "http://127.0.0.1:%d" % OC_PORT
 
-# 3.47 VPN: route Claude/OpenCode traffic via VPN local VPN proxy
-# only when the master switch + routing toggle are on (flag file
-# written by vpn-manager backend). Default off = direct, as before.
-# no_proxy keeps local servers (OpenCode/FCC/chat) direct.
-def _ip_routing():
-    try:
-        with open("/root/.cyber-vpn-routing") as _f:
-            return _f.read().strip() == "1"
-    except Exception:
-        return False
-
-_PROXY_KEYS = ("CYBER_PROXY", "all_proxy", "ALL_PROXY", "http_proxy",
-               "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
-
-def _vpn_proxy_alive(timeout=0.5):
-    import socket as _socket
-    try:
-        with _socket.create_connection(("127.0.0.1", 10809),
-                                       timeout=timeout):
-            return True
-    except Exception:
-        return False
-
-def _apply_ip_env(env):
-    # 3.45: proxy env ONLY when VPN routing is on AND local VPN proxy is
-    # actually alive. A dead local VPN proxy must never hang Claude/
-    # OpenCode in infinite thinking: fall back to direct.
-    # no_proxy always set so local FCC/OpenCode/chat endpoints
-    # (127.0.0.1) never go through VPN.
-    if _ip_routing() and _vpn_proxy_alive():
-        for k in ("http_proxy", "https_proxy",
-                  "HTTP_PROXY", "HTTPS_PROXY"):
-            env[k] = "http://127.0.0.1:10809"
-        # 3.46: SOCKS for tools that prefer all_proxy (curl etc.);
-        # socks5h = remote DNS through VPN, no local DNS leak.
-        env["all_proxy"] = "socks5h://127.0.0.1:10808"
-        env["ALL_PROXY"] = env["all_proxy"]
-    else:
-        for k in _PROXY_KEYS:
-            env.pop(k, None)
-    env["no_proxy"] = "127.0.0.1,localhost"
-    env["NO_PROXY"] = "127.0.0.1,localhost"
-    return env
-
-def _local_opener():
-    # Localhost traffic: explicit no-proxy opener, env-proof.
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}))
-
-def _ext_opener():
-    """3.46: external traffic opener decided PER REQUEST from the
-    live VPN flag + local VPN proxy health. urllib.request.urlopen reads
-    proxy env once at import, so toggling VPN after this server
-    started never reached provider fetch/test or zen models."""
-    if _ip_routing() and _vpn_proxy_alive():
-        px = "http://127.0.0.1:10809"
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": px, "https": px}))
-    return _local_opener()  # VPN off/dead: direct, never hang
-
-def _vpn_guard(emit, wait_s=25):
-    """Before a Claude/OpenCode turn: if VPN routing is on but
-    local VPN proxy is dead, give the supervisor a bounded chance to
-    recover (restart/re-race), then continue DIRECT with a clear
-    Kurdish notice instead of spinning forever. Rotation keeps
-    local VPN proxy on the same port with the fastest identity, so a
-    normal rotation never triggers this or the VPN/limit card."""
-    _apply_ip_env(os.environ)
-    if not _ip_routing() or _vpn_proxy_alive():
-        return True
-    emit({"t": "wait",
-          "text": "VPN دەگەڕێتەوە… چاوەڕێ بکە"})
-    deadline = time.time() + wait_s
-    while time.time() < deadline:
-        if _current.get("stopped"):
-            return False
-        time.sleep(1)
-        if _vpn_proxy_alive():
-            _apply_ip_env(os.environ)
-            return True
-    _apply_ip_env(os.environ)  # strips dead proxy -> direct
-    emit({"t": "notice",
-          "text": "VPN نەگەڕایەوە، ڕاستەوخۆ بەردەوامە"})
-    return False
-
-_apply_ip_env(os.environ)
-
 _lock = threading.Lock()
 _current = {"proc": None, "stopped": False, "oc_session": None,
             "resp": None, "stopped_job": None}  # 3.40
@@ -968,7 +881,7 @@ def oc_request_method(method, path, data=None, timeout=15):
         OC_BASE + path, method=method,
         data=json.dumps(data).encode("utf-8") if data is not None else None,
         headers={"Content-Type": "application/json"})
-    with _local_opener().open(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         body = r.read()
         return r.status, (json.loads(body) if body else None)
 
@@ -1067,12 +980,6 @@ def wrapper_env():
     except Exception:
         pass
     env.setdefault("ANTHROPIC_BASE_URL", "http://127.0.0.1:%d" % FCC_PORT)
-    # 3.46: Claude CLI talks to local FCC (127.0.0.1) but its
-    # bash/tool children must inherit the VPN proxy env, else
-    # every Claude bash curl leaks the real IP (3.45 phone bug).
-    # FCC stays direct: no_proxy below + local VPN proxy forwards
-    # 127.0.0.1/localhost direct even if no_proxy is ignored.
-    env = _apply_ip_env(env)
     env["LANG"] = "C.UTF-8"; env["LC_ALL"] = "C.UTF-8"
     env.setdefault("HOME", "/root")
     return env
@@ -1086,8 +993,8 @@ def redact(s):
 # ---------- OpenCode bridge: server lifecycle + model refresh ----------
 def oc_health(timeout=2.5):
     try:
-        with _local_opener().open(OC_BASE + "/global/health",
-                                  timeout=timeout) as r:
+        with urllib.request.urlopen(OC_BASE + "/global/health",
+                                    timeout=timeout) as r:
             return r.status == 200
     except Exception:
         return False
@@ -1102,7 +1009,10 @@ def ensure_opencode(wait=60, emit=None):
         if p is None or p.poll() is not None:
             if emit:
                 emit({"t": "wait", "text": "OpenCode دەست پێ دەکات بۆ مۆدێلە خۆڕاییەکان… چاوەڕێ بکە"})
-            env = _apply_ip_env(dict(os.environ))
+            env = dict(os.environ)
+            for k in ("CYBER_PROXY", "all_proxy", "ALL_PROXY", "http_proxy",
+                      "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                env.pop(k, None)
             env.setdefault("HOME", "/root")
             env["LANG"] = "C.UTF-8"; env["LC_ALL"] = "C.UTF-8"
             try:
@@ -1136,7 +1046,7 @@ def oc_request(path, data=None, timeout=30):
         OC_BASE + path,
         data=json.dumps(data).encode("utf-8") if data is not None else None,
         headers={"Content-Type": "application/json"})
-    with _local_opener().open(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         body = r.read()
         return r.status, (json.loads(body) if body else None)
 
@@ -1184,7 +1094,7 @@ def zen_free_models():
     try:
         req = urllib.request.Request("https://opencode.ai/zen/v1/models",
             headers={"User-Agent": "CyberYousf/3.25"})
-        with _ext_opener().open(req, timeout=6) as r:
+        with urllib.request.urlopen(req, timeout=6) as r:
             d = json.load(r)
         out = []
         for m in d.get("data", []):
@@ -1230,7 +1140,7 @@ JARVIS_MODELS = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.3-astra"]
 # 3.22: AYAI models removed from the picker completely (owner order).
 def fcc_models():
     try:
-        with _local_opener().open(
+        with urllib.request.urlopen(
                 "http://127.0.0.1:%d/v1/models" % FCC_PORT, timeout=3) as r:
             d = json.load(r)
         return [m.get("id") for m in d.get("data", []) if m.get("id")]
@@ -1368,7 +1278,7 @@ def model_list(current, refresh=True):
 
 def fcc_ok():
     try:
-        with _local_opener().open(
+        with urllib.request.urlopen(
                 "http://127.0.0.1:%d/v1/models" % FCC_PORT, timeout=2) as r:
             return r.status == 200
     except Exception:
@@ -1970,7 +1880,7 @@ def bridge_turn(text, model_id, state, emit):
                 req = urllib.request.Request(
                     OC_BASE + "/event",
                     headers={"Accept": "text/event-stream"})
-                with _local_opener().open(req, timeout=120) as r:
+                with urllib.request.urlopen(req, timeout=120) as r:
                     sse_ready.set()  # 3.42: subscribed, go now
                     for raw in r:
                         if done.is_set() or _current["stopped"]:
@@ -2474,7 +2384,7 @@ def prov_open(p, path, data=None, timeout=60):
             headers=prov_headers(p),
             method="POST" if data is not None else "GET")
         try:
-            return _ext_opener().open(req, timeout=timeout)
+            return urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             try:
                 body = e.read().decode("utf-8", "replace")
@@ -2625,9 +2535,7 @@ def run_bash_tool(command, emit, tool_id=None, announced=False):
     rc = 0
     try:
         os.makedirs(WORK, exist_ok=True)
-        # 3.46: proxy env from the LIVE VPN flag at spawn time;
-        # dict(os.environ) froze routing at chat-server start.
-        env = _apply_ip_env(dict(os.environ))
+        env = dict(os.environ)
         env.setdefault("HOME", "/root")
         env["LANG"] = "C.UTF-8"; env["LC_ALL"] = "C.UTF-8"
         proc = subprocess.Popen(["/bin/sh", "-c", command], cwd=WORK,
@@ -3699,7 +3607,7 @@ body{background:
 </style></head><body>
 <div id="term">
  <div class="hdr"><div class="logo" aria-hidden="true"><svg viewBox="0 0 100 100" width="46" height="46"><defs><linearGradient id="cytile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e241d"/><stop offset="1" stop-color="#171210"/></linearGradient><linearGradient id="cyspark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e8956d"/><stop offset="1" stop-color="#c96442"/></linearGradient></defs><rect x="1.5" y="1.5" width="97" height="97" rx="24" fill="url(#cytile)" stroke="#4a382c" stroke-width="2"/><g transform="translate(50 50) scale(0.78) translate(-50 -50)"><path fill="url(#cyspark)" d="M50.0,5.0 C53.5,20.0 55.0,33.0 54.2,44.0 C54.2,47.0 52.0,50.0 50.0,50.0 C48.0,50.0 45.8,47.0 45.8,44.0 C45.0,33.0 46.5,20.0 50.0,5.0 Z M68.4,18.0 C64.8,30.1 60.5,40.0 55.4,47.5 C55.4,50.5 52.0,50.0 50.0,50.0 C48.0,50.0 49.5,47.0 49.5,44.0 C53.4,35.9 59.8,27.3 68.4,18.0 Z M87.0,28.6 C76.3,38.6 66.4,46.0 56.9,50.6 C56.9,53.6 52.0,50.0 50.0,50.0 C48.0,50.0 52.9,46.7 52.9,43.7 C61.6,37.8 73.0,32.9 87.0,28.6 Z M85.1,50.0 C73.4,52.7 63.3,53.9 54.7,53.3 C54.7,56.3 52.0,50.0 50.0,50.0 C48.0,50.0 54.7,49.7 54.7,46.7 C63.3,46.1 73.4,47.3 85.1,50.0 Z M89.0,72.5 C74.2,68.0 62.2,62.8 53.1,56.6 C53.1,59.6 52.0,50.0 50.0,50.0 C48.0,50.0 57.3,52.4 57.3,49.4 C67.2,54.2 77.7,62.0 89.0,72.5 Z M69.1,83.1 C60.2,73.6 53.5,64.6 49.5,56.2 C49.5,59.2 52.0,50.0 50.0,50.0 C48.0,50.0 55.6,55.6 55.6,52.6 C60.9,60.4 65.3,70.6 69.1,83.1 Z M50.0,91.8 C46.7,77.9 45.4,65.8 46.1,55.6 C46.1,58.6 52.0,50.0 50.0,50.0 C48.0,50.0 53.9,58.6 53.9,55.6 C54.6,65.8 53.3,77.9 50.0,91.8 Z M32.0,81.2 C35.6,69.4 39.7,59.8 44.7,52.5 C44.7,55.5 52.0,50.0 50.0,50.0 C48.0,50.0 50.5,58.8 50.5,55.8 C46.7,63.8 40.4,72.2 32.0,81.2 Z M11.0,72.5 C22.3,62.0 32.8,54.2 42.7,49.4 C42.7,52.4 52.0,50.0 50.0,50.0 C48.0,50.0 46.9,59.6 46.9,56.6 C37.8,62.8 25.8,68.0 11.0,72.5 Z M12.2,50.0 C24.8,47.1 35.7,45.8 45.0,46.5 C45.0,49.5 52.0,50.0 50.0,50.0 C48.0,50.0 45.0,56.5 45.0,53.5 C35.7,54.2 24.8,52.9 12.2,50.0 Z M12.6,28.4 C26.7,32.7 38.3,37.7 47.0,43.6 C47.0,46.6 52.0,50.0 50.0,50.0 C48.0,50.0 43.0,53.6 43.0,50.6 C33.5,46.0 23.4,38.5 12.6,28.4 Z M32.2,19.2 C40.5,28.1 46.7,36.4 50.5,44.2 C50.5,47.2 52.0,50.0 50.0,50.0 C48.0,50.0 44.8,50.6 44.8,47.6 C39.9,40.3 35.8,30.9 32.2,19.2 Z"/></g></svg></div>
- <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.44</span><span id="hdot" title="دۆخ"></span></div>
+ <div class="meta"><div class="htitle"><b>Claude Code</b> <span class="dim">v3.42</span><span id="hdot" title="دۆخ"></span></div>
  <div id="hdr-model" class="dim" title="">…</div></div></div>
  <div id="modelrow"><button id="modelbtn" aria-label="مۆدێل"><span id="modelbtn-label">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
  <button class="mbtn iconbtn" id="refreshb" title="نوێکردنەوەی مۆدێلەکان" aria-label="نوێکردنەوە"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button>
@@ -6153,7 +6061,6 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
             emit({"t": "done", "session_id": state.get("oc_session_id"),
                   "model": model})
             return
-        _vpn_guard(emit)
         waited = 0
         while not fcc_ok() and waited < 1800 \
                 and not _current["stopped"]:
@@ -6322,6 +6229,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.45 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.42 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

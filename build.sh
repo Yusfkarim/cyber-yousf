@@ -11,10 +11,6 @@ OUT=out
 mkdir -p "$OUT" app/assets/host app/res/mipmap-xxxhdpi
 # v3.30: Claude/FCC bundle must NOT be inside the APK (downloaded
 # resumably on first Claude enable); fail the build if it returns.
-if [ -f app/assets/tor-bundle.tar.gz ] || [ -f app/assets/ip-changer.py ]; then
-  echo "ERROR: Tor assets present; Tor was removed in 3.47" >&2
-  exit 1
-fi
 if [ -f app/assets/claude-fcc.tar.gz ]; then
   echo "ERROR: app/assets/claude-fcc.tar.gz present; bundle must stay out of the APK" >&2
   exit 1
@@ -36,9 +32,6 @@ fi
 # native lib copy of proot (exec-allowed location as belt-and-braces)
 mkdir -p "$OUT/jni/arm64-v8a"
 cp app/assets/host/proot "$OUT/jni/arm64-v8a/libproot.so"
-# 3.47: hev-socks5-tunnel tun2socks (MIT, built from source
-# heiher/hev-socks5-tunnel c6e9857 with NDK 27.3, arm64)
-cp app/jniLibs/arm64-v8a/libhev-socks5-tunnel.so "$OUT/jni/arm64-v8a/libhev-socks5-tunnel.so"
 
 # resources
 "$BT/aapt2" compile --dir app/res -o "$OUT/res.zip"
@@ -73,7 +66,6 @@ import zipfile
 with zipfile.ZipFile("out/unsigned.apk", "a", zipfile.ZIP_DEFLATED) as z:
     z.write("out/dex/classes.dex", "classes.dex")
     z.write("out/jni/arm64-v8a/libproot.so", "lib/arm64-v8a/libproot.so")
-    z.write("out/jni/arm64-v8a/libhev-socks5-tunnel.so", "lib/arm64-v8a/libhev-socks5-tunnel.so")
 print("dex+native added")
 PY
 
@@ -86,20 +78,20 @@ if [ ! -f "$KS" ]; then
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=OpenCode Linux,C=US"
 fi
-APK="$OUT/cyber-yousf-3.47.apk"
+APK="$OUT/cyber-yousf-3.42.apk"
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --out "$APK" "$OUT/aligned.apk"
 
 echo "=== verify ==="
-"$BT/apksigner" verify --verbose "$APK" | head -8 || true
-"$BT/aapt2" dump badging "$APK" | head -60 || true
+"$BT/apksigner" verify --verbose "$APK" | head -8
+"$BT/aapt2" dump badging "$APK" | head -60
 echo "--- permissions ---"
 "$BT/aapt2" dump permissions "$APK"
 ls -lh "$APK"
 sha256sum "$APK"
 python3 - <<'PY'
 import zipfile
-z = zipfile.ZipFile("out/cyber-yousf-3.47.apk")
+z = zipfile.ZipFile("out/cyber-yousf-3.42.apk")
 for i in z.infolist():
     print(i.filename, i.file_size, "stored" if i.compress_type == 0 else "deflated")
 PY
