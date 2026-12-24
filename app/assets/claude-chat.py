@@ -37,13 +37,13 @@ CLAUDE_BIN = os.environ.get("CYBER_CHAT_CLAUDE", "/opt/claude-code/claude")
 WRAPPER = "/usr/local/bin/claude-fcc"
 OC_BASE = "http://127.0.0.1:%d" % OC_PORT
 
-# 3.44 IP Changer: route Claude/OpenCode traffic via Tor privoxy
+# 3.47 VPN: route Claude/OpenCode traffic via VPN local VPN proxy
 # only when the master switch + routing toggle are on (flag file
-# written by ip-changer backend). Default off = direct, as before.
+# written by vpn-manager backend). Default off = direct, as before.
 # no_proxy keeps local servers (OpenCode/FCC/chat) direct.
 def _ip_routing():
     try:
-        with open("/root/.ip-changer-appinternal") as _f:
+        with open("/root/.cyber-vpn-routing") as _f:
             return _f.read().strip() == "1"
     except Exception:
         return False
@@ -51,28 +51,28 @@ def _ip_routing():
 _PROXY_KEYS = ("CYBER_PROXY", "all_proxy", "ALL_PROXY", "http_proxy",
                "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
 
-def _privoxy_alive(timeout=0.5):
+def _vpn_proxy_alive(timeout=0.5):
     import socket as _socket
     try:
-        with _socket.create_connection(("127.0.0.1", 8119),
+        with _socket.create_connection(("127.0.0.1", 10809),
                                        timeout=timeout):
             return True
     except Exception:
         return False
 
 def _apply_ip_env(env):
-    # 3.45: proxy env ONLY when Tor routing is on AND privoxy is
-    # actually alive. A dead privoxy must never hang Claude/
+    # 3.45: proxy env ONLY when VPN routing is on AND local VPN proxy is
+    # actually alive. A dead local VPN proxy must never hang Claude/
     # OpenCode in infinite thinking: fall back to direct.
     # no_proxy always set so local FCC/OpenCode/chat endpoints
-    # (127.0.0.1) never go through Tor.
-    if _ip_routing() and _privoxy_alive():
+    # (127.0.0.1) never go through VPN.
+    if _ip_routing() and _vpn_proxy_alive():
         for k in ("http_proxy", "https_proxy",
                   "HTTP_PROXY", "HTTPS_PROXY"):
-            env[k] = "http://127.0.0.1:8119"
+            env[k] = "http://127.0.0.1:10809"
         # 3.46: SOCKS for tools that prefer all_proxy (curl etc.);
-        # socks5h = remote DNS through Tor, no local DNS leak.
-        env["all_proxy"] = "socks5h://127.0.0.1:9052"
+        # socks5h = remote DNS through VPN, no local DNS leak.
+        env["all_proxy"] = "socks5h://127.0.0.1:10808"
         env["ALL_PROXY"] = env["all_proxy"]
     else:
         for k in _PROXY_KEYS:
@@ -88,38 +88,38 @@ def _local_opener():
 
 def _ext_opener():
     """3.46: external traffic opener decided PER REQUEST from the
-    live Tor flag + privoxy health. urllib.request.urlopen reads
-    proxy env once at import, so toggling Tor after this server
+    live VPN flag + local VPN proxy health. urllib.request.urlopen reads
+    proxy env once at import, so toggling VPN after this server
     started never reached provider fetch/test or zen models."""
-    if _ip_routing() and _privoxy_alive():
-        px = "http://127.0.0.1:8119"
+    if _ip_routing() and _vpn_proxy_alive():
+        px = "http://127.0.0.1:10809"
         return urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": px, "https": px}))
-    return _local_opener()  # Tor off/dead: direct, never hang
+    return _local_opener()  # VPN off/dead: direct, never hang
 
-def _tor_guard(emit, wait_s=25):
-    """Before a Claude/OpenCode turn: if Tor routing is on but
-    privoxy is dead, give the supervisor a bounded chance to
+def _vpn_guard(emit, wait_s=25):
+    """Before a Claude/OpenCode turn: if VPN routing is on but
+    local VPN proxy is dead, give the supervisor a bounded chance to
     recover (restart/re-race), then continue DIRECT with a clear
     Kurdish notice instead of spinning forever. Rotation keeps
-    privoxy on the same port with the fastest identity, so a
+    local VPN proxy on the same port with the fastest identity, so a
     normal rotation never triggers this or the VPN/limit card."""
     _apply_ip_env(os.environ)
-    if not _ip_routing() or _privoxy_alive():
+    if not _ip_routing() or _vpn_proxy_alive():
         return True
     emit({"t": "wait",
-          "text": "Tor دەگەڕێتەوە… چاوەڕێ بکە"})
+          "text": "VPN دەگەڕێتەوە… چاوەڕێ بکە"})
     deadline = time.time() + wait_s
     while time.time() < deadline:
         if _current.get("stopped"):
             return False
         time.sleep(1)
-        if _privoxy_alive():
+        if _vpn_proxy_alive():
             _apply_ip_env(os.environ)
             return True
     _apply_ip_env(os.environ)  # strips dead proxy -> direct
     emit({"t": "notice",
-          "text": "Tor نەگەڕایەوە، ڕاستەوخۆ بەردەوامە"})
+          "text": "VPN نەگەڕایەوە، ڕاستەوخۆ بەردەوامە"})
     return False
 
 _apply_ip_env(os.environ)
@@ -1068,9 +1068,9 @@ def wrapper_env():
         pass
     env.setdefault("ANTHROPIC_BASE_URL", "http://127.0.0.1:%d" % FCC_PORT)
     # 3.46: Claude CLI talks to local FCC (127.0.0.1) but its
-    # bash/tool children must inherit the Tor proxy env, else
+    # bash/tool children must inherit the VPN proxy env, else
     # every Claude bash curl leaks the real IP (3.45 phone bug).
-    # FCC stays direct: no_proxy below + privoxy forwards
+    # FCC stays direct: no_proxy below + local VPN proxy forwards
     # 127.0.0.1/localhost direct even if no_proxy is ignored.
     env = _apply_ip_env(env)
     env["LANG"] = "C.UTF-8"; env["LC_ALL"] = "C.UTF-8"
@@ -2625,7 +2625,7 @@ def run_bash_tool(command, emit, tool_id=None, announced=False):
     rc = 0
     try:
         os.makedirs(WORK, exist_ok=True)
-        # 3.46: proxy env from the LIVE Tor flag at spawn time;
+        # 3.46: proxy env from the LIVE VPN flag at spawn time;
         # dict(os.environ) froze routing at chat-server start.
         env = _apply_ip_env(dict(os.environ))
         env.setdefault("HOME", "/root")
@@ -6153,7 +6153,7 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
             emit({"t": "done", "session_id": state.get("oc_session_id"),
                   "model": model})
             return
-        _tor_guard(emit)
+        _vpn_guard(emit)
         waited = 0
         while not fcc_ok() and waited < 1800 \
                 and not _current["stopped"]:

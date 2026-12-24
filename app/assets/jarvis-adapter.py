@@ -103,23 +103,23 @@ def fetch_models(key=None, force=False):
 
 
 PLACEHOLDERS = {"", "YOUR_API_KEY", "JARVIS_KEY_IN_ACCESS", "jarvis-adapter"}
-# 3.46: Tor-aware opener, decided PER REQUEST. v1.8 forced direct
+# 3.46: VPN-aware opener, decided PER REQUEST. v1.8 forced direct
 # (free proxies reset long streams) but that leaked the real IP for
-# every Jarvis model call while Tor was ON. Now: Tor routing on +
-# privoxy alive -> via Tor privoxy (same fastest circuit); Tor
+# every Jarvis model call while VPN was ON. Now: VPN routing on +
+# local-proxy alive -> via VPN local-proxy (same fastest circuit); VPN
 # off/dead -> direct, never hang on a dead proxy.
 def _opener():
     try:
-        with open("/root/.ip-changer-appinternal") as _f:
+        with open("/root/.cyber-vpn-routing") as _f:
             routing = _f.read().strip() == "1"
     except Exception:
         routing = False
     if routing:
         try:
             import socket as _s
-            with _s.create_connection(("127.0.0.1", 8119), timeout=0.5):
+            with _s.create_connection(("127.0.0.1", 10809), timeout=0.5):
                 pass
-            px = "http://127.0.0.1:8119"
+            px = "http://127.0.0.1:10809"
             return urllib.request.build_opener(
                 urllib.request.ProxyHandler({"http": px, "https": px}))
         except Exception:
