@@ -189,6 +189,16 @@ public class MainActivity extends Activity {
 
     private File filesDir, rootfsDir, workspaceDir, hostDir, tmpDir;
     private Process opencodeProcess;
+    // 3.42-fix (ServeError loop): single-instance guard + restart state.
+    // The old supervisor used a 700ms health probe, declared a healthy
+    // but slow OpenCode dead, dropped the process reference WITHOUT
+    // killing it, then spawned a second serve on port 4096, which died
+    // with ServeError. These fields make that impossible.
+    private final Object opencodeLock = new Object();
+    private volatile boolean opencodeStarting = false;
+    private volatile long opencodeStartedAtMs = 0;
+    private volatile long opencodeLastRestartMs = 0;
+    private volatile int opencodeRestartStreak = 0;
     private Process jarvisProcess;
     private Process termProcess;
     private OutputStream termStdin;
@@ -410,15 +420,42 @@ public class MainActivity extends Activity {
                 try {
                     if (!setupDone) continue;
                     startKeepAlive();
-                    if (modeIncludesOpenCode()
-                            && !httpOkQuick("http://127.0.0.1:" + PORT
-                                    + "/global/health")) {
-                        ocFails++;
-                        if (ocFails >= 3) {
+                    if (modeIncludesOpenCode()) {
+                        long ocAge = System.currentTimeMillis()
+                                - opencodeStartedAtMs;
+                        if (opencodeStarting || ocAge < 120000) {
+                            // Boot grace: proot OpenCode can take well
+                            // over 30s to answer /global/health. Never
+                            // declare it dead (and never spawn a second
+                            // serve on 4096) while it is still starting.
+                        } else if (opencodeHealthy()) {
                             ocFails = 0;
-                            log("supervisor: OpenCode dead, restarting");
-                            opencodeProcess = null;
-                            startOpenCode();
+                            if (ocAge > 300000) opencodeRestartStreak = 0;
+                        } else if (opencodeProcess != null
+                                && processExit(opencodeProcess) == null
+                                && ocAge < 180000) {
+                            // Process alive but health slow: wait, do
+                            // not count as dead yet.
+                        } else {
+                            ocFails++;
+                            long backoff = Math.min(120000L,
+                                    15000L << Math.min(
+                                            opencodeRestartStreak, 3));
+                            if (ocFails >= 3
+                                    && System.currentTimeMillis()
+                                            - opencodeLastRestartMs
+                                            >= backoff) {
+                                ocFails = 0;
+                                Integer exit =
+                                        processExit(opencodeProcess);
+                                log("supervisor: OpenCode truly dead ("
+                                        + (exit == null
+                                                ? "health timeouts x3, "
+                                                        + "process alive"
+                                                : "exit " + exit)
+                                        + "), restarting once");
+                                restartOpenCodeOnce();
+                            }
                         }
                     } else ocFails = 0;
                     if (modeIncludesClaude()
@@ -2594,7 +2631,9 @@ public class MainActivity extends Activity {
                         }
                         errBody = eb.toString("UTF-8").toLowerCase();
                     } catch (Exception ignored) { }
-                    log("Jarvis models fetch HTTP " + code + " (key idx " + idx + ").");
+                    log("Jarvis models fetch HTTP " + code + " (key idx " + idx
+                            + "); Jarvis degraded only, "
+                            + "OpenCode unaffected.");
                     if (idx >= 0) {
                         String status = null;
                         if (code == 401 || code == 403) status = "invalid";
@@ -3655,12 +3694,87 @@ public class MainActivity extends Activity {
         try {
             HttpURLConnection c = (HttpURLConnection)
                     new URL(url).openConnection();
-            c.setConnectTimeout(700);
-            c.setReadTimeout(700);
+            c.setConnectTimeout(2500);
+            c.setReadTimeout(2500);
             int code = c.getResponseCode();
             c.disconnect();
             return code >= 200 && code < 500;
         } catch (Exception e) { return false; }
+    }
+
+    // 3.42-fix: health = /global/health OR / answering <500 within 3s.
+    // The log proved / returns HTTP 200 while a 700ms /global/health
+    // probe timed out on the busy phone.
+    private boolean opencodeHealthy() {
+        return httpOkOnce("http://127.0.0.1:" + PORT + "/global/health", 3000)
+                || httpOkOnce("http://127.0.0.1:" + PORT + "/", 3000);
+    }
+
+    private boolean opencodePortBusy() {
+        try (java.net.Socket sock = new java.net.Socket()) {
+            sock.connect(new java.net.InetSocketAddress("127.0.0.1", PORT),
+                    1500);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean waitOpencodePortFree(long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (!opencodePortBusy()) return true;
+            try { Thread.sleep(500); }
+            catch (InterruptedException e) { return false; }
+        }
+        return !opencodePortBusy();
+    }
+
+    // Kill only stale `opencode serve` guests holding port 4096 (orphan
+    // from a previous app process / bridge headless). Same pkill pattern
+    // style as killStaleFcc; bracket trick avoids matching pkill itself.
+    private void killStaleOpenCode() {
+        try {
+            Process p = prootBuilder("/bin/sh", "-c",
+                    "pkill -9 -f [o]pencode.serve; true").start();
+            pumpOutput(p, false, "OpenCode-cleanup: ");
+            long deadline = System.currentTimeMillis() + 5000;
+            while (processExit(p) == null
+                    && System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(200); }
+                catch (InterruptedException e) { break; }
+            }
+            if (processExit(p) == null) destroyProcess(p);
+            log("OpenCode stale cleanup done.");
+        } catch (Exception e) {
+            log("OpenCode stale cleanup failed: " + e);
+        }
+    }
+
+    // Supervisor restart path: kill the old process FIRST, wait for the
+    // port to free, then start exactly once. The old code only nulled
+    // the reference, leaving the first server alive on 4096.
+    private void restartOpenCodeOnce() {
+        Process old;
+        synchronized (opencodeLock) {
+            if (opencodeStarting) {
+                log("supervisor: OpenCode start already in progress; "
+                        + "not restarting again.");
+                return;
+            }
+            old = opencodeProcess;
+            opencodeProcess = null;
+        }
+        opencodeLastRestartMs = System.currentTimeMillis();
+        opencodeRestartStreak++;
+        if (old != null) destroyProcess(old);
+        killStaleOpenCode();
+        if (!waitOpencodePortFree(10000)) {
+            log("supervisor: port " + PORT + " still busy after cleanup; "
+                    + "not spawning a second OpenCode (ServeError guard).");
+            return;
+        }
+        startOpenCode();
     }
 
     private void startOpenCode() {
@@ -3668,35 +3782,87 @@ public class MainActivity extends Activity {
             log("OpenCode not started: agent mode is " + agentMode);
             return;
         }
-        try {
-            Intent fg = new Intent(this, KeepAliveService.class);
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(fg);
-            else startService(fg);
-        } catch (Exception e) {
-            log("foreground service failed: " + e);
+        synchronized (opencodeLock) {
+            if (opencodeStarting) {
+                log("OpenCode start already in progress; "
+                        + "not spawning a second server.");
+                loadOpenCodeWhenReady();
+                return;
+            }
+            if (opencodeProcess != null
+                    && processExit(opencodeProcess) == null) {
+                log("OpenCode process already alive on 127.0.0.1:" + PORT
+                        + "; reusing it, not spawning a second server.");
+                loadOpenCodeWhenReady();
+                return;
+            }
+            opencodeStarting = true;
         }
         try {
-            status("\u0633\u06ce\u0631\u06a4\u06d5\u0631\u06cc OpenCode \u062f\u06d5\u0633\u062a \u067e\u06ce \u062f\u06d5\u06a9\u0627\u062a \u0644\u06d5\u0633\u06d5\u0631 127.0.0.1:" + PORT + "…");
+            try {
+                Intent fg = new Intent(this, KeepAliveService.class);
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(fg);
+                else startService(fg);
+            } catch (Exception e) {
+                log("foreground service failed: " + e);
+            }
+            status("\u0633\u06ce\u0631\u06a4\u06d5\u0631\u06cc OpenCode \u062f\u06d5\u0633\u062a \u067e\u06ce \u062f\u06d5\u06a9\u0627\u062a \u0644\u06d5\u0633\u06d5\u0631 127.0.0.1:" + PORT + "\u2026");
             // v3.16: the Claude chat bridge may already have started
             // OpenCode headless (Claude-only mode, free models). Reuse it
             // instead of spawning a second server on the same port.
-            if (httpOkQuick("http://127.0.0.1:" + PORT + "/global/health")) {
+            // 3.42-fix: 3s probes on /global/health and / (was 700ms).
+            if (opencodeHealthy()) {
                 log("OpenCode already running on 127.0.0.1:" + PORT
                         + " (bridge headless); reusing it.");
+                opencodeStartedAtMs = System.currentTimeMillis();
                 loadOpenCodeWhenReady();
                 return;
+            }
+            if (opencodePortBusy()) {
+                // Someone owns 4096 but health is slow (booting orphan /
+                // bridge). Wait for it; NEVER spawn a second serve here,
+                // that is exactly what died with ServeError.
+                log("Port " + PORT + " busy but health slow; waiting "
+                        + "instead of spawning a second OpenCode.");
+                for (int i = 0; i < 5; i++) {
+                    try { Thread.sleep(3000); }
+                    catch (InterruptedException e) { return; }
+                    if (opencodeHealthy()) {
+                        log("OpenCode on 127.0.0.1:" + PORT
+                                + " answered after wait; reusing it.");
+                        opencodeStartedAtMs = System.currentTimeMillis();
+                        loadOpenCodeWhenReady();
+                        return;
+                    }
+                    if (!opencodePortBusy()) break;
+                }
+                if (opencodePortBusy()) {
+                    log("Stale OpenCode holding port " + PORT
+                            + " without answering; killing it first.");
+                    killStaleOpenCode();
+                    if (!waitOpencodePortFree(10000)) {
+                        log("Port " + PORT + " still busy after stale "
+                                + "cleanup; not spawning a second "
+                                + "OpenCode (ServeError guard).");
+                        loadOpenCodeWhenReady();
+                        return;
+                    }
+                }
             }
             log("Starting: proot -0 opencode serve --port " + PORT + " --hostname 127.0.0.1");
             opencodeProcess = prootBuilder("/bin/sh", "-c",
                     "exec env -u CYBER_PROXY -u all_proxy -u ALL_PROXY -u http_proxy"
                     + " -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY"
                     + " opencode serve --port " + PORT + " --hostname 127.0.0.1").start();
+            opencodeStartedAtMs = System.currentTimeMillis();
             pumpOutput(opencodeProcess, false);
             loadOpenCodeWhenReady();
             waitForServer();
         } catch (Exception e) {
             status("OpenCode \u062f\u06d5\u0633\u062a\u06cc \u067e\u06ce \u0646\u06d5\u06a9\u0631\u062f \u2014 \u0644\u06c6\u06af \u0628\u0628\u06cc\u0646\u06d5.");
             log("ERROR starting opencode: " + e);
+        } finally {
+            synchronized (opencodeLock) { opencodeStarting = false; }
         }
     }
 

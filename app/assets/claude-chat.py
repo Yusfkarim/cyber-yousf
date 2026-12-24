@@ -22,7 +22,7 @@
 # GET /config/providers every time the picker opens, and replies stream
 # from GET /event. If OpenCode is not running (Claude-only mode) the
 # bridge starts it headless itself. No keys in this file.
-import json, os, re, select, signal, subprocess, threading, time, uuid
+import json, os, re, select, signal, socket, subprocess, threading, time, uuid
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -991,55 +991,85 @@ def redact(s):
     return s
 
 # ---------- OpenCode bridge: server lifecycle + model refresh ----------
-def oc_health(timeout=2.5):
+def oc_health(timeout=4):
+    # 3.42-fix: /global/health can exceed the old 2.5s probe on a busy
+    # phone while / already answers 200. Trust either, 4s each.
+    for path in ("/global/health", "/"):
+        try:
+            with urllib.request.urlopen(OC_BASE + path,
+                                        timeout=timeout) as r:
+                if r.status < 500:
+                    return True
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                return True
+        except Exception:
+            pass
+    return False
+
+def oc_port_busy():
     try:
-        with urllib.request.urlopen(OC_BASE + "/global/health",
-                                    timeout=timeout) as r:
-            return r.status == 200
+        with socket.create_connection(("127.0.0.1", OC_PORT), timeout=1.5):
+            return True
     except Exception:
         return False
 
 def ensure_opencode(wait=60, emit=None):
     """True when local OpenCode answers; starts it headless if needed
-    (Claude-only mode: no OpenCode UI stack, bridge owns this process)."""
+    (Claude-only mode: no OpenCode UI stack, bridge owns this process).
+    3.42-fix: NEVER spawn a second serve while port 4096 is owned by
+    the app-started server / an orphan, however slow its health probe
+    is -- that second serve is what died with ServeError. Wait for the
+    owner instead; spawn only when the port is actually free."""
     if oc_health():
         return True
-    with _oc_spawn_lock:
-        p = _oc_proc.get("proc")
-        if p is None or p.poll() is not None:
-            if emit:
-                emit({"t": "wait", "text": "OpenCode دەست پێ دەکات بۆ مۆدێلە خۆڕاییەکان… چاوەڕێ بکە"})
-            env = dict(os.environ)
-            for k in ("CYBER_PROXY", "all_proxy", "ALL_PROXY", "http_proxy",
-                      "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-                env.pop(k, None)
-            env.setdefault("HOME", "/root")
-            env["LANG"] = "C.UTF-8"; env["LC_ALL"] = "C.UTF-8"
-            try:
-                logf = open("/root/.claude-chat-opencode.log", "ab")
-            except Exception:
-                logf = subprocess.DEVNULL
-            try:
-                os.makedirs(WORK, exist_ok=True)
-                _oc_proc["proc"] = subprocess.Popen(
-                    [OC_BIN, "serve", "--port", str(OC_PORT),
-                     "--hostname", "127.0.0.1"],
-                    cwd=WORK, env=env, stdin=subprocess.DEVNULL,
-                    stdout=logf, stderr=subprocess.STDOUT,
-                    start_new_session=True)
-            except Exception:
-                return False
     deadline = time.time() + wait
-    while time.time() < deadline:
-        if oc_health():
-            return True
-        p = _oc_proc.get("proc")
-        if p is not None and p.poll() is not None:
-            # died (port race with app-started OpenCode?): recheck once
+    deaths = 0
+    while True:
+        with _oc_spawn_lock:
+            if oc_health():
+                return True
+            p = _oc_proc.get("proc")
+            own_alive = p is not None and p.poll() is None
+            if not own_alive and not oc_port_busy():
+                if emit:
+                    emit({"t": "wait", "text": "OpenCode دەست پێ دەکات بۆ مۆدێلە خۆڕاییەکان… چاوەڕێ بکە"})
+                env = dict(os.environ)
+                for k in ("CYBER_PROXY", "all_proxy", "ALL_PROXY", "http_proxy",
+                          "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                    env.pop(k, None)
+                env.setdefault("HOME", "/root")
+                env["LANG"] = "C.UTF-8"; env["LC_ALL"] = "C.UTF-8"
+                try:
+                    logf = open("/root/.claude-chat-opencode.log", "ab")
+                except Exception:
+                    logf = subprocess.DEVNULL
+                try:
+                    os.makedirs(WORK, exist_ok=True)
+                    _oc_proc["proc"] = subprocess.Popen(
+                        [OC_BIN, "serve", "--port", str(OC_PORT),
+                         "--hostname", "127.0.0.1"],
+                        cwd=WORK, env=env, stdin=subprocess.DEVNULL,
+                        stdout=logf, stderr=subprocess.STDOUT,
+                        start_new_session=True)
+                except Exception:
+                    return False
+            # else: own proc booting, or another owner holds the port
+            # with slow health -- wait below, never spawn a second.
+        while time.time() < deadline:
+            if oc_health():
+                return True
+            p = _oc_proc.get("proc")
+            own_dead = p is None or p.poll() is not None
+            if own_dead and not oc_port_busy():
+                break  # true death / owner gone, port free: spawn above
             time.sleep(1)
+        else:
             return oc_health()
-        time.sleep(1)
-    return oc_health()
+        deaths += 1
+        if deaths > 3 or time.time() >= deadline:
+            return oc_health()
+        time.sleep(1)  # bounded backoff, no tight respawn loop
 
 def oc_request(path, data=None, timeout=30):
     req = urllib.request.Request(
