@@ -332,6 +332,34 @@ public final class PilotLogic {
             return new String[]{"volume", "mute"};
         if (containsAny(n, "battery", "پاتری", "شەحن", "البطارية", "الشحن"))
             return new String[]{"battery", ""};
+
+        if (containsAny(n, "pause music", "pause the music",
+                "مۆسیقاکە بوەستێنە", "أوقف الموسيقى", "ايقاف الموسيقى"))
+            return new String[]{"music", "pause"};
+        if (containsAny(n, "resume music", "play music",
+                "مۆسیقاکە لێبدە", "شغل الموسيقى", "تشغيل الموسيقى"))
+            return new String[]{"music", "play"};
+        if (containsAny(n, "next song", "گۆرانیی دواتر", "الأغنية التالية"))
+            return new String[]{"music", "next"};
+        if (containsAny(n, "previous song", "گۆرانیی پێشوو",
+                "الأغنية السابقة"))
+            return new String[]{"music", "prev"};
+        Matcher play = Pattern.compile(
+                "(?:play|لێبدە|شغل)\\s+(.{2,80})").matcher(cmd);
+        if (play.find() && !n.contains("music"))
+            return new String[]{"play", play.group(1).trim()};
+        Matcher call = Pattern.compile(
+                "(?:call|پەیوەندی بکە بە|اتصل ب?)\\s*([+0-9][0-9 ]{5,20})")
+                .matcher(cmd);
+        if (call.find())
+            return new String[]{"call", call.group(1).replace(" ", "")};
+        if (containsAny(n, "wifi settings", "wi-fi settings",
+                "ڕێکخستنی وایفای", "إعدادات الواي فاي"))
+            return new String[]{"settings", "wifi"};
+        if (n.equals("settings") || n.equals("open settings")
+                || n.equals("ڕێکخستنەکان بکەرەوە")
+                || n.equals("افتح الإعدادات"))
+            return new String[]{"settings", ""};
         return null;
     }
 
@@ -407,6 +435,71 @@ public final class PilotLogic {
         return new String[]{"", ""};
     }
 
+
+    // ---------------- 3.50 Pilot inside OpenCode + Claude chats ----
+
+    /** True for text that must never be stored in Ultron memory. */
+    public static boolean looksSecret(String s) {
+        if (s == null) return false;
+        String n = s.toLowerCase(Locale.ROOT);
+        if (SECRET_FIELD.matcher(n).find()) return true;
+        if (n.contains("پاسۆرد") || n.contains("كلمة المرور")
+                || n.contains("کۆدی نهێنی")) return true;
+        // card-like long digit runs and bare OTP-looking codes
+        String digits = n.replaceAll("[^0-9]", "");
+        if (digits.length() >= 13 && n.replaceAll("[0-9 \\-]", "")
+                .length() < 12) return true;
+        return n.matches(".*\\b\\d{6}\\b.*")
+                && (n.contains("code") || n.contains("کۆد")
+                    || n.contains("رمز"));
+    }
+
+    /** Pilot instructions appended to AGENTS.md / CLAUDE.md ONLY
+     *  while Pilot mode is on (3.50). Same text for both chats. */
+    public static String pilotChatPrompt() {
+        return "ULTRON PILOT v3.50 (inside this chat; inspired by "
+            + "OpenUltron Pilot, Apache-2.0, native implementation): "
+            + "You operate the user real Android phone through the "
+            + "cyber-phone MCP pilot_* tools. You are the planner; "
+            + "the model selected in this chat is the brain. LOOP, "
+            + "exactly like the original: 1) pilot_snapshot first, "
+            + "read the element list (#id label [rid] bounds "
+            + "click/edit/scroll/password). 2) ONE action per step: "
+            + "pilot_tap / pilot_scroll / pilot_type / "
+            + "pilot_open_app / pilot_back / pilot_home / "
+            + "pilot_wait. Prefer tap by #id, never invent ids, "
+            + "coordinates only when no element matches. 3) After "
+            + "EVERY action pilot_snapshot again and VERIFY the "
+            + "result on screen before the next step and before "
+            + "claiming done; if unchanged, change strategy, never "
+            + "repeat the same failed step. Max 25 steps, then stop "
+            + "and ask the user to say continue. SAFETY: before "
+            + "anything that sends, posts, buys, pays, deletes or "
+            + "submits, the tool returns CONFIRM_REQUIRED - ask the "
+            + "user in this chat Yes/No, and only if they clearly "
+            + "say yes call again with confirmed=true; a No ends "
+            + "that action. Never type passwords, PINs, OTP codes "
+            + "or card numbers (tool refuses); never act in "
+            + "banking/payment/password apps (tool refuses); ask "
+            + "the user to do those parts themselves. STOP: if a "
+            + "tool returns STOPPED, stop at once and tell the user; "
+            + "only pilot_resume after they say continue. If a tool "
+            + "returns pilot-off or accessibility-off, tell the user "
+            + "in Sorani Kurdish to tap the Pilot toggle in the chat "
+            + "header (and enable Accessibility if asked), then "
+            + "retry. OTHER ULTRON TOOLS, same in both chats: "
+            + "pilot_instant (flashlight/volume/battery/alarm/timer/"
+            + "music/call/settings/open app, no model needed), "
+            + "camera_capture (screen image; describe only what you "
+            + "can actually see, if you cannot view images say so "
+            + "honestly), memory_remember/recall/delete (never store "
+            + "passwords/codes/cards), routines_list/create/run/"
+            + "delete, weather, news, web_search. Reply in the user "
+            + "language (Sorani Kurdish by default). When finished, "
+            + "call pilot_done and report what the screen showed as "
+            + "proof, not just that steps ran.";
+    }
+
     // ---------------- self check (JVM tests) ----------------
 
     public static String selfCheck() {
@@ -469,6 +562,22 @@ public final class PilotLogic {
         t.accept("volume-ku", i6 != null && i6[1].equals("up"));
         t.accept("instant-null",
                 parseInstantExtra("write an essay about history") == null);
+        String[] i7 = parseInstantExtra("next song");
+        t.accept("music-next", i7 != null && i7[0].equals("music"));
+        String[] i8 = parseInstantExtra("call +9647501234567");
+        t.accept("call-num", i8 != null && i8[0].equals("call"));
+        String[] i9 = parseInstantExtra("wifi settings");
+        t.accept("wifi-settings", i9 != null
+                && i9[0].equals("settings") && i9[1].equals("wifi"));
+        t.accept("secret-memory", looksSecret("my password is abc123"));
+        t.accept("secret-card", looksSecret("4111 1111 1111 1111"));
+        t.accept("not-secret-memory",
+                !looksSecret("I park on level 3"));
+        String pp = pilotChatPrompt();
+        t.accept("pilot-prompt", pp.contains("pilot_snapshot")
+                && pp.contains("CONFIRM_REQUIRED")
+                && pp.contains("VERIFY")
+                && pp.contains("Max 25 steps"));
         String snap = "window=com.x nodes=2\n#0 Send [send_button] Button "
                 + "0,0-100,50 c=50,25 click\n#1 Search [search_box] "
                 + "EditText 0,60-100,110 c=50,85 edit\n";

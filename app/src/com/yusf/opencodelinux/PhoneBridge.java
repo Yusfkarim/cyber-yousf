@@ -41,7 +41,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.URLEncoder;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.util.Base64;
+import java.io.ByteArrayOutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
@@ -1135,6 +1141,19 @@ public class PhoneBridge {
                 return "OK focus notes cleared\n";
             case "/phone/fast/reflect":
                 return reflect() + "\n";
+            case "/phone/pilot/mode": {
+                boolean on = !"0".equals(q.getOrDefault("on", "1"));
+                return pilotModeSet(on) + "\n";
+            }
+            case "/phone/pilot/stop":
+                return pilotCall("pilot_stop", new JSONObject()) + "\n";
+            case "/phone/pilot/status":
+                return pilotCall("pilot_status", new JSONObject()) + "\n";
+            case "/phone/pilot/instant": {
+                JSONObject ia = new JSONObject();
+                ia.put("command", q.getOrDefault("cmd", body.trim()));
+                return pilotCall("pilot_instant", ia) + "\n";
+            }
             case "/phone/mcp":
                 return mcp(body);
             case "/phone/fast/do": {
@@ -2650,7 +2669,7 @@ public class PhoneBridge {
                         new JSONObject().put("tools", new JSONObject()));
                 JSONObject info = new JSONObject();
                 info.put("name", "cyber-phone");
-                info.put("version", "3.32");
+                info.put("version", "3.50");
                 result.put("serverInfo", info);
                 return mcpResult(id, result);
             }
@@ -2666,11 +2685,19 @@ public class PhoneBridge {
                 boolean isError = text.startsWith("FAIL")
                         || text.startsWith("AMBIGUOUS")
                         || text.startsWith("STOPPED")
-                        || text.startsWith("PAUSED");
+                        || text.startsWith("PAUSED")
+                        || text.startsWith("CONFIRM_REQUIRED")
+                        || text.startsWith("REFUSED");
                 JSONObject result = new JSONObject();
                 org.json.JSONArray content = new org.json.JSONArray();
                 content.put(new JSONObject().put("type", "text")
                         .put("text", text));
+                if (name.equals("camera_capture") && !isError) {
+                    String b64 = pilotCameraBase64();
+                    if (b64 != null) content.put(new JSONObject()
+                            .put("type", "image").put("data", b64)
+                            .put("mimeType", "image/jpeg"));
+                }
                 result.put("content", content);
                 result.put("isError", isError);
                 return mcpResult(id, result);
@@ -2731,6 +2758,111 @@ public class PhoneBridge {
         tools.put(mcpTool("session_stop",
                 "Stop execution immediately, incl. inside wait.",
                 new JSONObject()));
+
+        // ---- 3.50 Ultron Pilot inside OpenCode + Claude chats ----
+        tools.put(mcpTool("pilot_snapshot",
+                "Ultron Pilot: read current screen elements (#id label "
+                + "[rid] bounds click/edit/scroll/password, passwords "
+                + "masked). Call first and after every action to verify.",
+                new JSONObject()));
+        JSONObject tapP = new JSONObject();
+        tapP.put("id", new JSONObject().put("type", "integer")
+                .put("description", "element #id from pilot_snapshot"));
+        tapP.put("label", new JSONObject().put("type", "string")
+                .put("description", "element label if no id"));
+        tapP.put("x", new JSONObject().put("type", "integer"));
+        tapP.put("y", new JSONObject().put("type", "integer"));
+        tapP.put("confirmed", new JSONObject().put("type", "boolean")
+                .put("description", "true ONLY after user said Yes to "
+                        + "a CONFIRM_REQUIRED send/post/buy/delete"));
+        tools.put(mcpTool("pilot_tap",
+                "Tap one element. Risky send/post/buy/delete taps "
+                + "return CONFIRM_REQUIRED until confirmed=true.",
+                tapP));
+        JSONObject scrollP = new JSONObject();
+        scrollP.put("direction", new JSONObject().put("type", "string")
+                .put("description", "down|up"));
+        tools.put(mcpTool("pilot_scroll", "Scroll the screen.", scrollP));
+        JSONObject typeP = new JSONObject();
+        typeP.put("text", new JSONObject().put("type", "string"));
+        typeP.put("id", new JSONObject().put("type", "integer")
+                .put("description", "edit field #id"));
+        typeP.put("label", new JSONObject().put("type", "string"));
+        tools.put(mcpTool("pilot_type",
+                "Type into an edit field. Password/OTP fields refused.",
+                typeP));
+        JSONObject openP = new JSONObject();
+        openP.put("app", new JSONObject().put("type", "string")
+                .put("description", "app name or package"));
+        tools.put(mcpTool("pilot_open_app",
+                "Open an app by name/package. Banking/password apps "
+                + "refused.", openP));
+        tools.put(mcpTool("pilot_back", "Android Back.", new JSONObject()));
+        tools.put(mcpTool("pilot_home", "Android Home.", new JSONObject()));
+        JSONObject waitP = new JSONObject();
+        waitP.put("seconds", new JSONObject().put("type", "integer"));
+        waitP.put("text", new JSONObject().put("type", "string")
+                .put("description", "wait until this text appears"));
+        tools.put(mcpTool("pilot_wait", "Wait seconds or for text.",
+                waitP));
+        tools.put(mcpTool("pilot_status",
+                "Pilot mode/state/accessibility/foreground app.",
+                new JSONObject()));
+        tools.put(mcpTool("pilot_stop",
+                "Stop Pilot actions immediately.", new JSONObject()));
+        tools.put(mcpTool("pilot_resume",
+                "Resume Pilot after stop, only when user said continue.",
+                new JSONObject()));
+        JSONObject doneP = new JSONObject();
+        doneP.put("summary", new JSONObject().put("type", "string"));
+        tools.put(mcpTool("pilot_done",
+                "Finish: hide STOP overlay, back to background mode. "
+                + "Call only after verifying result on screen.", doneP));
+        JSONObject instP = new JSONObject();
+        instP.put("command", new JSONObject().put("type", "string")
+                .put("description", "e.g. flashlight on, alarm 7:30, "
+                        + "battery, volume up, next song, call 0750..., "
+                        + "wifi settings, open Calculator (ku/ar/en)"));
+        tools.put(mcpTool("pilot_instant",
+                "Instant Ultron command, no planning needed.", instP));
+        tools.put(mcpTool("camera_capture",
+                "Capture screen image for vision models (returned as "
+                + "image + file path). Protected screens may be black.",
+                new JSONObject()));
+        JSONObject memP = new JSONObject();
+        memP.put("text", new JSONObject().put("type", "string"));
+        tools.put(mcpTool("memory_remember",
+                "Remember a fact locally. Secrets refused.", memP));
+        JSONObject recP = new JSONObject();
+        recP.put("query", new JSONObject().put("type", "string"));
+        tools.put(mcpTool("memory_recall",
+                "Recall remembered facts matching query (empty=all).",
+                recP));
+        tools.put(mcpTool("memory_delete",
+                "Delete remembered facts matching text.", memP));
+        tools.put(mcpTool("routines_list", "List Ultron routines.",
+                new JSONObject()));
+        JSONObject rouP = new JSONObject();
+        rouP.put("name", new JSONObject().put("type", "string"));
+        rouP.put("commands", new JSONObject().put("type", "string")
+                .put("description", "instant commands separated by ;;"));
+        tools.put(mcpTool("routines_create",
+                "Create routine: name + instant commands separated ;;",
+                rouP));
+        JSONObject runP = new JSONObject();
+        runP.put("name", new JSONObject().put("type", "string"));
+        tools.put(mcpTool("routines_run", "Run a saved routine.", runP));
+        tools.put(mcpTool("routines_delete", "Delete a routine.", runP));
+        JSONObject cityP = new JSONObject();
+        cityP.put("city", new JSONObject().put("type", "string"));
+        tools.put(mcpTool("weather", "Current weather for a city.",
+                cityP));
+        tools.put(mcpTool("news", "Latest world news headlines.",
+                new JSONObject()));
+        JSONObject searchP = new JSONObject();
+        searchP.put("query", new JSONObject().put("type", "string"));
+        tools.put(mcpTool("web_search", "Search the web, top results.",
+                searchP));
         return tools;
     }
 
@@ -2772,7 +2904,714 @@ public class PhoneBridge {
                 PhoneAccessibilityService.stopWith("session_stop");
                 return "STOPPED";
             default:
+                if (name.startsWith("pilot_")
+                        || name.equals("camera_capture")
+                        || name.startsWith("memory_")
+                        || name.startsWith("routines_")
+                        || name.equals("weather") || name.equals("news")
+                        || name.equals("web_search"))
+                    return pilotCall(name, args);
                 return "FAIL unknown-tool: " + name;
+        }
+    }
+
+    // ---------- 3.50 Ultron Pilot inside OpenCode + Claude chats ----------
+    // Same tools, safety and stop in both chats; the model selected
+    // in the chat is the planner. Inspired by OpenUltron Pilot
+    // (Apache-2.0); native implementation, no code copied.
+
+    private String pilotModeSet(boolean on) {
+        PhoneAccessibilityService.pilotMode = on;
+        if (on) {
+            PhoneAccessibilityService.resume();
+            PhoneAccessibilityService.mode = "drive";
+            PhoneAccessibilityService.pilotState = "idle";
+        } else {
+            PhoneAccessibilityService.stopWith("pilot-off");
+            PhoneAccessibilityService.mode = "background";
+            PhoneAccessibilityService.pilotState = "idle";
+            PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+            if (svc != null) svc.hidePilotStop();
+        }
+        return "OK pilot=" + (on ? "on" : "off")
+                + " accessibility=" + (PhoneAccessibilityService.instance != null
+                        ? "enabled" : "NOT-enabled");
+    }
+
+    private String pilotGate() {
+        if (!PhoneAccessibilityService.pilotMode)
+            return "FAIL pilot-off: Pilot is OFF. Tell the user in "
+                    + "Sorani Kurdish to tap the Pilot toggle in the "
+                    + "chat header (Claude chat: /pilot), then retry.";
+        if (PhoneAccessibilityService.instance == null)
+            return "FAIL accessibility-off: tell the user in Sorani "
+                    + "Kurdish to tap the Pilot toggle and enable "
+                    + "Cyber Yousf in Android Accessibility settings, "
+                    + "then retry.";
+        if (PhoneAccessibilityService.stopped)
+            return "STOPPED " + PhoneAccessibilityService.pausedReason
+                    + " - stop now; only pilot_resume after the user "
+                    + "says continue.";
+        return null;
+    }
+
+    private String pilotSensitive() {
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        if (svc == null) return null;
+        String pkg = svc.windowPackage();
+        if (PilotLogic.sensitiveApp(pkg, appLabel(pkg)))
+            return "REFUSED sensitive-app: " + pkg + " - Pilot never "
+                    + "reads or acts in banking/payment/password apps. "
+                    + "Tell the user to do this part themselves.";
+        return null;
+    }
+
+    private void pilotActing() {
+        PhoneAccessibilityService.resume();
+        PhoneAccessibilityService.mode = "drive";
+        PhoneAccessibilityService.pilotState = "tool";
+        PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+        if (svc != null) svc.showPilotStop();
+    }
+
+    private String pilotCall(String name, JSONObject args) {
+        try {
+            switch (name) {
+                case "pilot_status": {
+                    PhoneAccessibilityService svc =
+                            PhoneAccessibilityService.instance;
+                    return "pilot=" + (PhoneAccessibilityService.pilotMode
+                            ? "on" : "off")
+                            + " state=" + PhoneAccessibilityService.pilotState
+                            + " accessibility=" + (svc != null
+                                    ? "enabled" : "NOT-enabled")
+                            + " stopped=" + PhoneAccessibilityService.stopped
+                            + " window=" + (svc == null ? "-"
+                                    : svc.windowPackage());
+                }
+                case "pilot_stop": {
+                    PhoneAccessibilityService.stopWith("pilot-stop");
+                    PhoneAccessibilityService.pilotState = "idle";
+                    PhoneAccessibilityService.mode = "background";
+                    PhoneAccessibilityService svc =
+                            PhoneAccessibilityService.instance;
+                    if (svc != null) svc.hidePilotStop();
+                    return "STOPPED pilot actions halted immediately";
+                }
+                case "pilot_resume": {
+                    if (!PhoneAccessibilityService.pilotMode)
+                        return pilotGate();
+                    PhoneAccessibilityService.resume();
+                    PhoneAccessibilityService.mode = "drive";
+                    PhoneAccessibilityService.pilotState = "idle";
+                    return "OK pilot resumed";
+                }
+                case "pilot_done": {
+                    PhoneAccessibilityService.pilotState = "done";
+                    PhoneAccessibilityService.mode = "background";
+                    PhoneAccessibilityService svc =
+                            PhoneAccessibilityService.instance;
+                    if (svc != null) svc.hidePilotStop();
+                    return "OK pilot done: " + args.optString("summary", "");
+                }
+                case "pilot_instant":
+                    return pilotInstant(args.optString("command", ""));
+                case "memory_remember": return pilotMemoryRemember(
+                        args.optString("text", ""));
+                case "memory_recall": return pilotMemoryRecall(
+                        args.optString("query", ""));
+                case "memory_delete": return pilotMemoryDelete(
+                        args.optString("text", ""));
+                case "routines_list": return pilotRoutinesList();
+                case "routines_create": return pilotRoutinesCreate(
+                        args.optString("name", ""),
+                        args.optString("commands", ""));
+                case "routines_run": return pilotRoutinesRun(
+                        args.optString("name", ""));
+                case "routines_delete": return pilotRoutinesDelete(
+                        args.optString("name", ""));
+                case "weather": return pilotWeather(
+                        args.optString("city", ""));
+                case "news": return pilotNews();
+                case "web_search": return pilotWebSearch(
+                        args.optString("query", ""));
+                case "camera_capture": {
+                    String g = pilotGate();
+                    if (g != null) return g;
+                    String s = pilotSensitive();
+                    if (s != null) return s;
+                    Map<String, String> q = new HashMap<>();
+                    q.put("path", "/storage/emulated/0/Pictures/"
+                            + "cyber-pilot.png");
+                    String r = route("POST", "/phone/screen/capture",
+                            q, "");
+                    return "OK image=/storage/emulated/0/Pictures/"
+                            + "cyber-pilot.png " + r.trim()
+                            + "\nDescribe only what you can actually "
+                            + "see in the image; if you cannot view "
+                            + "images, say so honestly.";
+                }
+                default: break;
+            }
+            // acting tools below need Pilot on + accessibility
+            String gate = pilotGate();
+            if (gate != null) return gate;
+            String sens = pilotSensitive();
+            if (sens != null && !name.equals("pilot_back")
+                    && !name.equals("pilot_home")) return sens;
+            PhoneAccessibilityService svc = PhoneAccessibilityService.instance;
+            pilotActing();
+            switch (name) {
+                case "pilot_snapshot": {
+                    PhoneAccessibilityService.pilotState = "thinking";
+                    String snap = svc.snapshot("concise", false);
+                    if (snap.length() > 12000)
+                        snap = snap.substring(0, 12000);
+                    return "pilot=on window=" + svc.windowPackage()
+                            + "\n" + snap;
+                }
+                case "pilot_tap": {
+                    int id = args.has("id") ? args.optInt("id", -1) : -1;
+                    String label = args.optString("label", "");
+                    if (id >= 0) {
+                        String[] lab = PilotLogic.snapshotLabel(
+                                svc.snapshot("concise", false), id);
+                        if (label.isEmpty()) label = lab[0];
+                        if (PilotLogic.riskyLabel(lab[0], lab[1])
+                                && !args.optBoolean("confirmed", false))
+                            return "CONFIRM_REQUIRED tap \"" + lab[0]
+                                    + "\": ask the user in this chat "
+                                    + "Yes/No first; only if they clearly "
+                                    + "say yes, call pilot_tap again with "
+                                    + "confirmed=true. A No ends it.";
+                    } else if (!label.isEmpty()
+                            && PilotLogic.riskyLabel(label, "")
+                            && !args.optBoolean("confirmed", false)) {
+                        return "CONFIRM_REQUIRED tap \"" + label
+                                + "\": ask the user in this chat Yes/No "
+                                + "first; only if they clearly say yes, "
+                                + "call pilot_tap again confirmed=true.";
+                    }
+                    String r;
+                    if (id >= 0) r = fastAct("id", String.valueOf(id));
+                    else if (args.has("x") && args.has("y"))
+                        r = fastAct("tapxy", args.optInt("x") + ","
+                                + args.optInt("y"));
+                    else if (!label.isEmpty()) r = fastAct("click", label);
+                    else return "FAIL pilot_tap needs id, label or x/y";
+                    return r + "\nVERIFY: pilot_snapshot now and check "
+                            + "the result on screen before next step.";
+                }
+                case "pilot_scroll":
+                    return fastAct("scroll",
+                            "up".equals(args.optString("direction", "down"))
+                                    ? "up" : "down")
+                            + "\nVERIFY: pilot_snapshot now.";
+                case "pilot_type": {
+                    String text = args.optString("text", "");
+                    int id = args.has("id") ? args.optInt("id", -1) : -1;
+                    String label = args.optString("label", "");
+                    if (id >= 0) {
+                        String[] lab = PilotLogic.snapshotLabel(
+                                svc.snapshot("concise", false), id);
+                        if (label.isEmpty()) label = lab[0];
+                        if (PilotLogic.secretField(lab[0], lab[1]))
+                            return "REFUSED secret-field: Pilot never "
+                                    + "types passwords/PIN/OTP. Tell the "
+                                    + "user to type it themselves.";
+                    } else if (PilotLogic.secretField(label, "")) {
+                        return "REFUSED secret-field: Pilot never types "
+                                + "passwords/PIN/OTP.";
+                    }
+                    if (text.isEmpty()) return "FAIL pilot_type no text";
+                    String r = fastAct("type", text, "", id, label,
+                            false, 10);
+                    return r + "\nVERIFY: pilot_snapshot now.";
+                }
+                case "pilot_open_app": {
+                    String app = args.optString("app", "");
+                    if (app.isEmpty()) return "FAIL pilot_open_app no app";
+                    if (PilotLogic.sensitiveApp(app, app))
+                        return "REFUSED sensitive-app: " + app;
+                    String r = fastAct("open", app);
+                    sleepMs(900);
+                    String s2 = pilotSensitive();
+                    if (s2 != null) return r + "\n" + s2;
+                    return r + "\nVERIFY: pilot_snapshot now.";
+                }
+                case "pilot_back":
+                    return fastAct("back", "")
+                            + "\nVERIFY: pilot_snapshot now.";
+                case "pilot_home":
+                    return fastAct("home", "")
+                            + "\nVERIFY: pilot_snapshot now.";
+                case "pilot_wait": {
+                    String text = args.optString("text", "");
+                    int secs = Math.max(1, Math.min(30,
+                            args.optInt("seconds", 3)));
+                    if (!text.isEmpty())
+                        return fastAct("wait", text, "", -1, "", false,
+                                secs) + "\nVERIFY: pilot_snapshot now.";
+                    long end = System.currentTimeMillis() + secs * 1000L;
+                    while (System.currentTimeMillis() < end) {
+                        if (PhoneAccessibilityService.stopped)
+                            return "STOPPED during wait";
+                        sleepMs(200);
+                    }
+                    return "OK waited " + secs
+                            + "s\nVERIFY: pilot_snapshot now.";
+                }
+                default:
+                    return "FAIL unknown-tool: " + name;
+            }
+        } catch (Exception e) {
+            return "FAIL pilot: " + e.getMessage();
+        }
+    }
+
+    private String pilotCameraBase64() {
+        try {
+            File f = new File("/storage/emulated/0/Pictures/"
+                    + "cyber-pilot.png");
+            if (!f.exists() || f.length() == 0) return null;
+            Bitmap bmp = BitmapFactory.decodeFile(f.getPath());
+            if (bmp == null) return null;
+            int w = bmp.getWidth(), h = bmp.getHeight();
+            if (w > 720) {
+                bmp = Bitmap.createScaledBitmap(bmp, 720,
+                        Math.max(1, h * 720 / w), true);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.JPEG, 72, out);
+            return Base64.encodeToString(out.toByteArray(),
+                    Base64.NO_WRAP);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // ---- instant commands (original Ultron, no model) ----
+    private String pilotInstant(String command) {
+        String cmd = command == null ? "" : command.trim();
+        if (cmd.isEmpty()) return "FAIL pilot_instant no command";
+        String[] inst = PilotLogic.parseInstantExtra(cmd);
+        if (inst == null) inst = FastLogic.parseInstant(cmd);
+        if (inst == null)
+            return "FAIL not-instant-command: " + cmd
+                    + " (task-like text: use pilot_snapshot + steps)";
+        return pilotInstantExec(inst[0], inst[1]);
+    }
+
+    private String pilotInstantExec(String verb, String arg) {
+        try {
+            switch (verb) {
+                case "flashlight": {
+                    android.hardware.camera2.CameraManager cm =
+                            (android.hardware.camera2.CameraManager)
+                                    context.getSystemService(
+                                            Context.CAMERA_SERVICE);
+                    String camId = null;
+                    for (String id : cm.getCameraIdList()) {
+                        Boolean flash = cm.getCameraCharacteristics(id)
+                                .get(android.hardware.camera2
+                                        .CameraCharacteristics
+                                        .FLASH_INFO_AVAILABLE);
+                        if (Boolean.TRUE.equals(flash)) {
+                            camId = id; break;
+                        }
+                    }
+                    if (camId == null) return "FAIL no-flashlight";
+                    boolean on = !"off".equals(arg);
+                    if ("toggle".equals(arg)) {
+                        boolean cur = context.getSharedPreferences(
+                                "cyber", Context.MODE_PRIVATE)
+                                .getBoolean("pilotTorch", false);
+                        on = !cur;
+                    }
+                    cm.setTorchMode(camId, on);
+                    context.getSharedPreferences("cyber",
+                            Context.MODE_PRIVATE).edit()
+                            .putBoolean("pilotTorch", on).apply();
+                    return "OK flashlight " + (on ? "on" : "off");
+                }
+                case "volume": {
+                    android.media.AudioManager am =
+                            (android.media.AudioManager)
+                                    context.getSystemService(
+                                            Context.AUDIO_SERVICE);
+                    int dir = "up".equals(arg)
+                            ? android.media.AudioManager.ADJUST_RAISE
+                            : "down".equals(arg)
+                            ? android.media.AudioManager.ADJUST_LOWER
+                            : android.media.AudioManager.ADJUST_MUTE;
+                    am.adjustStreamVolume(
+                            android.media.AudioManager.STREAM_MUSIC, dir,
+                            android.media.AudioManager.FLAG_SHOW_UI);
+                    return "OK volume " + arg;
+                }
+                case "battery": {
+                    android.os.BatteryManager bm =
+                            (android.os.BatteryManager)
+                                    context.getSystemService(
+                                            Context.BATTERY_SERVICE);
+                    int pct = bm.getIntProperty(android.os.BatteryManager
+                            .BATTERY_PROPERTY_CAPACITY);
+                    return "OK battery " + pct + "%";
+                }
+                case "alarm": {
+                    String[] hm = arg.split(":");
+                    Intent i = new Intent(
+                            android.provider.AlarmClock.ACTION_SET_ALARM);
+                    i.putExtra(android.provider.AlarmClock.EXTRA_HOUR,
+                            Integer.parseInt(hm[0]));
+                    i.putExtra(android.provider.AlarmClock.EXTRA_MINUTES,
+                            hm.length > 1 ? Integer.parseInt(hm[1]) : 0);
+                    i.putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI,
+                            true);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(i);
+                    return "OK alarm " + arg;
+                }
+                case "timer": {
+                    Intent i = new Intent(
+                            android.provider.AlarmClock.ACTION_SET_TIMER);
+                    i.putExtra(android.provider.AlarmClock.EXTRA_LENGTH,
+                            Integer.parseInt(arg));
+                    i.putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI,
+                            true);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(i);
+                    return "OK timer " + arg + "s";
+                }
+                case "music": {
+                    android.media.AudioManager am =
+                            (android.media.AudioManager)
+                                    context.getSystemService(
+                                            Context.AUDIO_SERVICE);
+                    int code = "next".equals(arg)
+                            ? android.view.KeyEvent.KEYCODE_MEDIA_NEXT
+                            : "prev".equals(arg)
+                            ? android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                            : "pause".equals(arg)
+                            ? android.view.KeyEvent.KEYCODE_MEDIA_PAUSE
+                            : android.view.KeyEvent.KEYCODE_MEDIA_PLAY;
+                    am.dispatchMediaKeyEvent(new android.view.KeyEvent(
+                            android.view.KeyEvent.ACTION_DOWN, code));
+                    am.dispatchMediaKeyEvent(new android.view.KeyEvent(
+                            android.view.KeyEvent.ACTION_UP, code));
+                    return "OK music " + arg;
+                }
+                case "play": {
+                    Intent i = new Intent(Intent.ACTION_SEARCH);
+                    i.setPackage("com.google.android.youtube");
+                    i.putExtra("query", arg);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try {
+                        context.startActivity(i);
+                    } catch (Exception e) {
+                        Intent w = new Intent(Intent.ACTION_VIEW,
+                                Uri.parse("https://www.youtube.com/"
+                                        + "results?search_query="
+                                        + URLEncoder.encode(arg, "UTF-8")));
+                        w.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        context.startActivity(w);
+                    }
+                    return "OK play " + arg;
+                }
+                case "call": {
+                    Intent i = new Intent(Intent.ACTION_DIAL,
+                            Uri.parse("tel:" + arg));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(i);
+                    return "OK dialer opened for " + arg
+                            + " (user presses call)";
+                }
+                case "settings": {
+                    Intent i = new Intent("wifi".equals(arg)
+                            ? Settings.ACTION_WIFI_SETTINGS
+                            : Settings.ACTION_SETTINGS);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(i);
+                    return "OK settings " + arg;
+                }
+                case "open": {
+                    if (PilotLogic.sensitiveApp(arg, arg))
+                        return "REFUSED sensitive-app: " + arg;
+                    PhoneAccessibilityService.pilotMode = true;
+                    pilotActing();
+                    return fastAct("open", arg);
+                }
+                case "back": case "home": case "recents":
+                case "notifications": case "scroll-down":
+                case "scroll-up": case "tap": case "id":
+                case "type": case "wait": case "snapshot": {
+                    String g = pilotGate();
+                    if (g != null) return g;
+                    pilotActing();
+                    if (verb.equals("snapshot"))
+                        return pilotCall("pilot_snapshot",
+                                new JSONObject());
+                    if (verb.equals("tap")) {
+                        if (PilotLogic.riskyLabel(arg, ""))
+                            return "CONFIRM_REQUIRED tap \"" + arg
+                                    + "\": ask user Yes/No in chat first.";
+                        return fastAct("click", arg);
+                    }
+                    if (verb.equals("id")) return fastAct("id", arg);
+                    if (verb.equals("type")) return fastAct("type", arg);
+                    if (verb.equals("wait"))
+                        return fastAct("wait", arg, "", -1, "", false, 15);
+                    if (verb.startsWith("scroll"))
+                        return fastAct("scroll",
+                                verb.equals("scroll-up") ? "up" : "down");
+                    return fastAct(verb, "");
+                }
+                default:
+                    return "FAIL unknown-instant: " + verb;
+            }
+        } catch (Exception e) {
+            return "FAIL instant " + verb + ": " + e.getMessage();
+        }
+    }
+
+    // ---- memory / routines (local files, secrets refused) ----
+    private File pilotFile(String name) {
+        return new File(context.getFilesDir(), name);
+    }
+
+    private java.util.List<String> pilotReadLines(String name) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        try {
+            File f = pilotFile(name);
+            if (!f.exists()) return out;
+            BufferedReader br = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(f), StandardCharsets.UTF_8));
+            String line;
+            while ((line = br.readLine()) != null)
+                if (!line.trim().isEmpty()) out.add(line);
+            br.close();
+        } catch (Exception ignored) { }
+        return out;
+    }
+
+    private void pilotWriteLines(String name,
+                                 java.util.List<String> lines)
+            throws Exception {
+        File f = pilotFile(name);
+        try (OutputStream os = new FileOutputStream(f)) {
+            for (String l : lines)
+                os.write((l + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private String pilotMemoryRemember(String text) throws Exception {
+        String t = text == null ? "" : text.trim();
+        if (t.isEmpty()) return "FAIL memory_remember no text";
+        if (PilotLogic.looksSecret(t))
+            return "REFUSED secret-memory: passwords/codes/cards are "
+                    + "never stored.";
+        java.util.List<String> lines = pilotReadLines("ultron-memory.txt");
+        lines.add(t.replace("\n", " "));
+        pilotWriteLines("ultron-memory.txt", lines);
+        return "OK remembered (" + lines.size() + " facts)";
+    }
+
+    private String pilotMemoryRecall(String query) {
+        java.util.List<String> lines = pilotReadLines("ultron-memory.txt");
+        String q = query == null ? "" : query.trim().toLowerCase();
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        for (String l : lines) {
+            if (q.isEmpty() || l.toLowerCase().contains(q)
+                    || q.contains(l.toLowerCase())) {
+                sb.append("- ").append(l).append("\n");
+                n++;
+            }
+        }
+        if (n == 0) {
+            // loose recall: return all so the model can match meaning
+            for (String l : lines) sb.append("- ").append(l).append("\n");
+            n = lines.size();
+        }
+        return n == 0 ? "OK memory empty"
+                : "OK memory " + n + " fact(s):\n" + sb;
+    }
+
+    private String pilotMemoryDelete(String text) throws Exception {
+        String t = text == null ? "" : text.trim().toLowerCase();
+        if (t.isEmpty()) return "FAIL memory_delete no text";
+        java.util.List<String> lines = pilotReadLines("ultron-memory.txt");
+        int before = lines.size();
+        lines.removeIf(l -> l.toLowerCase().contains(t));
+        pilotWriteLines("ultron-memory.txt", lines);
+        return "OK memory deleted " + (before - lines.size())
+                + ", left " + lines.size();
+    }
+
+    private String pilotRoutinesList() {
+        java.util.List<String> lines =
+                pilotReadLines("ultron-routines.txt");
+        if (lines.isEmpty()) return "OK routines empty";
+        StringBuilder sb = new StringBuilder("OK routines:\n");
+        for (String l : lines) sb.append("- ").append(l).append("\n");
+        return sb.toString();
+    }
+
+    private String pilotRoutinesCreate(String name, String commands)
+            throws Exception {
+        String n = name == null ? "" : name.trim();
+        String c = commands == null ? "" : commands.trim();
+        if (n.isEmpty() || c.isEmpty())
+            return "FAIL routines_create needs name + commands (;;)";
+        java.util.List<String> lines =
+                pilotReadLines("ultron-routines.txt");
+        lines.removeIf(l -> l.toLowerCase().startsWith(
+                n.toLowerCase() + "\t"));
+        lines.add(n.replace("\t", " ") + "\t"
+                + c.replace("\n", " "));
+        pilotWriteLines("ultron-routines.txt", lines);
+        return "OK routine saved: " + n;
+    }
+
+    private String pilotRoutinesDelete(String name) throws Exception {
+        String n = name == null ? "" : name.trim().toLowerCase();
+        java.util.List<String> lines =
+                pilotReadLines("ultron-routines.txt");
+        int before = lines.size();
+        lines.removeIf(l -> l.toLowerCase().startsWith(n + "\t"));
+        pilotWriteLines("ultron-routines.txt", lines);
+        return "OK routines deleted " + (before - lines.size());
+    }
+
+    private String pilotRoutinesRun(String name) {
+        String n = name == null ? "" : name.trim().toLowerCase();
+        for (String l : pilotReadLines("ultron-routines.txt")) {
+            int tab = l.indexOf('\t');
+            if (tab < 0) continue;
+            if (!l.substring(0, tab).trim().toLowerCase().equals(n))
+                continue;
+            StringBuilder sb = new StringBuilder("routine ")
+                    .append(name).append(":\n");
+            for (String cmd : l.substring(tab + 1).split(";;")) {
+                String c = cmd.trim();
+                if (c.isEmpty()) continue;
+                sb.append(c).append(" -> ")
+                        .append(pilotInstant(c)).append("\n");
+                if (PhoneAccessibilityService.stopped) {
+                    sb.append("STOPPED\n");
+                    break;
+                }
+            }
+            return sb.toString();
+        }
+        return "FAIL routine-not-found: " + name
+                + " (routines_list shows saved ones)";
+    }
+
+    // ---- weather / news / search (no keys) ----
+    private String pilotHttpGet(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection)
+                new java.net.URL(url).openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(12000);
+        c.setRequestProperty("User-Agent", "CyberYousf/3.50");
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                c.getInputStream(), StandardCharsets.UTF_8))) {
+            char[] buf = new char[8192];
+            int n;
+            while ((n = br.read(buf)) > 0) {
+                sb.append(buf, 0, n);
+                if (sb.length() > 300000) break;
+            }
+        } finally {
+            c.disconnect();
+        }
+        return sb.toString();
+    }
+
+    private String pilotWeather(String city) {
+        try {
+            String c = city == null || city.trim().isEmpty()
+                    ? "Erbil" : city.trim();
+            String geo = pilotHttpGet("https://geocoding-api.open-meteo"
+                    + ".com/v1/search?count=1&name="
+                    + URLEncoder.encode(c, "UTF-8"));
+            JSONObject g = new JSONObject(geo);
+            org.json.JSONArray results = g.optJSONArray("results");
+            if (results == null || results.length() == 0)
+                return "FAIL weather city-not-found: " + c;
+            JSONObject place = results.getJSONObject(0);
+            String fc = pilotHttpGet("https://api.open-meteo.com/v1/"
+                    + "forecast?current=temperature_2m,weather_code,"
+                    + "wind_speed_10m&latitude=" + place.getDouble("latitude")
+                    + "&longitude=" + place.getDouble("longitude"));
+            JSONObject cur = new JSONObject(fc).getJSONObject("current");
+            return "OK weather " + place.optString("name", c)
+                    + " " + cur.optDouble("temperature_2m") + "C"
+                    + " wind " + cur.optDouble("wind_speed_10m")
+                    + " km/h code " + cur.optInt("weather_code")
+                    + " (Open-Meteo)";
+        } catch (Exception e) {
+            return "FAIL weather: " + e.getMessage();
+        }
+    }
+
+    private String pilotNews() {
+        try {
+            String xml = pilotHttpGet(
+                    "https://feeds.bbci.co.uk/news/world/rss.xml");
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("<item>.*?<title>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</title>",
+                            java.util.regex.Pattern.DOTALL)
+                    .matcher(xml);
+            StringBuilder sb = new StringBuilder("OK news (BBC World):\n");
+            int n = 0;
+            while (m.find() && n < 5) {
+                sb.append("- ").append(m.group(1).trim()).append("\n");
+                n++;
+            }
+            return n == 0 ? "FAIL news empty" : sb.toString();
+        } catch (Exception e) {
+            return "FAIL news: " + e.getMessage();
+        }
+    }
+
+    private String pilotWebSearch(String query) {
+        try {
+            String q = query == null ? "" : query.trim();
+            if (q.isEmpty()) return "FAIL web_search no query";
+            String json = pilotHttpGet("https://api.duckduckgo.com/?q="
+                    + URLEncoder.encode(q, "UTF-8")
+                    + "&format=json&no_html=1&skip_disambig=1");
+            JSONObject o = new JSONObject(json);
+            StringBuilder sb = new StringBuilder("OK search: ")
+                    .append(q).append("\n");
+            String abs = o.optString("AbstractText", "");
+            if (!abs.isEmpty())
+                sb.append(abs).append("\n")
+                        .append(o.optString("AbstractURL", ""))
+                        .append("\n");
+            org.json.JSONArray topics = o.optJSONArray("RelatedTopics");
+            int n = 0;
+            if (topics != null) {
+                for (int i = 0; i < topics.length() && n < 5; i++) {
+                    JSONObject t = topics.optJSONObject(i);
+                    if (t == null) continue;
+                    String text = t.optString("Text", "");
+                    if (text.isEmpty()) continue;
+                    sb.append("- ").append(text).append("\n  ")
+                            .append(t.optString("FirstURL", ""))
+                            .append("\n");
+                    n++;
+                }
+            }
+            if (abs.isEmpty() && n == 0)
+                return "FAIL search no-results for: " + q
+                        + " (try different words)";
+            return sb.toString();
+        } catch (Exception e) {
+            return "FAIL web_search: " + e.getMessage();
         }
     }
 

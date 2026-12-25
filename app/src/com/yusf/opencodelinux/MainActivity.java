@@ -119,6 +119,7 @@ public class MainActivity extends Activity {
     private LinearLayout termPanel;
     private EditText termInput;
     private TextView statusView;
+    private TextView pilotChatBtn, pilotOrbView; // 3.50 header toggle
     private ScrollView accessScroll;
     private TextView accessView;
     private EditText virtMacInput, jarvisKeyInput;
@@ -813,6 +814,46 @@ public class MainActivity extends Activity {
         langPill.setOnClickListener(v -> setAppLang(
                 "ku".equals(appLang) ? "ar" : "ar".equals(appLang) ? "en" : "ku"));
         header.addView(langPill);
+        // 3.50 Ultron Pilot toggle + red orb indicator in the shared
+        // chat header (visible over OpenCode and Claude alike).
+        // Indicator only - no separate Ultron screen/tab/panel.
+        LinearLayout pilotPill = new LinearLayout(this);
+        pilotPill.setOrientation(LinearLayout.HORIZONTAL);
+        pilotPill.setGravity(Gravity.CENTER);
+        pilotPill.setBackground(roundedBg(C_SECONDARY, C_BORDER, 13));
+        pilotPill.setPadding(dp(7), dp(2), dp(7), dp(2));
+        pilotPill.setElevation(dp(3));
+        LinearLayout.LayoutParams pilotLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(24));
+        pilotLp.setMargins(dp(6), 0, dp(2), 0);
+        pilotPill.setLayoutParams(pilotLp);
+        pilotOrbView = new TextView(this);
+        pilotOrbView.setText("\u25cf");
+        pilotOrbView.setTextSize(11);
+        pilotOrbView.setTextColor(Color.rgb(120, 110, 105));
+        pilotPill.addView(pilotOrbView);
+        pilotChatBtn = new TextView(this);
+        pilotChatBtn.setText(" Pilot");
+        pilotChatBtn.setTextSize(10);
+        pilotChatBtn.setTextColor(C_TEXT);
+        pilotChatBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        pilotChatBtn.setSingleLine(true);
+        pilotPill.addView(pilotChatBtn);
+        pilotPill.setOnClickListener(v -> togglePilotChat());
+        header.addView(pilotPill);
+        PhoneAccessibilityService.pilotMode = getSharedPreferences(
+                "cyber", MODE_PRIVATE).getBoolean("pilotChatMode", false);
+        refreshPilotChatToggle();
+        // orb state poll (idle/listening/thinking/tool/done colours)
+        final android.os.Handler pilotPoll = new android.os.Handler(
+                android.os.Looper.getMainLooper());
+        pilotPoll.postDelayed(new Runnable() {
+            @Override public void run() {
+                refreshPilotOrb();
+                pilotPoll.postDelayed(this, 900);
+            }
+        }, 900);
+
         // Subtle globe swing + pulse (hardware layer, tiny view, no lag).
         ObjectAnimator swing = ObjectAnimator.ofFloat(headerGlobeIcon, "rotation", -14f, 14f);
         swing.setDuration(2600);
@@ -1472,7 +1513,8 @@ public class MainActivity extends Activity {
         cardSubtitle(modeCard, "یەکەم جار Claude: پاکێجەکە (245 MB) بەخۆکار دادەبەزێت — ئەگەر پچڕا لەو شوێنەوە بەردەوام دەبێت و بە SHA-256 دەپشکنرێت، پاشان دەردەهێنرێت. Jarvis بەخۆکار لە کلیله‌کانی خۆت ڕێکدەخرێت (gpt-6.1-sol)؛ تەنها چاوەڕێ بکە تا FCC ئامادە دەبێت، پاشان لە Claude بپرسە.");
 
         // ---- 3.49 Ultron Pilot card ----
-        buildPilotCard(accessCol);
+        // 3.50: Ultron Pilot panel REMOVED from Access - Pilot
+        // lives only inside OpenCode + Claude chats (header toggle).
 
         // ---- MAC card ----
         LinearLayout macCard = accessCard(accessCol, "ic_network", "\u0646\u0627\u0648\u0646\u06cc\u0634\u0627\u0646\u06cc MAC");
@@ -3406,6 +3448,7 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception ignored) { }
             syncCustomPromptFiles(customPrompt());
+            syncPilotPromptFiles();
         } catch (Exception e) {
             log("PHONE.md write failed: " + e);
         }
@@ -4091,7 +4134,106 @@ public class MainActivity extends Activity {
     }
 
 
-    // ---------- 3.49 Ultron Pilot ----------
+
+    // ---------- 3.50 Ultron Pilot inside OpenCode + Claude chats ----
+    private boolean pilotChatOn() {
+        return PhoneAccessibilityService.pilotMode;
+    }
+
+    private void refreshPilotOrb() {
+        if (pilotOrbView == null) return;
+        String st = PhoneAccessibilityService.pilotState;
+        int col;
+        if (!pilotChatOn()) col = Color.rgb(120, 110, 105);
+        else if ("tool".equals(st)) col = Color.rgb(255, 70, 50);
+        else if ("thinking".equals(st)) col = Color.rgb(255, 140, 60);
+        else if ("done".equals(st)) col = Color.rgb(163, 197, 133);
+        else col = Color.rgb(220, 60, 45); // idle red orb, original
+        pilotOrbView.setTextColor(col);
+        float s = ("tool".equals(st) || "thinking".equals(st))
+                && pilotChatOn()
+                ? 1.25f + 0.2f * (float) Math.sin(
+                        System.currentTimeMillis() / 180.0)
+                : 1f;
+        pilotOrbView.setScaleX(s);
+        pilotOrbView.setScaleY(s);
+    }
+
+    private void refreshPilotChatToggle() {
+        if (pilotChatBtn != null)
+            pilotChatBtn.setText(pilotChatOn() ? " Pilot \u2713" : " Pilot");
+        refreshPilotOrb();
+    }
+
+    private void togglePilotChat() {
+        boolean on = !pilotChatOn();
+        PhoneAccessibilityService.pilotMode = on;
+        getSharedPreferences("cyber", MODE_PRIVATE).edit()
+                .putBoolean("pilotChatMode", on).apply();
+        if (on) {
+            PhoneAccessibilityService.resume();
+            PhoneAccessibilityService.mode = "drive";
+            PhoneAccessibilityService.pilotState = "idle";
+            if (PhoneAccessibilityService.instance == null) {
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("Ultron Pilot")
+                        .setMessage("\u0628\u06c6 \u0626\u06d5\u0648\u06d5\u06cc Pilot \u0644\u06d5\u0646\u0627\u0648 OpenCode \u0648 Claude \u0626\u06cc\u0634 \u0628\u06a9\u0627\u062a\u060c \u06cc\u06d5\u06a9 \u062c\u0627\u0631 Cyber Yousf \u0644\u06d5 \u0695\u06ce\u06a9\u062e\u0633\u062a\u0646\u06d5\u06a9\u0627\u0646\u06cc Accessibility \u0686\u0627\u0644\u0627\u06a9 \u0628\u06a9\u06d5.\n\n"
+                                + "Pilot \u0626\u06ce\u0633\u062a\u0627 \u062f\u0627\u06af\u06cc\u0631\u0633\u0627\u0648\u06d5 \u2014 \u0644\u06d5 \u0686\u0627\u062a\u06d5\u06a9\u06d5\u062f\u0627 \u06a9\u0627\u0631\u06d5\u06a9\u06d5 \u0628\u0646\u0648\u0648\u0633\u06d5\u060c \u0628\u06c6 \u0646\u0645\u0648\u0648\u0646\u06d5: \u00ab\u062d\u0627\u0633\u06cc\u0628\u06d5 \u0628\u06a9\u06d5\u0631\u06d5\u0648\u06d5 \u0648 5+4 \u0628\u06a9\u06d5\u00bb")
+                        .setPositiveButton("\u0686\u0627\u0644\u0627\u06a9\u06a9\u0631\u062f\u0646\u06cc Accessibility",
+                                (d, w) -> {
+                                    try {
+                                        startActivity(new Intent(
+                                                Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                                    } catch (Exception ignored) { }
+                                })
+                        .setNegativeButton("\u062f\u0648\u0627\u06cc\u06cc", null)
+                        .show();
+            } else if (statusView != null) {
+                statusView.setText("Pilot \u062f\u0627\u06af\u06cc\u0631\u0633\u0627 \u2713 \u2014 \u0644\u06d5 \u0686\u0627\u062a\u06cc OpenCode \u06cc\u0627\u0646 Claude \u06a9\u0627\u0631\u06d5\u06a9\u06d5 \u0628\u0646\u0648\u0648\u0633\u06d5");
+            }
+        } else {
+            PhoneAccessibilityService.stopWith("pilot-off");
+            PhoneAccessibilityService.mode = "background";
+            PhoneAccessibilityService.pilotState = "idle";
+            if (PhoneAccessibilityService.instance != null)
+                PhoneAccessibilityService.instance.hidePilotStop();
+            if (statusView != null)
+                statusView.setText("Pilot \u06a9\u0648\u0698\u0627\u06cc\u06d5\u0648\u06d5");
+        }
+        syncPilotPromptFiles();
+        refreshPilotChatToggle();
+        log("Ultron Pilot chat mode " + (on ? "ON" : "OFF"));
+    }
+
+    /** Pilot prompt block in AGENTS.md + CLAUDE.md ONLY while Pilot
+     *  mode is on; separate OpenCode/Claude prompts respected. */
+    private void syncPilotPromptFiles() {
+        try {
+            String text = pilotChatOn()
+                    ? PilotLogic.pilotChatPrompt() : "";
+            java.util.List<File> targets = new java.util.ArrayList<>();
+            if (workspaceDir != null) {
+                targets.add(new File(workspaceDir, "AGENTS.md"));
+                targets.add(new File(workspaceDir, "CLAUDE.md"));
+            }
+            if (rootfsDir != null) {
+                targets.add(new File(rootfsDir,
+                        "root/.config/opencode/AGENTS.md"));
+                targets.add(new File(rootfsDir, "root/.claude/CLAUDE.md"));
+            }
+            for (File f : targets) {
+                if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                replaceMarkedPrompt(f, text,
+                        "<!-- cyber-pilot-start -->",
+                        "<!-- cyber-pilot-end -->",
+                        "# Ultron Pilot (chat mode)\n");
+            }
+        } catch (Exception e) {
+            log("Pilot prompt sync failed: " + e);
+        }
+    }
+
+    // ---------- 3.49 Ultron Pilot (panel removed in 3.50; backend kept) ----------
     // Inspired by OpenUltron Pilot (github.com/codeWithNitish01/
     // OpenUltron, Apache-2.0). Native implementation on the existing
     // PhoneAccessibilityService snapshot/click/type infrastructure;
@@ -6937,6 +7079,7 @@ public class MainActivity extends Activity {
             }
             ensureClaudeConfig();
             syncClaudePromptFiles(claudeCustomPrompt());
+            syncPilotPromptFiles();
         } catch (Exception e) {
             log("CLAUDE.md write failed: " + e);
         }

@@ -1521,6 +1521,49 @@ SPEED_342 = (
     "Think briefly, act in batches, answer short.")
 _oc_prev_cache = {}  # 3.42: sid -> last assistant message id
 
+def pilot_instant_do(text):
+    """3.50 Ultron instant commands typed in Claude chat run locally
+    via the bridge (flashlight, battery, alarm 7:30, volume, music,
+    call, wifi settings, open app...). Strict single-line only; the
+    Java side re-parses and refuses anything not truly instant, so
+    normal chat is never hijacked. Returns Kurdish line or None."""
+    t = (text or "").strip()
+    if not t or "\n" in t or len(t) > 80 or t.startswith("/"):
+        return None
+    low = t.lower()
+    hints = ("flashlight", "torch", "battery", "alarm", "timer",
+             "volume", "music", "song", "wifi", "settings", "call ",
+             "\u0626\u06d5\u0644\u0627\u0631\u0645",
+             "\u062a\u0627\u06cc\u0645\u06d5\u0631",
+             "\u067e\u0627\u062a\u0631\u06cc",
+             "\u062f\u06d5\u0646\u06af",
+             "\u06af\u06c6\u0631\u0627\u0646\u06cc",
+             "\u067e\u06d5\u06cc\u0648\u06d5\u0646\u062f\u06cc",
+             "\u0695\u06ce\u06a9خستن",
+             "\u0645صباح",
+             "\u0628طاریة",
+             "\u0645نبه",
+             "\u0645ؤقت",
+             "\u0635وت",
+             "\u0627لإعدادات")
+    if not any(h in low or h in t for h in hints):
+        return None
+    try:
+        from urllib.parse import quote
+        r = subprocess.run(
+            ["phone", "post",
+             "/phone/pilot/instant?cmd=" + quote(t)],
+            capture_output=True, text=True, timeout=10)
+        out = (r.stdout or "").strip()
+    except Exception:
+        return None
+    if out.startswith("OK "):
+        return "\u26a1 " + out[3:]
+    if out.startswith("CONFIRM_REQUIRED") or out.startswith("REFUSED"):
+        return out
+    return None
+
+
 def instant_fast_do(text):
     """3.42 fast path: exact simple screen commands run via
     /phone/fast/do with NO model call. Returns result text or
@@ -4963,6 +5006,74 @@ document.getElementById('sessnew').onclick=async()=>{
   line('sys','✻','دانیشتنی نوێ دەستی پێکرد ✓')}};
 })();
 </script>
+
+<script>
+(function(){
+ try{
+  var hdr=document.querySelector('.hdr'); if(!hdr) return;
+  var orb=document.createElement('span');
+  orb.id='pilot-orb'; orb.title='Ultron Pilot';
+  orb.textContent='\u25cf';
+  orb.style.cssText='color:#786e69;font-size:15px;margin-inline-start:8px;transition:all .3s;display:inline-block;vertical-align:middle';
+  hdr.appendChild(orb);
+  var lbl=document.createElement('span');
+  lbl.textContent=' Pilot'; lbl.style.cssText='font-size:11px;opacity:.75;vertical-align:middle';
+  hdr.appendChild(lbl);
+  function poll(){
+    fetch('/pilot/status').then(function(r){return r.json()}).then(function(s){
+      var c='#786e69',sc='1';
+      if(s.pilot==='on'){
+        if(s.state==='tool'){c='#ff4632';sc='1.45';}
+        else if(s.state==='thinking'){c='#ff8c3c';sc='1.3';}
+        else if(s.state==='done'){c='#a3c585';}
+        else c='#dc3c2d';
+      }
+      orb.style.color=c; orb.style.transform='scale('+sc+')';
+      orb.title='Ultron Pilot: '+s.pilot+' / '+s.state;
+    }).catch(function(){});
+  }
+  poll(); setInterval(poll,1500);
+  // voice in / TTS out where the WebView supports it (no wake-word)
+  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  var sendBtn=document.getElementById('send');
+  if(SR&&sendBtn){
+    var mic=document.createElement('button');
+    mic.type='button'; mic.title='Voice';
+    mic.innerHTML='<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3"/></svg>';
+    mic.style.cssText='background:none;border:none;color:inherit;cursor:pointer;padding:6px;opacity:.8';
+    sendBtn.parentNode.insertBefore(mic,sendBtn);
+    mic.onclick=function(){
+      var rec=new SR();
+      rec.lang=(document.documentElement.lang==='ar')?'ar-IQ':'ckb';
+      rec.onresult=function(e){
+        var t=e.results[0][0].transcript;
+        var inp=document.getElementById('inp');
+        if(inp){inp.value=(inp.value?inp.value+' ':'')+t;
+          inp.dispatchEvent(new Event('input',{bubbles:true}));}
+      };
+      rec.onerror=function(){ rec.lang='ar-IQ'; try{rec.start();}catch(e){} };
+      try{rec.start();}catch(e){}
+    };
+  }
+  if(window.speechSynthesis&&sendBtn){
+    var spk=document.createElement('button');
+    spk.type='button'; spk.title='Read last answer aloud';
+    spk.innerHTML='<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7"/></svg>';
+    spk.style.cssText='background:none;border:none;color:inherit;cursor:pointer;padding:6px;opacity:.8';
+    sendBtn.parentNode.insertBefore(spk,sendBtn);
+    spk.onclick=function(){
+      var msgs=document.querySelectorAll('.msg.assistant,.assistant .bubble,.msg .bubble');
+      var t='';
+      if(msgs.length) t=msgs[msgs.length-1].innerText||'';
+      if(!t) return;
+      var u=new SpeechSynthesisUtterance(t.slice(0,1200));
+      u.lang='ckb';
+      speechSynthesis.cancel(); speechSynthesis.speak(u);
+    };
+  }
+ }catch(e){}
+})();
+</script>
 </body></html>"""
 
 
@@ -5147,12 +5258,23 @@ def _job_public(since=0):
                 "events": _job["events"][since:],
                 "event_count": len(_job["events"])}
 
+def _pilot_bridge(path):
+    try:
+        r = subprocess.run(["phone", "post", path], capture_output=True,
+                           text=True, timeout=6)
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+
 def _request_stop():
     """3.40: stop the running turn AND clear this session queue.
 
     Records the stopped job id so its own start/recovery code can
     never reset the flag; a later new message is a different job
     and runs normally. Partial answer/session are untouched."""
+    threading.Thread(target=_pilot_bridge,
+                     args=("/phone/pilot/stop",), daemon=True).start()
     with _job_lock:
         cur = _job["current"] or {}
         sid = cur.get("session_id")
@@ -5298,6 +5420,23 @@ class H(BaseHTTPRequestHandler):
             since = int((q.get("since") or ["0"])[0] or 0)
             self._send(200, json.dumps(_job_public(since),
                                        ensure_ascii=False))
+        elif self.path == "/pilot/status":
+            out = ""
+            try:
+                r = subprocess.run(["phone", "get", "/phone/pilot/status"],
+                                   capture_output=True, text=True,
+                                   timeout=4)
+                out = (r.stdout or "").strip()
+            except Exception:
+                out = ""
+            st = {"pilot": "on" if "pilot=on" in out else "off",
+                  "state": "idle", "accessibility": "unknown"}
+            for tok in out.split():
+                if tok.startswith("state="):
+                    st["state"] = tok[6:]
+                if tok.startswith("accessibility="):
+                    st["accessibility"] = tok[14:]
+            self._send(200, json.dumps(st))
         elif self.path == "/health":
             self._send(200, json.dumps({"ok": True, "fcc": fcc_ok(),
                                         "opencode": oc_health(1.5)}))
@@ -6108,7 +6247,37 @@ def _run_send_turn(text, emit, session_id=None, model_override=None,
         state["_live_write"] = True
         save_state(state)
         emit({"t": "user", "id": user_entry["id"]})
-        _fast = instant_fast_do(text)  # 3.42: no model call
+        # 3.50 /pilot + /ultron: Pilot inside this chat, current
+        # selected model is the planner via cyber-phone pilot_* tools.
+        _low = text.strip().lower()
+        if _low == "/pilot" or _low == "/ultron" \
+                or _low.startswith("/pilot ") \
+                or _low.startswith("/ultron "):
+            _task = text.strip().split(None, 1)
+            _task = _task[1].strip() if len(_task) > 1 else ""
+            _pilot_bridge("/phone/pilot/mode?on=1")
+            if not _task:
+                msg = ("\U0001f534 Pilot \u062f\u0627\u06af\u06cc\u0631\u0633\u0627 \u2713 "
+                       "\u0644\u06d5\u0646\u0627\u0648 \u0626\u06d5\u0645 \u0686\u0627\u062a\u06d5\u062f\u0627. "
+                       "\u06a9\u0627\u0631\u06d5\u06a9\u06d5 \u0628\u0646\u0648\u0648\u0633\u06d5\u060c \u0628\u06c6 \u0646\u0645\u0648\u0648\u0646\u06d5: "
+                       "\u00ab\u062d\u0627\u0633\u06cc\u0628\u06d5 \u0628\u06a9\u06d5\u0631\u06d5\u0648\u06d5 \u0648 5+4 \u0628\u06a9\u06d5\u00bb\n"
+                       "\u06cc\u06d5\u06a9\u06d5\u0645 \u062c\u0627\u0631 Accessibility "
+                       "\u0686\u0627\u0644\u0627\u06a9 \u0628\u06a9\u06d5 (\u062f\u0648\u06af\u0645\u06d5\u06cc Pilot \u0644\u06d5\u0633\u06d5\u0631\u06d5\u0648\u06d5).")
+                emit({"t": "delta", "text": msg})
+                state["history"].append(
+                    {"id": new_msg_id(), "role": "assistant",
+                     "text": msg, "model": model})
+                save_state(state)
+                emit({"t": "done", "session_id": None,
+                      "model": model})
+                return
+            text = ("[Ultron Pilot ON inside this chat. Use cyber-phone "
+                    "pilot_* tools only: pilot_snapshot first, ONE "
+                    "action, re-snapshot and VERIFY after every step, "
+                    "ask Yes/No in chat before send/post/buy/delete, "
+                    "never passwords/banking, pilot_done only after "
+                    "screen proof. Task: " + _task + "]")
+        _fast = pilot_instant_do(text) or instant_fast_do(text)
         if _fast is not None:
             emit({"t": "delta", "text": _fast})
             state["history"].append(

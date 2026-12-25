@@ -43,6 +43,76 @@ public class PhoneAccessibilityService extends AccessibilityService {
     public static volatile String lastActionDesc = "";
     public static volatile int stepCount = 0;
     public static volatile boolean executing = false;
+    // 3.50 Ultron Pilot inside OpenCode + Claude chats
+    public static volatile boolean pilotMode = false;
+    public static volatile String pilotState = "idle"; // idle|thinking|tool|done
+    private android.view.View pilotStopOverlay = null;
+
+    /** Red STOP button on top while Pilot works in other apps
+     *  (original OpenUltron behaviour). Needs overlay permission;
+     *  silently absent without it, chat stop still works. */
+    public void showPilotStop() {
+        android.os.Handler h = new android.os.Handler(
+                android.os.Looper.getMainLooper());
+        h.post(() -> {
+            try {
+                if (pilotStopOverlay != null) return;
+                if (android.os.Build.VERSION.SDK_INT >= 23
+                        && !Settings.canDrawOverlays(this)) return;
+                android.widget.Button b = new android.widget.Button(this);
+                b.setText("STOP \u25a0 Pilot");
+                b.setTextColor(0xFFFFFFFF);
+                b.setTextSize(13);
+                android.graphics.drawable.GradientDrawable bg =
+                        new android.graphics.drawable.GradientDrawable();
+                bg.setColor(0xFFB23227);
+                bg.setCornerRadius(48f);
+                b.setBackground(bg);
+                b.setOnClickListener(v -> {
+                    stopWith("pilot-overlay-stop");
+                    pilotState = "idle";
+                    hidePilotStop();
+                });
+                android.view.WindowManager wm = (android.view.WindowManager)
+                        getSystemService(WINDOW_SERVICE);
+                int type = android.os.Build.VERSION.SDK_INT >= 26
+                        ? android.view.WindowManager.LayoutParams
+                                .TYPE_APPLICATION_OVERLAY
+                        : android.view.WindowManager.LayoutParams.TYPE_PHONE;
+                android.view.WindowManager.LayoutParams lp =
+                        new android.view.WindowManager.LayoutParams(
+                                android.view.WindowManager.LayoutParams
+                                        .WRAP_CONTENT,
+                                android.view.WindowManager.LayoutParams
+                                        .WRAP_CONTENT,
+                                type,
+                                android.view.WindowManager.LayoutParams
+                                        .FLAG_NOT_FOCUSABLE,
+                                android.graphics.PixelFormat.TRANSLUCENT);
+                lp.gravity = android.view.Gravity.TOP
+                        | android.view.Gravity.CENTER_HORIZONTAL;
+                lp.y = 90;
+                wm.addView(b, lp);
+                pilotStopOverlay = b;
+            } catch (Exception ignored) { }
+        });
+    }
+
+    public void hidePilotStop() {
+        android.os.Handler h = new android.os.Handler(
+                android.os.Looper.getMainLooper());
+        h.post(() -> {
+            try {
+                if (pilotStopOverlay != null) {
+                    android.view.WindowManager wm =
+                            (android.view.WindowManager)
+                                    getSystemService(WINDOW_SERVICE);
+                    wm.removeView(pilotStopOverlay);
+                }
+            } catch (Exception ignored) { }
+            pilotStopOverlay = null;
+        });
+    }
     public static volatile boolean lastScrollDown = true;
     public static volatile long lastScrollMs = 0;
     public static final FastLogic.Journal journal = new FastLogic.Journal();
