@@ -24,6 +24,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -1470,6 +1471,9 @@ public class MainActivity extends Activity {
         btnIcon(claudeTermBtn2, "ic_terminal", 18, C_ACCENT);
         cardSubtitle(modeCard, "یەکەم جار Claude: پاکێجەکە (245 MB) بەخۆکار دادەبەزێت — ئەگەر پچڕا لەو شوێنەوە بەردەوام دەبێت و بە SHA-256 دەپشکنرێت، پاشان دەردەهێنرێت. Jarvis بەخۆکار لە کلیله‌کانی خۆت ڕێکدەخرێت (gpt-6.1-sol)؛ تەنها چاوەڕێ بکە تا FCC ئامادە دەبێت، پاشان لە Claude بپرسە.");
 
+        // ---- 3.49 Ultron Pilot card ----
+        buildPilotCard(accessCol);
+
         // ---- MAC card ----
         LinearLayout macCard = accessCard(accessCol, "ic_network", "\u0646\u0627\u0648\u0646\u06cc\u0634\u0627\u0646\u06cc MAC");
         TextView macNowLabel = new TextView(this);
@@ -1765,6 +1769,62 @@ public class MainActivity extends Activity {
         m.put("MAC \u0647\u06d5\u06b5\u06d5\u06cc\u06d5 \u2014 \u0646\u0645\u0648\u0648\u0646\u06d5 02:11:22:33:44:55", new String[]{"MAC \u063a\u064a\u0631 \u0635\u0627\u0644\u062d \u2014 \u0645\u062b\u0627\u0644 02:11:22:33:44:55","Invalid MAC \u2014 e.g. 02:11:22:33:44:55"});
         m.put("\u0626\u06d5\u0646\u062c\u0627\u0645\u06cc \u0645\u06c6\u06b5\u06d5\u062a\u06cc Shizuku: ", new String[]{"\u0646\u062a\u064a\u062c\u0629 \u0625\u0630\u0646 Shizuku: ","Shizuku permission result: "});
         m.put("\u062f\u0627\u0646\u0631\u0627 \u2713 \u0628\u06c6 \u0628\u06cc\u0646\u06cc\u0646 \u0644\u06d5 OpenCode \u0695\u06cc\u0633\u062a\u0627\u0631\u062a \u0628\u06a9\u06d5", new String[]{"\u062a\u0645 \u0627\u0644\u062a\u0639\u064a\u064a\u0646 \u2713 \u0623\u0639\u062f \u062a\u0634\u063a\u064a\u0644 OpenCode \u0644\u0644\u0631\u0624\u064a\u0629","Set \u2713 restart OpenCode to see it"});
+        // 3.49 Ultron Pilot
+        m.put("مۆبایلەکەت بە نووسین یان دەنگ بەڕێوە ببە: شاشەکە دەخوێنێتەوە و هەنگاو بە هەنگاو کاری لەسەر دەکات بە مۆدێلی OpenCode یان Claude کە خۆت هەڵیدەبژێریت. پێش ناردن/بڵاوکردنەوە/کڕین/سڕینەوە دەپرسێت، و دەست لە ئەپی بانکی و پاسۆرد نادات.", new String[]{"تحكّم بهاتفك بالكتابة أو الصوت: يقرأ الشاشة وينفّذ خطوة بخطوة بنموذج OpenCode أو Claude الذي تختاره. يسأل قبل الإرسال/النشر/الشراء/الحذف، ولا يلمس تطبيقات البنوك وكلمات المرور.","Control your phone by text or voice: it reads the screen and acts step by step with the OpenCode or Claude model you choose. It asks before send/post/buy/delete and never touches banking or password apps."});
+        m.put("بە ئیلهام لە OpenUltron Pilot (Apache-2.0) — لەناو Cyber Yousf دروست کراوە، بە مۆدێلەکانی خۆت کاردەکات، کلیلی نوێ ناوێت.", new String[]{"مستوحى من OpenUltron Pilot (Apache-2.0) — مبني داخل Cyber Yousf ويعمل بنماذجك، بلا مفاتيح جديدة.","Inspired by OpenUltron Pilot (Apache-2.0) — built into Cyber Yousf, runs on your own models, no new keys."});
+        m.put("مۆدێلی Pilot: ", new String[]{"نموذج Pilot: ","Pilot model: "});
+        m.put("مۆدێل: ", new String[]{"النموذج: ","Model: "});
+        m.put("چالاککردنی Accessibility", new String[]{"تفعيل إمكانية الوصول","Enable Accessibility"});
+        m.put("کارەکە بنووسە… بۆ نموونە: حاسیبە بکەرەوە و 5+4 بکە", new String[]{"اكتب المهمة… مثال: افتح الحاسبة واحسب 5+4","Write the task… e.g. open calculator and do 5+4"});
+        m.put("دەست پێ بکە", new String[]{"ابدأ","Start"});
+        m.put("دەنگ", new String[]{"صوت","Voice"});
+        m.put("وەستان ■", new String[]{"إيقاف ■","STOP ■"});
+        m.put("بەردەوام بە", new String[]{"تابع","Continue"});
+        m.put("وەڵامی دەنگی: ", new String[]{"الرد الصوتي: ","Spoken reply: "});
+        m.put("دوگمەی وەستان لەسەر شاشە (مۆڵەتی پیشاندان)", new String[]{"زر إيقاف على الشاشة (إذن العرض)","On-screen STOP button (overlay permission)"});
+        m.put("بەڵێ", new String[]{"نعم","Yes"});
+        m.put("نا", new String[]{"لا","No"});
+        m.put("هەنگاوەکان", new String[]{"الخطوات","Steps"});
+        m.put("مۆدێلی Pilot هەڵبژێرە", new String[]{"اختر نموذج Pilot","Choose Pilot model"});
+        m.put("داخستن", new String[]{"إغلاق","Close"});
+        m.put("کارەکە بڵێ…", new String[]{"قل المهمة…","Say the task…"});
+        m.put("ناچالاکە — چالاکی بکە", new String[]{"غير نشط — فعّله","Inactive — enable it"});
+        m.put("Pilot کار دەکات… هەنگاو ", new String[]{"Pilot يعمل… خطوة ","Pilot running… step "});
+        m.put("لیستی مۆدێلەکان نوێ دەکرێتەوە لە OpenCode و Claude…", new String[]{"جارٍ تحديث قائمة النماذج من OpenCode وClaude…","Refreshing model list from OpenCode and Claude…"});
+        m.put("سەرەتا کارەکە بنووسە یان بە دەنگ بڵێ.", new String[]{"اكتب المهمة أولًا أو قلها بصوتك.","Write the task first or say it by voice."});
+        m.put("ناسینەوەی دەنگ لەم مۆبایلەدا نییە — کارەکە بنووسە.", new String[]{"لا يوجد تعرّف على الصوت في هذا الهاتف — اكتب المهمة.","No speech recognition on this phone — type the task."});
+        m.put("دوگمەی وەستانی سەر شاشە ئامادەیە — کاتێک Pilot کار دەکات دەردەکەوێت.", new String[]{"زر الإيقاف على الشاشة جاهز — يظهر أثناء عمل Pilot.","On-screen STOP is ready — it appears while Pilot runs."});
+        m.put("وەستێنرا ■", new String[]{"تم الإيقاف ■","Stopped ■"});
+        m.put("کۆماندی خێرا: ", new String[]{"أمر فوري: ","Instant command: "});
+        m.put("Accessibility ناچالاکە", new String[]{"إمكانية الوصول غير نشطة","Accessibility is off"});
+        m.put("دوگمەی «چالاککردنی Accessibility» دابگرە و Cyber Yousf چالاک بکە، ئینجا دیسان دەست پێ بکە.", new String[]{"اضغط «تفعيل إمكانية الوصول» وفعّل Cyber Yousf ثم ابدأ من جديد.","Tap Enable Accessibility, turn on Cyber Yousf, then start again."});
+        m.put("Accessibility ناچالاکە — چالاکی بکە و دیسان هەوڵ بدە.", new String[]{"إمكانية الوصول غير نشطة — فعّلها وحاول مجددًا.","Accessibility is off — enable it and try again."});
+        m.put("سێرڤەری ناوخۆیی وەڵام نادات — ڕیستارت دابگرە و دیسان هەوڵ بدە.", new String[]{"الخادم المحلي لا يستجيب — اضغط إعادة التشغيل وحاول مجددًا.","Local server not answering — press Restart and try again."});
+        m.put("Pilot دەست پێ دەکات بە مۆدێلی ", new String[]{"يبدأ Pilot بنموذج ","Pilot starting with model "});
+        m.put("ڕەت کرایەوە: ئەپی هەستیار", new String[]{"تم الرفض: تطبيق حساس","Refused: sensitive app"});
+        m.put("ئەپێکی هەستیارە، Pilot وەستا بۆ پاراستنت.", new String[]{"تطبيق حساس، توقف Pilot لحمايتك.","Sensitive app — Pilot stopped to protect you."});
+        m.put("سنووری مۆدێلەکە گەیشت", new String[]{"تم بلوغ حد النموذج","Model limit reached"});
+        m.put("هەڵەی مۆدێل", new String[]{"خطأ النموذج","Model error"});
+        m.put("هەڵە ڕوویدا — «بەردەوام بە» دابگرە بۆ دووبارە هەوڵدان.", new String[]{"حدث خطأ — اضغط «تابع» للمحاولة مجددًا.","An error happened — tap Continue to retry."});
+        m.put("وەڵامی مۆدێلەکە نەخوێنرایەوە", new String[]{"لم تُقرأ إجابة النموذج","Model reply could not be read"});
+        m.put("تەواو بوو ✓", new String[]{"اكتمل ✓","Done ✓"});
+        m.put("بە هەڵبژاردنی خۆت وەستا.", new String[]{"توقف باختيارك.","Stopped by your choice."});
+        m.put("Pilot ئەو هەنگاوەی ڕەت کردەوە بۆ پاراستنت.", new String[]{"رفض Pilot تلك الخطوة لحمايتك.","Pilot refused that step to protect you."});
+        m.put("گەیشتە سنووری هەنگاوەکان — بەردەوام بە؟", new String[]{"بلغ حد الخطوات — هل تتابع؟","Reached the step limit — continue?"});
+        m.put("هەنگاو ", new String[]{"خطوة ","Step "});
+        m.put("Pilot دەیەوێت ئەمە دابگرێت: «", new String[]{"يريد Pilot الضغط على: «","Pilot wants to tap: \""});
+        m.put("» — ڕێگە دەدەیت؟", new String[]{"» — هل تسمح؟","\" — allow it?"});
+        m.put("تۆ ڕێگەت نەدا — نەکرا.", new String[]{"لم تسمح — لم يُنفّذ.","You said no — not done."});
+        m.put("ڕەت کرایەوە: Pilot پاسۆرد/کۆد نانووسێت. خۆت بینووسە.", new String[]{"تم الرفض: Pilot لا يكتب كلمات المرور/الرموز. اكتبها بنفسك.","Refused: Pilot never types passwords/codes. Type it yourself."});
+        m.put("بەردەوام بم؟", new String[]{"هل أتابع؟","Shall I continue?"});
+        m.put("Accessibility ناچالاکە — چالاکی بکە.", new String[]{"إمكانية الوصول غير نشطة — فعّلها.","Accessibility is off — enable it."});
+        m.put("چراکە داگیرسا ✓", new String[]{"اشتعل المصباح ✓","Flashlight on ✓"});
+        m.put("چراکە کوژایەوە ✓", new String[]{"انطفأ المصباح ✓","Flashlight off ✓"});
+        m.put("دەنگەکە گۆڕا ✓", new String[]{"تغيّر الصوت ✓","Volume changed ✓"});
+        m.put("پاتری: ", new String[]{"البطارية: ","Battery: "});
+        m.put("ئەلارم دانرا بۆ ", new String[]{"ضُبط المنبه على ","Alarm set for "});
+        m.put("تایمەر دانرا (", new String[]{"ضُبط المؤقت (","Timer set ("});
+        m.put("تەواو بوو", new String[]{"اكتمل","Done"});
     }
     private String tr(String s) {
         if (s == null || "ku".equals(appLang)) return s;
@@ -1816,11 +1876,13 @@ public class MainActivity extends Activity {
             TextView t = (TextView) v;
             boolean dynamic = t == statusView || t == accessView || t == shizukuStatusView || t == macStatusView || t == promptStatusView
                     || t == claudePromptStatusView || t == agentModeStatusView || t == claudeStatusView
-                    || t == claudeLoadingView || t == opencodeLoadingView;
+                    || t == claudeLoadingView || t == opencodeLoadingView
+                    || t == pilotStatusView || t == pilotConfirmText;
             if (dynamic) {
                 if ((t == macStatusView || t == promptStatusView || t == claudePromptStatusView
                         || t == agentModeStatusView || t == claudeStatusView
-                        || t == claudeLoadingView || t == opencodeLoadingView)
+                        || t == claudeLoadingView || t == opencodeLoadingView
+                        || t == pilotStatusView || t == pilotConfirmText)
                         && t.getTag() instanceof String) t.setText(tr((String) t.getTag()));
                 else if (t != statusView) t.setText(tr(String.valueOf(t.getText())));
             } else {
@@ -2081,6 +2143,7 @@ public class MainActivity extends Activity {
             writeClaudeDocs();
             setupDone = true;
             refreshJarvisKeysUi();
+            pilotRefreshStatus();
             // v3.9: only the selected agent(s) start. Default mode is
             // OpenCode only, exactly as before; Claude/FCC never auto-starts
             // unless the owner selected claude/both (persisted choice).
@@ -4025,6 +4088,987 @@ public class MainActivity extends Activity {
         for (int r : grantResults) if (r == PackageManager.PERMISSION_GRANTED) granted++;
         accessLog("\u0645\u06c6\u06b5\u06d5\u062a\u06d5\u06a9\u0627\u0646: " + granted + "/" + grantResults.length + " \u062f\u0631\u0627\u0646.");
         refreshAccess();
+    }
+
+
+    // ---------- 3.49 Ultron Pilot ----------
+    // Inspired by OpenUltron Pilot (github.com/codeWithNitish01/
+    // OpenUltron, Apache-2.0). Native implementation on the existing
+    // PhoneAccessibilityService snapshot/click/type infrastructure;
+    // the brain is the user's own OpenCode free model or Claude/FCC
+    // model via claude-chat POST /pilot/plan. No new keys, no Gemma
+    // download, no PC link. Safety: ask Yes/No before send/post/buy/
+    // delete/submit, never type secrets, refuse banking/password apps.
+    private TextView pilotStatusView;
+    private Button pilotModelBtn, pilotStartBtn, pilotStopBtn;
+    private Button pilotTtsBtn, pilotContinueBtn;
+    private EditText pilotTaskInput;
+    private LinearLayout pilotStepsBox, pilotConfirmRow;
+    private TextView pilotConfirmText;
+    private volatile boolean pilotRunning = false;
+    private volatile boolean pilotStopFlag = false;
+    private volatile HttpURLConnection pilotConn = null;
+    private final Object pilotConfirmLock = new Object();
+    private volatile Boolean pilotConfirmAnswer = null;
+    private String pilotTask = "";
+    private final StringBuilder pilotHistory = new StringBuilder();
+    private int pilotStepNo = 0;
+    private View pilotOverlay = null;
+    private android.speech.tts.TextToSpeech pilotTts = null;
+    private static final int PILOT_MAX_STEPS = 25;
+    private static final int PILOT_VOICE_REQ = 4711;
+
+    private String pilotModelId() {
+        return getSharedPreferences("cyber", MODE_PRIVATE)
+                .getString("pilotModel", "opencode/big-pickle");
+    }
+
+    private String pilotModelLabel() {
+        String l = getSharedPreferences("cyber", MODE_PRIVATE)
+                .getString("pilotModelLabel", "");
+        return l == null || l.isEmpty() ? pilotModelId() : l;
+    }
+
+    private void pilotSetStatus(String ku) {
+        ui.post(() -> {
+            if (pilotStatusView != null) {
+                pilotStatusView.setTag(ku);
+                pilotStatusView.setText(tr(ku));
+            }
+        });
+    }
+
+    private void pilotRefreshStatus() {
+        boolean acc = PhoneAccessibilityService.instance != null;
+        pilotSetStatus("دەستگەیشتن: " + (acc ? "چالاکە ✓" : "ناچالاکە — چالاکی بکە")
+                + "\nمۆدێل: " + pilotModelLabel()
+                + (pilotRunning ? "\nPilot کار دەکات… هەنگاو " + pilotStepNo
+                        + " / " + PILOT_MAX_STEPS : ""));
+        ui.post(() -> {
+            if (pilotModelBtn != null)
+                pilotModelBtn.setText(tr("مۆدێلی Pilot: ") + pilotModelLabel());
+            if (pilotStartBtn != null) pilotStartBtn.setEnabled(!pilotRunning);
+            if (pilotStopBtn != null) pilotStopBtn.setEnabled(pilotRunning);
+        });
+    }
+
+    private LinearLayout buildPilotCard(LinearLayout accessCol) {
+        LinearLayout card = accessCard(accessCol, "ic_eye", "Ultron Pilot");
+        cardSubtitle(card, "مۆبایلەکەت بە نووسین یان دەنگ بەڕێوە ببە: شاشەکە دەخوێنێتەوە و هەنگاو بە هەنگاو کاری لەسەر دەکات بە مۆدێلی OpenCode یان Claude کە خۆت هەڵیدەبژێریت. پێش ناردن/بڵاوکردنەوە/کڕین/سڕینەوە دەپرسێت، و دەست لە ئەپی بانکی و پاسۆرد نادات.");
+        cardSubtitle(card, "بە ئیلهام لە OpenUltron Pilot (Apache-2.0) — لەناو Cyber Yousf دروست کراوە، بە مۆدێلەکانی خۆت کاردەکات، کلیلی نوێ ناوێت.");
+        pilotStatusView = new TextView(this);
+        pilotStatusView.setTextColor(C_MUTED);
+        pilotStatusView.setTextSize(12.5f);
+        pilotStatusView.setPadding(0, dp(8), 0, 0);
+        card.addView(pilotStatusView);
+        pilotModelBtn = styledButton(card, "مۆدێلی Pilot: ", false,
+                v -> pilotPickModel());
+        btnIcon(pilotModelBtn, "ic_claude", 18, C_ACCENT);
+        Button accBtn = styledButton(card, "چالاککردنی Accessibility", false,
+                v -> {
+                    try {
+                        startActivity(new Intent(
+                                Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    } catch (Exception e) { log("pilot acc settings: " + e); }
+                });
+        btnIcon(accBtn, "ic_person", 18, C_ACCENT);
+        pilotTaskInput = accessField(card,
+                "کارەکە بنووسە… بۆ نموونە: حاسیبە بکەرەوە و 5+4 بکە");
+        pilotTaskInput.setSingleLine(false);
+        pilotTaskInput.setMinLines(2);
+        pilotTaskInput.setGravity(Gravity.TOP | Gravity.START);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.topMargin = dp(10);
+        row.setLayoutParams(rowLp);
+        pilotStartBtn = makeButton("دەست پێ بکە", true, v -> pilotStart(false));
+        btnIcon(pilotStartBtn, "ic_bolt", 17, C_ON_GREEN);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f);
+        lp1.setMargins(dp(4), 0, dp(4), 0);
+        pilotStartBtn.setLayoutParams(lp1);
+        row.addView(pilotStartBtn);
+        Button voiceBtn = makeButton("دەنگ", false, v -> pilotVoice());
+        btnIcon(voiceBtn, "ic_pulse", 17, C_ACCENT);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp2.setMargins(dp(4), 0, dp(4), 0);
+        voiceBtn.setLayoutParams(lp2);
+        row.addView(voiceBtn);
+        pilotStopBtn = makeButton("وەستان ■", false, v -> pilotStop());
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp3.setMargins(dp(4), 0, dp(4), 0);
+        pilotStopBtn.setLayoutParams(lp3);
+        pilotStopBtn.setEnabled(false);
+        row.addView(pilotStopBtn);
+        card.addView(row);
+        pilotContinueBtn = styledButton(card, "بەردەوام بە", true,
+                v -> pilotStart(true));
+        pilotContinueBtn.setVisibility(View.GONE);
+        pilotTtsBtn = styledButton(card, "", false, v -> {
+            boolean on = !getSharedPreferences("cyber", MODE_PRIVATE)
+                    .getBoolean("pilotTts", false);
+            getSharedPreferences("cyber", MODE_PRIVATE).edit()
+                    .putBoolean("pilotTts", on).apply();
+            pilotTtsRefresh();
+        });
+        btnIcon(pilotTtsBtn, "ic_chat", 18, C_ACCENT);
+        pilotTtsRefresh();
+        Button overlayBtn = styledButton(card,
+                "دوگمەی وەستان لەسەر شاشە (مۆڵەتی پیشاندان)", false, v -> {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 23
+                                && !Settings.canDrawOverlays(this)) {
+                            startActivity(new Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:" + getPackageName())));
+                        } else {
+                            pilotSetStatus("دوگمەی وەستانی سەر شاشە ئامادەیە — کاتێک Pilot کار دەکات دەردەکەوێت.");
+                        }
+                    } catch (Exception e) { log("pilot overlay perm: " + e); }
+                });
+        btnIcon(overlayBtn, "ic_layers", 18, C_ACCENT);
+        pilotConfirmRow = new LinearLayout(this);
+        pilotConfirmRow.setOrientation(LinearLayout.VERTICAL);
+        pilotConfirmRow.setVisibility(View.GONE);
+        pilotConfirmText = new TextView(this);
+        pilotConfirmText.setTextColor(C_TEXT);
+        pilotConfirmText.setTextSize(15);
+        pilotConfirmText.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        pilotConfirmText.setPadding(0, dp(12), 0, dp(4));
+        pilotConfirmRow.addView(pilotConfirmText);
+        LinearLayout crow = new LinearLayout(this);
+        crow.setOrientation(LinearLayout.HORIZONTAL);
+        crow.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        Button yes = makeButton("بەڵێ", true, v -> pilotAnswerConfirm(true));
+        LinearLayout.LayoutParams ylp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ylp.setMargins(dp(4), 0, dp(4), 0);
+        yes.setLayoutParams(ylp);
+        crow.addView(yes);
+        Button no = makeButton("نا", false, v -> pilotAnswerConfirm(false));
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        nlp.setMargins(dp(4), 0, dp(4), 0);
+        no.setLayoutParams(nlp);
+        crow.addView(no);
+        pilotConfirmRow.addView(crow);
+        card.addView(pilotConfirmRow);
+        sectionLabel(card, "ic_log", "هەنگاوەکان");
+        pilotStepsBox = new LinearLayout(this);
+        pilotStepsBox.setOrientation(LinearLayout.VERTICAL);
+        card.addView(pilotStepsBox);
+        pilotRefreshStatus();
+        return card;
+    }
+
+    private void pilotTtsRefresh() {
+        boolean on = getSharedPreferences("cyber", MODE_PRIVATE)
+                .getBoolean("pilotTts", false);
+        if (pilotTtsBtn != null)
+            pilotTtsBtn.setText(tr("وەڵامی دەنگی: ")
+                    + (on ? tr("چالاکە") : tr("ناچالاکە")));
+    }
+
+    private void pilotSpeak(String text) {
+        if (!getSharedPreferences("cyber", MODE_PRIVATE)
+                .getBoolean("pilotTts", false) || text == null
+                || text.trim().isEmpty()) return;
+        ui.post(() -> {
+            try {
+                if (pilotTts == null) {
+                    pilotTts = new android.speech.tts.TextToSpeech(this,
+                            status -> {
+                                if (status == android.speech.tts
+                                        .TextToSpeech.SUCCESS && pilotTts != null) {
+                                    pilotTts.setLanguage("en".equals(appLang)
+                                            ? java.util.Locale.US
+                                            : new java.util.Locale("ar"));
+                                    pilotTts.speak(text,
+                                            android.speech.tts.TextToSpeech
+                                                    .QUEUE_FLUSH, null, "pilot");
+                                }
+                            });
+                } else {
+                    pilotTts.speak(text, android.speech.tts.TextToSpeech
+                            .QUEUE_FLUSH, null, "pilot");
+                }
+            } catch (Exception e) { log("pilot tts: " + e); }
+        });
+    }
+
+    private void pilotVoice() {
+        try {
+            Intent i = new Intent(
+                    android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE,
+                    "en".equals(appLang) ? "en-US"
+                            : "ar".equals(appLang) ? "ar-IQ" : "ckb-IQ");
+            i.putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT,
+                    tr("کارەکە بڵێ…"));
+            startActivityForResult(i, PILOT_VOICE_REQ);
+        } catch (Exception e) {
+            pilotSetStatus("ناسینەوەی دەنگ لەم مۆبایلەدا نییە — کارەکە بنووسە.");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode,
+                                    Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == PILOT_VOICE_REQ && resultCode == RESULT_OK
+                && data != null) {
+            java.util.ArrayList<String> r = data.getStringArrayListExtra(
+                    android.speech.RecognizerIntent.EXTRA_RESULTS);
+            if (r != null && !r.isEmpty() && pilotTaskInput != null) {
+                pilotTaskInput.setText(r.get(0));
+                pilotStart(false);
+            }
+        }
+    }
+
+    /** Chat server (claude-chat.py) also serves /pilot/plan and
+     *  /models; start it standalone so Pilot works in OpenCode-only
+     *  mode too, without the Claude bundle/FCC. */
+    private boolean ensurePilotServer() {
+        String health = "http://127.0.0.1:" + CLAUDE_CHAT_PORT + "/health";
+        if (httpOkQuick(health)) return true;
+        try {
+            File chatBin = new File(rootfsDir, "usr/local/bin/claude-chat");
+            chatBin.getParentFile().mkdirs();
+            try (InputStream in = getAssets().open("claude-chat.py");
+                 OutputStream os = new FileOutputStream(chatBin)) {
+                copy(in, os);
+            }
+            chmod(chatBin, 0755);
+            if (claudeChatProcess == null
+                    || processExit(claudeChatProcess) != null) {
+                claudeChatProcess = prootBuilder("/bin/sh", "-c",
+                        "exec python3 /usr/local/bin/claude-chat").start();
+                pumpOutput(claudeChatProcess, false);
+            }
+        } catch (Exception e) {
+            log("pilot server start: " + e);
+            return false;
+        }
+        long end = System.currentTimeMillis() + 60000;
+        while (System.currentTimeMillis() < end && !pilotStopFlag) {
+            if (httpOkQuick(health)) return true;
+            try { Thread.sleep(500); } catch (InterruptedException e) {
+                return false;
+            }
+        }
+        return httpOkQuick(health);
+    }
+
+    private String pilotHttpGet(String url, int timeoutMs) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(timeoutMs);
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                c.getInputStream(), StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            return sb.toString();
+        } finally { c.disconnect(); }
+    }
+
+    private void pilotPickModel() {
+        pilotSetStatus("لیستی مۆدێلەکان نوێ دەکرێتەوە لە OpenCode و Claude…");
+        new Thread(() -> {
+            final java.util.List<String[]> items = new ArrayList<>();
+            try {
+                ensurePilotServer();
+                String body = pilotHttpGet("http://127.0.0.1:"
+                        + CLAUDE_CHAT_PORT + "/models", 30000);
+                org.json.JSONArray arr = new org.json.JSONObject(body)
+                        .optJSONArray("models");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        org.json.JSONObject m = arr.optJSONObject(i);
+                        if (m == null) continue;
+                        String group = m.optString("group");
+                        if (!group.equals("opencode") && !group.equals("claude")
+                                && !group.equals("fcc")
+                                && !group.equals("custom")) continue;
+                        items.add(new String[]{m.optString("id"),
+                                m.optString("label", m.optString("id"))});
+                    }
+                }
+            } catch (Exception e) {
+                log("pilot models: " + e);
+            }
+            if (items.isEmpty()) {
+                // offline fallback so the picker never dead-ends
+                items.add(new String[]{"opencode/big-pickle",
+                        "big-pickle (OpenCode خۆڕایی)"});
+                items.add(new String[]{"opencode/deepseek-v4.1-flash-free",
+                        "deepseek-v4.1-flash-free (OpenCode خۆڕایی)"});
+                items.add(new String[]{"sonnet", "Sonnet (Claude · FCC)"});
+                items.add(new String[]{"opus", "Opus (Claude · FCC)"});
+                items.add(new String[]{"haiku", "Haiku (Claude · FCC)"});
+            }
+            ui.post(() -> {
+                pilotRefreshStatus();
+                String[] labels = new String[items.size()];
+                int checked = -1;
+                for (int i = 0; i < items.size(); i++) {
+                    labels[i] = items.get(i)[1];
+                    if (items.get(i)[0].equals(pilotModelId())) checked = i;
+                }
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle(tr("مۆدێلی Pilot هەڵبژێرە"))
+                        .setSingleChoiceItems(labels, checked, (d, which) -> {
+                            getSharedPreferences("cyber", MODE_PRIVATE).edit()
+                                    .putString("pilotModel", items.get(which)[0])
+                                    .putString("pilotModelLabel",
+                                            items.get(which)[1])
+                                    .apply();
+                            pilotRefreshStatus();
+                            d.dismiss();
+                        })
+                        .setNegativeButton(tr("داخستن"), null)
+                        .show();
+            });
+        }, "pilot-models").start();
+    }
+
+    private void pilotAddCard(String titleKu, String detail) {
+        ui.post(() -> {
+            if (pilotStepsBox == null) return;
+            LinearLayout c = new LinearLayout(this);
+            c.setOrientation(LinearLayout.VERTICAL);
+            c.setBackground(roundedBg(C_SECONDARY, C_BORDER, 14));
+            c.setPadding(dp(12), dp(9), dp(12), dp(9));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(8);
+            c.setLayoutParams(lp);
+            TextView t = new TextView(this);
+            t.setText(tr(titleKu));
+            t.setTextColor(C_TEXT);
+            t.setTextSize(14);
+            c.addView(t);
+            if (detail != null && !detail.trim().isEmpty()) {
+                TextView d = new TextView(this);
+                d.setText(detail.trim());
+                d.setTextColor(C_MUTED);
+                d.setTextSize(12.5f);
+                d.setPadding(0, dp(4), 0, 0);
+                d.setVisibility(View.GONE); // thinking closed, tap opens
+                c.addView(d);
+                t.setOnClickListener(v -> d.setVisibility(
+                        d.getVisibility() == View.VISIBLE
+                                ? View.GONE : View.VISIBLE));
+            }
+            pilotStepsBox.addView(c);
+            while (pilotStepsBox.getChildCount() > 40)
+                pilotStepsBox.removeViewAt(0);
+        });
+    }
+
+    private void pilotAnswerConfirm(boolean yes) {
+        synchronized (pilotConfirmLock) {
+            pilotConfirmAnswer = yes;
+            pilotConfirmLock.notifyAll();
+        }
+        ui.post(() -> {
+            if (pilotConfirmRow != null)
+                pilotConfirmRow.setVisibility(View.GONE);
+        });
+    }
+
+    /** Blocks the pilot thread until Yes/No or stop. */
+    private boolean pilotAsk(String questionKu) {
+        synchronized (pilotConfirmLock) { pilotConfirmAnswer = null; }
+        ui.post(() -> {
+            if (pilotConfirmText != null) {
+                pilotConfirmText.setTag(questionKu);
+                pilotConfirmText.setText(tr(questionKu));
+            }
+            if (pilotConfirmRow != null)
+                pilotConfirmRow.setVisibility(View.VISIBLE);
+        });
+        pilotSpeak(tr(questionKu));
+        long end = System.currentTimeMillis() + 180000;
+        synchronized (pilotConfirmLock) {
+            while (pilotConfirmAnswer == null && !pilotStopFlag
+                    && System.currentTimeMillis() < end) {
+                try { pilotConfirmLock.wait(500); }
+                catch (InterruptedException e) { break; }
+            }
+            Boolean a = pilotConfirmAnswer;
+            pilotConfirmAnswer = null;
+            ui.post(() -> {
+                if (pilotConfirmRow != null)
+                    pilotConfirmRow.setVisibility(View.GONE);
+            });
+            return a != null && a;
+        }
+    }
+
+    private void pilotStop() {
+        pilotStopFlag = true;
+        PhoneAccessibilityService.stopWith("pilot-stop");
+        HttpURLConnection c = pilotConn;
+        if (c != null) {
+            new Thread(c::disconnect, "pilot-stop-disconnect").start();
+        }
+        synchronized (pilotConfirmLock) { pilotConfirmLock.notifyAll(); }
+        pilotHideOverlay();
+        pilotSetStatus("وەستێنرا ■");
+    }
+
+    private void pilotShowOverlay() {
+        ui.post(() -> {
+            try {
+                if (pilotOverlay != null) return;
+                if (Build.VERSION.SDK_INT >= 23
+                        && !Settings.canDrawOverlays(this)) return;
+                Button b = new Button(this);
+                b.setText(tr("وەستان ■"));
+                b.setAllCaps(false);
+                b.setTextColor(C_ON_GREEN);
+                b.setTextSize(15);
+                b.setBackground(roundedBg(Color.rgb(178, 58, 42), 0, 28));
+                b.setPadding(dp(18), dp(10), dp(18), dp(10));
+                b.setOnClickListener(v -> pilotStop());
+                WindowManager wm = (WindowManager)
+                        getSystemService(WINDOW_SERVICE);
+                WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Build.VERSION.SDK_INT >= 26
+                                ? WindowManager.LayoutParams
+                                        .TYPE_APPLICATION_OVERLAY
+                                : WindowManager.LayoutParams.TYPE_PHONE,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                        android.graphics.PixelFormat.TRANSLUCENT);
+                p.gravity = Gravity.TOP | Gravity.END;
+                p.x = dp(12); p.y = dp(90);
+                wm.addView(b, p);
+                pilotOverlay = b;
+            } catch (Exception e) { log("pilot overlay: " + e); }
+        });
+    }
+
+    private void pilotHideOverlay() {
+        ui.post(() -> {
+            try {
+                if (pilotOverlay != null) {
+                    WindowManager wm = (WindowManager)
+                            getSystemService(WINDOW_SERVICE);
+                    wm.removeView(pilotOverlay);
+                }
+            } catch (Exception ignored) { }
+            pilotOverlay = null;
+        });
+    }
+
+    private void pilotStart(boolean resume) {
+        if (pilotRunning) return;
+        String task = pilotTaskInput == null ? ""
+                : pilotTaskInput.getText().toString().trim();
+        if (!resume) {
+            if (task.isEmpty()) {
+                pilotSetStatus("سەرەتا کارەکە بنووسە یان بە دەنگ بڵێ.");
+                return;
+            }
+            pilotTask = task;
+            pilotHistory.setLength(0);
+            pilotStepNo = 0;
+            ui.post(() -> {
+                if (pilotStepsBox != null) pilotStepsBox.removeAllViews();
+            });
+        } else if (!task.isEmpty()) {
+            pilotTask = task;
+        }
+        if (pilotTask.isEmpty()) {
+            pilotSetStatus("سەرەتا کارەکە بنووسە یان بە دەنگ بڵێ.");
+            return;
+        }
+        pilotStopFlag = false;
+        pilotRunning = true;
+        ui.post(() -> {
+            if (pilotContinueBtn != null)
+                pilotContinueBtn.setVisibility(View.GONE);
+        });
+        pilotRefreshStatus();
+        new Thread(this::pilotRun, "ultron-pilot").start();
+    }
+
+    private void pilotFinish(String statusKu, boolean offerContinue) {
+        pilotRunning = false;
+        pilotHideOverlay();
+        PhoneAccessibilityService.mode = "background";
+        PhoneAccessibilityService.resume();
+        ui.post(() -> {
+            if (pilotContinueBtn != null)
+                pilotContinueBtn.setVisibility(offerContinue
+                        ? View.VISIBLE : View.GONE);
+        });
+        pilotSetStatus(statusKu);
+        pilotRefreshStatus();
+    }
+
+    private void pilotRun() {
+        try {
+            // 1) instant commands, no model
+            if (pilotStepNo == 0 && pilotHistory.length() == 0) {
+                String[] inst = PilotLogic.parseInstantExtra(pilotTask);
+                if (inst == null) inst = FastLogic.parseInstant(pilotTask);
+                if (inst != null) {
+                    String r = pilotInstant(inst[0], inst[1]);
+                    pilotAddCard("کۆماندی خێرا: " + inst[0]
+                            + (inst[1].isEmpty() ? "" : " " + inst[1]), r);
+                    pilotSpeak(r);
+                    pilotFinish(r, false);
+                    return;
+                }
+            }
+            // 2) model loop
+            if (PhoneAccessibilityService.instance == null) {
+                pilotAddCard("Accessibility ناچالاکە",
+                        "دوگمەی «چالاککردنی Accessibility» دابگرە و Cyber Yousf چالاک بکە، ئینجا دیسان دەست پێ بکە.");
+                pilotFinish("Accessibility ناچالاکە — چالاکی بکە و دیسان هەوڵ بدە.", true);
+                return;
+            }
+            if (!ensurePilotServer()) {
+                pilotFinish("سێرڤەری ناوخۆیی وەڵام نادات — ڕیستارت دابگرە و دیسان هەوڵ بدە.", true);
+                return;
+            }
+            PhoneAccessibilityService.resume();
+            PhoneAccessibilityService.mode = "drive";
+            pilotShowOverlay();
+            pilotAddCard("Pilot دەست پێ دەکات بە مۆدێلی " + pilotModelLabel(),
+                    pilotTask);
+            int stepsThisRun = 0;
+            while (!pilotStopFlag && stepsThisRun < PILOT_MAX_STEPS) {
+                PhoneAccessibilityService acc =
+                        PhoneAccessibilityService.instance;
+                if (acc == null) {
+                    pilotFinish("Accessibility وەستا — چالاکی بکەرەوە و بەردەوام بە.", true);
+                    return;
+                }
+                String pkg = acc.windowPackage();
+                if (PilotLogic.sensitiveApp(pkg, "")) {
+                    pilotAddCard("ڕەت کرایەوە: ئەپی هەستیار",
+                            pkg + " — Pilot دەست لە ئەپی بانکی/پارەدان/پاسۆرد نادات.");
+                    pilotFinish("ئەپێکی هەستیارە، Pilot وەستا بۆ پاراستنت.", false);
+                    return;
+                }
+                String screen = acc.snapshot("concise", false);
+                if (screen.length() > 12000)
+                    screen = screen.substring(0, 12000);
+                String obs = "";
+                java.util.regex.Matcher om = java.util.regex.Pattern
+                        .compile("obs=(\\S+)").matcher(screen);
+                if (om.find()) obs = om.group(1);
+                pilotStepNo++;
+                stepsThisRun++;
+                pilotRefreshStatus();
+                String prompt = PilotLogic.buildPrompt(pilotTask, screen,
+                        pilotHistory.toString(), appLang);
+                org.json.JSONObject plan = pilotPlanCall(prompt);
+                if (pilotStopFlag) break;
+                if (plan == null || !plan.optBoolean("ok")) {
+                    String kind = plan == null ? "error"
+                            : plan.optString("kind", "error");
+                    String err = plan == null ? "پەیوەندی پچڕا"
+                            : plan.optString("error", "هەڵە");
+                    if (kind.equals("limit")) {
+                        pilotAddCard("سنووری مۆدێلەکە گەیشت",
+                                err + "\nمۆدێلێکی تر هەڵبژێرە و «بەردەوام بە» دابگرە — کارەکە و هەنگاوەکان پارێزراون.");
+                        pilotFinish("سنووری مۆدێلی " + pilotModelLabel()
+                                + " گەیشت — مۆدێل بگۆڕە و بەردەوام بە.", true);
+                    } else {
+                        pilotAddCard("هەڵەی مۆدێل", err);
+                        pilotFinish("هەڵە ڕوویدا — «بەردەوام بە» دابگرە بۆ دووبارە هەوڵدان.", true);
+                    }
+                    return;
+                }
+                PilotLogic.Step step =
+                        PilotLogic.parseStep(plan.optString("text"));
+                if (!step.valid()) {
+                    pilotHistory.append(pilotStepNo)
+                            .append(". model reply unusable, reply JSON only\n");
+                    pilotAddCard("وەڵامی مۆدێلەکە نەخوێنرایەوە",
+                            plan.optString("text"));
+                    continue;
+                }
+                String result = pilotExecute(step, screen, obs);
+                pilotHistory.append(pilotStepNo).append(". ")
+                        .append(step.describe()).append(" -> ")
+                        .append(result.length() > 160
+                                ? result.substring(0, 160) : result)
+                        .append("\n");
+                if (step.action.equals("done")) {
+                    String say = step.say.isEmpty() ? "تەواو بوو ✓" : step.say;
+                    pilotAddCard("تەواو بوو ✓", say);
+                    pilotSpeak(say);
+                    pilotFinish(say, false);
+                    return;
+                }
+                if (result.equals("USER-NO")) {
+                    pilotFinish("بە هەڵبژاردنی خۆت وەستا.", true);
+                    return;
+                }
+                if (result.equals("REFUSED")) {
+                    pilotFinish("Pilot ئەو هەنگاوەی ڕەت کردەوە بۆ پاراستنت.", true);
+                    return;
+                }
+                pilotSleep(700);
+            }
+            if (pilotStopFlag) {
+                pilotAddCard("وەستێنرا ■", "");
+                pilotFinish("وەستێنرا ■ — «بەردەوام بە» لە هەمان شوێنەوە دەست پێ دەکاتەوە.", true);
+            } else {
+                pilotAddCard("گەیشتە " + PILOT_MAX_STEPS + " هەنگاو",
+                        "ئەگەر کارەکە هێشتا تەواو نەبووە «بەردەوام بە» دابگرە.");
+                pilotFinish("گەیشتە سنووری هەنگاوەکان — بەردەوام بە؟", true);
+            }
+        } catch (Exception e) {
+            log("pilot run: " + e);
+            pilotFinish("هەڵەی Pilot: " + e.getMessage(), true);
+        }
+    }
+
+    private void pilotSleep(long ms) {
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end && !pilotStopFlag) {
+            try { Thread.sleep(50); } catch (InterruptedException e) { return; }
+        }
+    }
+
+    private org.json.JSONObject pilotPlanCall(String prompt) {
+        HttpURLConnection c = null;
+        try {
+            org.json.JSONObject body = new org.json.JSONObject();
+            body.put("model", pilotModelId());
+            body.put("prompt", prompt);
+            c = (HttpURLConnection) new URL("http://127.0.0.1:"
+                    + CLAUDE_CHAT_PORT + "/pilot/plan").openConnection();
+            pilotConn = c;
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(180000);
+            c.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream os = c.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                    c.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            return new org.json.JSONObject(sb.toString());
+        } catch (Exception e) {
+            if (pilotStopFlag) return null;
+            try {
+                return new org.json.JSONObject()
+                        .put("ok", false).put("kind", "error")
+                        .put("error", String.valueOf(e.getMessage()));
+            } catch (Exception ignored) { return null; }
+        } finally {
+            pilotConn = null;
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Execute one step with safety gates. Returns result text, or
+     *  USER-NO / REFUSED sentinels. */
+    private String pilotExecute(PilotLogic.Step step, String screen,
+                                String obs) {
+        PhoneAccessibilityService acc = PhoneAccessibilityService.instance;
+        if (acc == null) return "FAIL accessibility-off";
+        String[] lab = PilotLogic.snapshotLabel(screen, step.id);
+        String title = "هەنگاو " + pilotStepNo + ": " + step.describe()
+                + (lab[0].isEmpty() ? "" : " — " + lab[0]);
+        // safety: secret field typing refused outright
+        if (step.action.equals("type")
+                && (PilotLogic.secretField(lab[0], lab[1])
+                    || screen.contains("#" + step.id + " ")
+                        && pilotLineHasPassword(screen, step.id))) {
+            pilotAddCard(title, "ڕەت کرایەوە: Pilot پاسۆرد/کۆد نانووسێت. خۆت بینووسە.");
+            return "REFUSED";
+        }
+        boolean risky = (step.action.equals("tap")
+                || step.action.equals("type"))
+                && PilotLogic.riskyLabel(lab[0], lab[1]);
+        if (risky) {
+            boolean yes = pilotAsk("Pilot دەیەوێت ئەمە دابگرێت: «"
+                    + (lab[0].isEmpty() ? step.describe() : lab[0])
+                    + "» — ڕێگە دەدەیت؟");
+            if (!yes) {
+                pilotAddCard(title, "تۆ ڕێگەت نەدا — نەکرا.");
+                return "USER-NO";
+            }
+        }
+        String result;
+        switch (step.action) {
+            case "tap":
+                if (step.id >= 0) result = acc.clickId(step.id, obs, true);
+                else if (step.x >= 0 && step.y >= 0)
+                    result = acc.clickXy(step.x, step.y, false)
+                            ? "OK tapxy" : "FAIL tapxy";
+                else if (!step.text.isEmpty())
+                    result = acc.clickTarget(step.text, true);
+                else result = "FAIL tap-no-target";
+                break;
+            case "scroll":
+                result = acc.scrollDir(!"up".equals(step.text), true);
+                break;
+            case "type":
+                result = acc.typeInto(step.text, step.id, lab[0], false);
+                break;
+            case "open_app":
+                result = pilotOpenApp(step.app);
+                break;
+            case "back": case "home": case "recents":
+            case "notifications":
+                result = acc.global(step.action)
+                        ? "OK " + step.action : "FAIL " + step.action;
+                break;
+            case "wait":
+                pilotSleep(step.seconds * 1000L);
+                result = "OK waited " + step.seconds + "s";
+                break;
+            case "ask_user": {
+                boolean yes = pilotAsk(step.question.isEmpty()
+                        ? "بەردەوام بم؟" : step.question);
+                result = yes ? "user said YES" : "USER-NO";
+                break;
+            }
+            case "done":
+                result = "OK done";
+                break;
+            default:
+                result = "FAIL unknown-action";
+        }
+        pilotAddCard(title, (step.thought.isEmpty() ? "" : step.thought + "\n")
+                + result);
+        return result;
+    }
+
+    private boolean pilotLineHasPassword(String screen, int id) {
+        String prefix = "#" + id + " ";
+        for (String line : screen.split("\n"))
+            if (line.startsWith(prefix))
+                return line.contains(" password")
+                        || line.contains("(password)")
+                        || line.contains("(secret)");
+        return false;
+    }
+
+    private String pilotOpenApp(String target) {
+        if (target == null || target.trim().isEmpty())
+            return "FAIL open-no-app";
+        String t = target.trim();
+        if (PilotLogic.sensitiveApp(t, t))
+            return "REFUSED sensitive-app";
+        try {
+            Intent launch = getPackageManager()
+                    .getLaunchIntentForPackage(t);
+            String pkg = t;
+            if (launch == null) {
+                String want = FastLogic.norm(t);
+                int bestScore = 0;
+                for (android.content.pm.ApplicationInfo ai
+                        : getPackageManager().getInstalledApplications(0)) {
+                    String label = String.valueOf(
+                            getPackageManager().getApplicationLabel(ai));
+                    int score = FastLogic.score(label, ai.packageName, t);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        pkg = ai.packageName;
+                    }
+                }
+                if (bestScore < 44) return "FAIL app-not-found: " + t;
+                launch = getPackageManager().getLaunchIntentForPackage(pkg);
+            }
+            if (launch == null) return "FAIL app-no-launcher: " + pkg;
+            if (PilotLogic.sensitiveApp(pkg, t))
+                return "REFUSED sensitive-app";
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launch);
+            return "OK opened " + pkg;
+        } catch (Exception e) {
+            return "FAIL open: " + e.getMessage();
+        }
+    }
+
+    /** Instant no-model commands. Returns a Kurdish result line. */
+    private String pilotInstant(String verb, String arg) {
+        try {
+            switch (verb) {
+                case "flashlight": {
+                    android.hardware.camera2.CameraManager cm =
+                            (android.hardware.camera2.CameraManager)
+                                    getSystemService(CAMERA_SERVICE);
+                    String camId = null;
+                    for (String id : cm.getCameraIdList()) {
+                        Boolean flash = cm.getCameraCharacteristics(id)
+                                .get(android.hardware.camera2
+                                        .CameraCharacteristics
+                                        .FLASH_INFO_AVAILABLE);
+                        if (Boolean.TRUE.equals(flash)) { camId = id; break; }
+                    }
+                    if (camId == null) return "فلاش لەم مۆبایلەدا نییە.";
+                    boolean on = !"off".equals(arg);
+                    if ("toggle".equals(arg)) {
+                        boolean cur = getSharedPreferences("cyber",
+                                MODE_PRIVATE).getBoolean("pilotTorch", false);
+                        on = !cur;
+                    }
+                    cm.setTorchMode(camId, on);
+                    getSharedPreferences("cyber", MODE_PRIVATE).edit()
+                            .putBoolean("pilotTorch", on).apply();
+                    return on ? "چراکە داگیرسا ✓" : "چراکە کوژایەوە ✓";
+                }
+                case "volume": {
+                    android.media.AudioManager am =
+                            (android.media.AudioManager)
+                                    getSystemService(AUDIO_SERVICE);
+                    int dir = "up".equals(arg)
+                            ? android.media.AudioManager.ADJUST_RAISE
+                            : "down".equals(arg)
+                            ? android.media.AudioManager.ADJUST_LOWER
+                            : android.media.AudioManager.ADJUST_MUTE;
+                    am.adjustStreamVolume(
+                            android.media.AudioManager.STREAM_MUSIC, dir,
+                            android.media.AudioManager.FLAG_SHOW_UI);
+                    return "دەنگەکە گۆڕا ✓";
+                }
+                case "battery": {
+                    android.os.BatteryManager bm =
+                            (android.os.BatteryManager)
+                                    getSystemService(BATTERY_SERVICE);
+                    int pct = bm.getIntProperty(
+                            android.os.BatteryManager
+                                    .BATTERY_PROPERTY_CAPACITY);
+                    Intent bi = registerReceiver(null,
+                            new android.content.IntentFilter(
+                                    Intent.ACTION_BATTERY_CHANGED));
+                    int st = bi == null ? -1 : bi.getIntExtra(
+                            android.os.BatteryManager.EXTRA_STATUS, -1);
+                    boolean charging = st == android.os.BatteryManager
+                            .BATTERY_STATUS_CHARGING
+                            || st == android.os.BatteryManager
+                            .BATTERY_STATUS_FULL;
+                    return "پاتری: " + pct + "%"
+                            + (charging ? " — شەحن دەبێت ⚡" : "");
+                }
+                case "alarm": {
+                    String[] hm = arg.split(":");
+                    Intent i = new Intent(
+                            android.provider.AlarmClock.ACTION_SET_ALARM);
+                    i.putExtra(android.provider.AlarmClock.EXTRA_HOUR,
+                            Integer.parseInt(hm[0]));
+                    i.putExtra(android.provider.AlarmClock.EXTRA_MINUTES,
+                            Integer.parseInt(hm[1]));
+                    i.putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI,
+                            true);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    return "ئەلارم دانرا بۆ " + arg + " ✓";
+                }
+                case "timer": {
+                    Intent i = new Intent(
+                            android.provider.AlarmClock.ACTION_SET_TIMER);
+                    i.putExtra(android.provider.AlarmClock.EXTRA_LENGTH,
+                            Integer.parseInt(arg));
+                    i.putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI,
+                            true);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    return "تایمەر دانرا (" + arg + " چرکە) ✓";
+                }
+                case "open":
+                    return pilotOpenApp(arg);
+                case "back": case "home": case "recents":
+                case "notifications": {
+                    PhoneAccessibilityService acc =
+                            PhoneAccessibilityService.instance;
+                    if (acc == null)
+                        return "Accessibility ناچالاکە — چالاکی بکە.";
+                    PhoneAccessibilityService.resume();
+                    return acc.global(verb) ? "تەواو بوو ✓"
+                            : "نەکرا — دیسان هەوڵ بدە.";
+                }
+                case "scroll-down": case "scroll-up": {
+                    PhoneAccessibilityService acc =
+                            PhoneAccessibilityService.instance;
+                    if (acc == null)
+                        return "Accessibility ناچالاکە — چالاکی بکە.";
+                    PhoneAccessibilityService.resume();
+                    return acc.scrollDir(verb.equals("scroll-down"), true);
+                }
+                case "tap": {
+                    PhoneAccessibilityService acc =
+                            PhoneAccessibilityService.instance;
+                    if (acc == null)
+                        return "Accessibility ناچالاکە — چالاکی بکە.";
+                    if (PilotLogic.riskyLabel(arg, "")) {
+                        boolean yes = pilotAsk("Pilot دەیەوێت «" + arg
+                                + "» دابگرێت — ڕێگە دەدەیت؟");
+                        if (!yes) return "تۆ ڕێگەت نەدا — نەکرا.";
+                    }
+                    PhoneAccessibilityService.resume();
+                    PhoneAccessibilityService.mode = "drive";
+                    try { return acc.clickTarget(arg, true); }
+                    finally {
+                        PhoneAccessibilityService.mode = "background";
+                    }
+                }
+                case "id": {
+                    PhoneAccessibilityService acc =
+                            PhoneAccessibilityService.instance;
+                    if (acc == null)
+                        return "Accessibility ناچالاکە — چالاکی بکە.";
+                    PhoneAccessibilityService.resume();
+                    return acc.clickId(Integer.parseInt(arg), "", true);
+                }
+                case "type": {
+                    PhoneAccessibilityService acc =
+                            PhoneAccessibilityService.instance;
+                    if (acc == null)
+                        return "Accessibility ناچالاکە — چالاکی بکە.";
+                    PhoneAccessibilityService.resume();
+                    return acc.typeFocused(arg);
+                }
+                case "wait": {
+                    PhoneAccessibilityService acc =
+                            PhoneAccessibilityService.instance;
+                    if (acc == null)
+                        return "Accessibility ناچالاکە — چالاکی بکە.";
+                    return acc.waitNode(arg, 15)
+                            ? "دۆزرایەوە: " + arg : "نەدۆزرایەوە: " + arg;
+                }
+                case "snapshot": {
+                    PhoneAccessibilityService acc =
+                            PhoneAccessibilityService.instance;
+                    if (acc == null)
+                        return "Accessibility ناچالاکە — چالاکی بکە.";
+                    String s = acc.snapshot("concise", false);
+                    return s.length() > 1500 ? s.substring(0, 1500) : s;
+                }
+                default:
+                    return "کۆماندەکە نەناسرایەوە.";
+            }
+        } catch (Exception e) {
+            return "هەڵە: " + e.getMessage();
+        }
     }
 
     private void refreshAccess() {

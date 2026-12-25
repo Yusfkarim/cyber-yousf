@@ -5671,6 +5671,15 @@ class H(BaseHTTPRequestHandler):
                 {"ok": True, "queued": _pos, "job_id": _jid},
                 ensure_ascii=False))
             return
+        if self.path == "/pilot/plan":
+            try:
+                _pd = json.loads(raw or b"{}")
+            except Exception:
+                _pd = {}
+            self._send(200, json.dumps(
+                pilot_plan(_pd.get("model"), _pd.get("prompt")),
+                ensure_ascii=False))
+            return
         if self.path != "/send":
             self._send(404, "{}")
             return
@@ -5730,6 +5739,191 @@ class H(BaseHTTPRequestHandler):
             with _job_lock:
                 _job["attached"] = max(0, _job["attached"] - 1)
         return
+
+# ---------- 3.49 Ultron Pilot: one-step planning call ----------
+# The Pilot panel (native Android) reads the screen through the
+# accessibility service and asks the chosen model for ONE JSON step.
+# Routing reuses the app's existing models, no new keys:
+#   opencode/<id>  -> local OpenCode free model, throwaway session
+#   custom:<pid>/<model> -> saved provider (own key, masked as usual)
+#   anything else  -> Claude/FCC model via FCC chat completions
+# Inspired by OpenUltron Pilot (Apache-2.0); native implementation.
+PILOT_SYSTEM = ("You are Ultron Pilot. Reply with ONLY one JSON object "
+                "for the next phone step. No tools, no prose.")
+
+def _pilot_limit_kind(msg, status=0, name=""):
+    try:
+        if is_genuine_oc_limit(msg or "", status or 0, name or ""):
+            return "limit"
+        if classify_limit(msg or "", status or 0) == "rollover":
+            return "limit"
+    except Exception:
+        pass
+    return "error"
+
+def _pilot_oc_plan(model_id, prompt):
+    if not ensure_opencode(wait=120):
+        return {"ok": False, "kind": "error",
+                "error": "OpenCode وەڵام نادات — چاوەڕێ بکە دەست پێ بکات یان ڕیستارت دابگرە."}
+    _, s = oc_request("/session", {"title": "Ultron Pilot"}, timeout=30)
+    sid = s["id"]
+    t0 = time.time()
+    try:
+        body = {"model": {"providerID": "opencode", "modelID": model_id},
+                "system": PILOT_SYSTEM,
+                "tools": {"*": False},
+                "parts": [{"type": "text", "text": prompt}]}
+        try:
+            oc_request("/session/%s/prompt_async" % sid, body, timeout=30)
+        except urllib.error.HTTPError:
+            body.pop("tools", None)  # older server: retry without tools map
+            oc_request("/session/%s/prompt_async" % sid, body, timeout=30)
+        deadline = time.time() + 150
+        _poll_n = 0
+        while time.time() < deadline:
+            time.sleep(1.0)
+            _poll_n += 1
+            if _poll_n % 5 == 0:
+                # free-limit retry state: end at once as limit, do
+                # not spin the full 150s (seen live 2026-12-25)
+                try:
+                    _, _sts = oc_request("/session/status", timeout=5)
+                    _sv = (_sts or {}).get(sid) if isinstance(_sts, dict) else None
+                    if isinstance(_sv, dict) and _sv.get("type") == "retry":
+                        _m = str(_sv.get("message") or "")
+                        if is_genuine_oc_limit(_m, 429):
+                            try:
+                                oc_request("/session/%s/abort" % sid, {},
+                                           timeout=10)
+                            except Exception:
+                                pass
+                            return {"ok": False, "kind": "limit",
+                                    "error": redact(_m)[:800],
+                                    "ms": int((time.time() - t0) * 1000)}
+                except Exception:
+                    pass
+            try:
+                _, msgs = oc_request("/session/%s/message" % sid, timeout=10)
+            except Exception:
+                continue
+            for m in reversed(msgs or []):
+                info = m.get("info") or {}
+                if info.get("role") != "assistant":
+                    continue
+                if info.get("error"):
+                    msg, name, status = extract_oc_error(info["error"])
+                    return {"ok": False,
+                            "kind": _pilot_limit_kind(msg, status, name),
+                            "error": redact(msg)[:800],
+                            "ms": int((time.time() - t0) * 1000)}
+                text = "".join(p.get("text") or ""
+                               for p in (m.get("parts") or [])
+                               if p.get("type") == "text")
+                done = bool((info.get("time") or {}).get("completed")
+                            or info.get("finish"))
+                if done and text.strip():
+                    return {"ok": True, "text": text,
+                            "ms": int((time.time() - t0) * 1000)}
+                if done and not text.strip():
+                    return {"ok": False, "kind": "empty",
+                            "error": "مۆدێلەکە وەڵامی بەتاڵی دایەوە.",
+                            "ms": int((time.time() - t0) * 1000)}
+                break  # newest assistant msg still streaming
+        try:
+            oc_request("/session/%s/abort" % sid, {}, timeout=10)
+        except Exception:
+            pass
+        return {"ok": False, "kind": "timeout",
+                "error": "مۆدێلەکە لە 150 چرکەدا وەڵامی نەدایەوە.",
+                "ms": int((time.time() - t0) * 1000)}
+    finally:
+        try:
+            oc_request_method("DELETE", "/session/" + sid, timeout=10)
+        except Exception:
+            pass
+
+def _pilot_chat_plan(url, model, prompt, headers=None):
+    t0 = time.time()
+    body = {"model": model, "temperature": 0.1, "max_tokens": 800,
+            "messages": [{"role": "system", "content": PILOT_SYSTEM},
+                         {"role": "user", "content": prompt}]}
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"),
+        headers=dict({"Content-Type": "application/json"},
+                     **(headers or {})))
+    try:
+        with urllib.request.urlopen(req, timeout=150) as r:
+            d = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            eb = e.read().decode("utf-8", "replace")[:800]
+        except Exception:
+            eb = ""
+        return {"ok": False, "kind": _pilot_limit_kind(eb, e.code),
+                "error": redact("HTTP %s %s" % (e.code, eb))[:800],
+                "ms": int((time.time() - t0) * 1000)}
+    text = _prov_reply_text("openai", d)
+    if not text.strip():
+        return {"ok": False, "kind": "empty",
+                "error": "مۆدێلەکە وەڵامی بەتاڵی دایەوە.",
+                "ms": int((time.time() - t0) * 1000)}
+    return {"ok": True, "text": text,
+            "ms": int((time.time() - t0) * 1000)}
+
+def pilot_plan(model, prompt):
+    model = (model or "").strip()
+    prompt = (prompt or "")[:30000]
+    if not model or not prompt:
+        return {"ok": False, "kind": "error", "error": "model/prompt empty"}
+    try:
+        if model.startswith("opencode/"):
+            return _pilot_oc_plan(model[len("opencode/"):], prompt)
+        if model.startswith("custom:"):
+            rest = model[len("custom:"):]
+            pid, _, cmodel = rest.partition("/")
+            p = provider_find(pid)
+            if not p or not cmodel:
+                return {"ok": False, "kind": "error",
+                        "error": "provider نەدۆزرایەوە"}
+            t0 = time.time()
+            typ = p.get("type") or "openai"
+            if typ == "anthropic":
+                d = prov_json(p, "/messages", {
+                    "model": cmodel, "max_tokens": 800,
+                    "system": PILOT_SYSTEM,
+                    "messages": [{"role": "user", "content": prompt}]},
+                    timeout=150)
+            elif typ == "responses":
+                d = prov_json(p, "/responses", {
+                    "model": cmodel, "instructions": PILOT_SYSTEM,
+                    "input": prompt}, timeout=150)
+            else:
+                d = prov_json(p, "/chat/completions", {
+                    "model": cmodel, "temperature": 0.1, "max_tokens": 800,
+                    "messages": [
+                        {"role": "system", "content": PILOT_SYSTEM},
+                        {"role": "user", "content": prompt}]}, timeout=150)
+            text = _prov_reply_text(typ, d)
+            if not text.strip():
+                return {"ok": False, "kind": "empty",
+                        "error": "مۆدێلەکە وەڵامی بەتاڵی دایەوە."}
+            return {"ok": True, "text": text,
+                    "ms": int((time.time() - t0) * 1000)}
+        # Claude / FCC model id
+        if not fcc_ok():
+            return {"ok": False, "kind": "error",
+                    "error": "FCC وەڵام نادات — سەرەتا Claude چالاک بکە لە بەشی دەستگەیشتن، یان مۆدێلێکی OpenCode هەڵبژێرە."}
+        return _pilot_chat_plan(
+            "http://127.0.0.1:%d/v1/chat/completions" % FCC_PORT,
+            model, prompt)
+    except ProvError as e:
+        return {"ok": False,
+                "kind": _pilot_limit_kind(e.msg, e.status),
+                "error": redact(e.msg)[:800]}
+    except Exception as e:
+        return {"ok": False, "kind": _pilot_limit_kind(str(e)),
+                "error": redact(str(e))[:800]}
+
 
 def _run_send_turn(text, emit, session_id=None, model_override=None,
                    job_id=None):
@@ -6259,6 +6453,6 @@ def _oc_abort(sid):
         pass
 
 if __name__ == "__main__":
-    print("claude-chat 3.42 on 127.0.0.1:%d (opencode bridge :%d)"
+    print("claude-chat 3.49 on 127.0.0.1:%d (opencode bridge :%d)"
           % (PORT, OC_PORT), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

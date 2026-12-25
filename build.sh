@@ -16,6 +16,11 @@ if [ -f app/assets/claude-fcc.tar.gz ]; then
   exit 1
 fi
 
+if [ -f app/assets/tor-bundle.tar.gz ] || [ -f app/assets/ip-changer.py ]; then
+  echo "ERROR: Tor assets present; Tor/VPN removed, do not re-add" >&2
+  exit 1
+fi
+
 # PERMANENT ICON (owner-chosen 2026-12-16, Anonymous mask / green circuits):
 # app/icon-source.png + app/res/mipmap-*/ic_launcher.png are the owner's icon.
 # Keep it in EVERY version. NEVER remove, replace or regenerate it.
@@ -78,7 +83,7 @@ if [ ! -f "$KS" ]; then
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=OpenCode Linux,C=US"
 fi
-APK="$OUT/cyber-yousf-3.42.apk"
+APK="$OUT/cyber-yousf-3.49.apk"
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --out "$APK" "$OUT/aligned.apk"
 
@@ -91,7 +96,7 @@ ls -lh "$APK"
 sha256sum "$APK"
 python3 - <<'PY'
 import zipfile
-z = zipfile.ZipFile("out/cyber-yousf-3.42.apk")
+z = zipfile.ZipFile("out/cyber-yousf-3.49.apk")
 for i in z.infolist():
     print(i.filename, i.file_size, "stored" if i.compress_type == 0 else "deflated")
 PY
